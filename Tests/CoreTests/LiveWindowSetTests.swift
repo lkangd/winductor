@@ -2,8 +2,8 @@ import CoreGraphics
 import XCTest
 @testable import Core
 
-// LiveWindowSetTests — 实况窗口集合口径（票 dp-11；诊断 acceptance4 R1）。
-// 接缝：LiveWindowSet.collect（快照组装、恢复实况收集、VerifyCLI 枚举共用这一份判定）。
+// LiveWindowSetTests — live-window inclusion rules (ticket dp-11; acceptance4 R1 diagnosis).
+// Seam: LiveWindowSet.collect (shared by snapshot composition, restore live collection, VerifyCLI enumeration).
 final class LiveWindowSetTests: XCTestCase {
     private let displays = [
         Displays.Info(id: 1, bounds: CGRect(x: 0, y: 0, width: 1000, height: 1000), uuid: "A-uuid"),
@@ -17,7 +17,7 @@ final class LiveWindowSetTests: XCTestCase {
                        isOnscreen: onscreen, appHidden: appHidden)
     }
 
-    /// 调用记录：ordered-out 查询与 AX minimized 批量探测各收到哪些窗
+    /// Call records: windows received by ordered-out query and batch AX minimized probe.
     private final class Calls {
         var orderedQueries: [[UInt32]] = []
         var minimizedProbes: [[UInt32]] = []
@@ -35,22 +35,22 @@ final class LiveWindowSetTests: XCTestCase {
             })
     }
 
-    /// 幽灵窗（实测 TextInputUI ×20 等）：SLS 无 Space 归属 → 不入集合；
-    /// 多 Space 粘性窗由 SpaceAdapter.spaceIDsByWindowID 已不入表，同口径排除
+    /// Ghost windows (measured TextInputUI ×20, etc.): no SLS Space ownership → excluded;
+    /// multi-Space sticky windows are already absent from SpaceAdapter.spaceIDsByWindowID and excluded by the same rule.
     func testWindowWithoutSpaceAttributionIsExcluded() {
         let members = collect([sample(1), sample(2)], spaces: [1: spaceA.spaceID])
         XCTAssertEqual(members.map(\.window.sample.windowID), [1])
     }
 
-    /// Space 数据整体不可用：维持降级（不按归属排除，frame 兜底定屏）
+    /// All Space data unavailable: retain degradation (no ownership-based exclusion; frame fallback selects display).
     func testSpaceDataUnavailableKeepsAllWindows() {
         let members = collect([sample(1), sample(2)], spaces: nil)
         XCTAssertEqual(members.map(\.window.sample.windowID), [1, 2])
         XCTAssertNil(members.first?.window.space)
     }
 
-    /// 有 Space 归属的幽灵窗（实测 WeChat 隐藏 280×380「Weixin」、Chrome 气泡）：ordered out 且非最小化 → 排除；
-    /// 最小化窗同样 ordered out（实测 Chrome 1920×993）→ 保留并记 minimized（L4）
+    /// Ghost windows with Space ownership (measured WeChat hidden 280×380 "Weixin", Chrome bubbles): ordered out and not minimized → exclude;
+    /// minimized windows are also ordered out (measured Chrome 1920×993) → retain and mark minimized (L4).
     func testOrderedOutWindowIsExcludedUnlessMinimized() throws {
         let members = collect([sample(1), sample(2, onscreen: false), sample(3, onscreen: false)],
                               spaces: [1: 10, 2: 10, 3: 10], orderedOut: [2, 3], minimized: [3])
@@ -58,7 +58,7 @@ final class LiveWindowSetTests: XCTestCase {
         XCTAssertEqual(members.map(\.minimized), [false, true])
     }
 
-    /// 应用被隐藏（⌘H）时其窗也可能 ordered out：按普通窗保留
+    /// Hidden app (⌘H) windows may also be ordered out: retain as normal windows.
     func testOrderedOutWindowOfHiddenAppIsKept() {
         let members = collect([sample(1, onscreen: false, appHidden: true)],
                               spaces: [1: 10], orderedOut: [1])
@@ -66,8 +66,8 @@ final class LiveWindowSetTests: XCTestCase {
         XCTAssertEqual(members.first?.minimized, false)
     }
 
-    /// 排列查询只问有 Space 归属的候选；AX 只对 ordered-out 候选批量探一次
-    //（在其他 Space 的真窗 ordered in、不在屏也不探 AX）
+    /// Ordering query receives only candidates with Space ownership; batch AX probe runs once for ordered-out candidates only.
+    //(Real windows on other Spaces are ordered in; do not probe AX even when offscreen.)
     func testOrderingQueriedForCandidatesAndAXProbedOnlyForOrderedOut() {
         let calls = Calls()
         _ = collect([sample(1), sample(2, onscreen: false), sample(3, onscreen: false), sample(4)],
@@ -76,7 +76,7 @@ final class LiveWindowSetTests: XCTestCase {
         XCTAssertEqual(calls.minimizedProbes, [[3]])
     }
 
-    /// 排列数据不可用（符号缺失/读失败）：不按排列排除，minimized 退回「不在屏才探」
+    /// Ordering data unavailable (missing symbol/read failure): no ordering-based exclusion; probe minimized only offscreen.
     func testOrderingUnavailableFallsBackToOffscreenProbe() {
         let calls = Calls()
         let members = collect([sample(1), sample(2, onscreen: false)],
@@ -86,7 +86,7 @@ final class LiveWindowSetTests: XCTestCase {
         XCTAssertEqual(calls.minimizedProbes, [[2]])
     }
 
-    /// 无需探测时不调 AX（在屏、ordered in 的常规场景零 AX）
+    /// Do not call AX when no probe is needed (normal onscreen, ordered-in windows use zero AX).
     func testNoAXProbeWhenNothingOrderedOut() {
         let calls = Calls()
         _ = collect([sample(1), sample(2, onscreen: false)], spaces: [1: 10, 2: 10], orderedOut: [], calls: calls)

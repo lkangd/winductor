@@ -2,20 +2,20 @@ import Core
 import CoreGraphics
 import Foundation
 
-// SnapshotComposer.swift — 快照内容映射（spec §7.3）。仅在一次性拍快照路径执行（SnapshotEngine.capture）。
-// 口径：
-//   - 入快照的窗口集合 + minimized：Core.LiveWindowSet（与恢复实况、VerifyCLI 同一份判定：无 Space 归属/
-//     多 Space 粘性窗、ordered out 且非最小化的隐藏窗不入；ordered out 最小化窗记 minimized）
-//   - 窗口→displayUUID + 比例几何：Core.LiveWindowLocator（Space 所属屏优先，无 Space 按 frame 兜底；
-//     归属屏无稳定 UUID 的窗不入快照）
-//   - 窗口→spaceIndex：Core/Seams 的 SpaceProviding 接缝（spaceIDsByWindowID → SpaceEntry.index）；
-//     Space 数据不可用时降级：spaces=[]、spaceIndex=1（几何层仍可恢复，spec §8.5 降级阶梯）
-//   - 所在 Space kind == 全屏的窗不进 windows，改记到该 Space 的 fullscreenAppBundleID
-//     （spec §7.3：全屏应用由 Space 携带，不进 windows；SLS 口径，不读 AX、不比 bounds）
-//   - 兄弟序：同应用同标题按归一化「先 y 后 x」排序取序号（复用 Core/ConservativeMatch 同一规则，
-//     与 verify 存活侧口径一致）
+// SnapshotComposer.swift — snapshot content mapping (spec §7.3). Runs only for one-shot capture (SnapshotEngine.capture).
+// Rules:
+//   - Snapshot window set + minimized: Core.LiveWindowSet (shared with restore live state and VerifyCLI: exclude no-Space /
+//     multi-Space sticky windows and ordered-out hidden windows that are not minimized; mark ordered-out minimized windows as minimized).
+//   - Window → displayUUID + proportional geometry: Core.LiveWindowLocator (Space's display takes precedence, frame fallback without Space;
+//     exclude windows whose owning display has no stable UUID).
+//   - Window → spaceIndex: Core/Seams SpaceProviding seam (spaceIDsByWindowID → SpaceEntry.index);
+//     when Space data is unavailable, degrade to spaces=[], spaceIndex=1 (geometry restoration still works, spec §8.5 Degradation Ladder).
+//   - Windows whose Space kind is fullscreen are excluded from windows; record their bundle in that Space's fullscreenAppBundleID
+//     (spec §7.3: fullscreen apps belong to Spaces, not windows; SLS rules, no AX reads or bounds comparisons).
+//   - Sibling Order: rank same-app, same-title windows by normalized y, then x (reuse Core/ConservativeMatch rules,
+//     consistent with verify's live side).
 
-/// 快照几何覆盖（延迟几何待补写窗的目标；归一比例坐标，与快照同口径）
+/// Snapshot geometry override (target for deferred geometry writes; normalized proportions, same as snapshot).
 public struct WindowGeometryOverride: Equatable, Sendable {
     public let displayUUID: String
     public let x: Double, y: Double, w: Double, h: Double
@@ -26,9 +26,9 @@ public struct WindowGeometryOverride: Equatable, Sendable {
     }
 }
 
-/// 延迟几何端口（生产实现 = RestoreEngine.DeferredGeometry；SnapshotEngine 不依赖 RestoreEngine）
+/// Deferred geometry port (production = RestoreEngine.DeferredGeometry; SnapshotEngine does not depend on RestoreEngine).
 public protocol DeferredGeometryPort: AnyObject, Sendable {
-    /// 待补写窗的快照几何覆盖（windowID → 目标几何）
+    /// Snapshot geometry overrides for pending windows (windowID → target geometry).
     func geometryOverrides() -> [UInt32: WindowGeometryOverride]
 }
 
@@ -41,9 +41,9 @@ public struct SnapshotComposer: Sendable {
         self.ax = ax
     }
 
-    /// 组装 schema v1 快照（纯映射；存储由调用方负责）。
-    /// geometryOverrides：待补写延迟几何的窗（windowID → 目标几何），同屏时按目标记录——
-    /// 实况是 macOS 中间态（如躲 Dock 缩高），照实写会把它固化成下次恢复的目标（11-03 实测）
+    /// Compose schema v1 snapshot (pure mapping; caller owns storage).
+    /// geometryOverrides: windows awaiting deferred geometry writes (windowID → target geometry); on the same display, record the target:
+    /// live geometry is an intermediate macOS state (e.g. height reduced to avoid Dock); recording it would freeze it as the next restore target (measured 11-03).
     public func compose(sample: [CGWindowSample], displays: [Displays.Info], capturedAt: Date,
                         geometryOverrides: [UInt32: WindowGeometryOverride] = [:]) -> Snapshot {
         let entries = loadSpaceEntries()
@@ -68,12 +68,12 @@ public struct SnapshotComposer: Sendable {
             let lw = member.window
             let window = lw.sample, display = lw.display, entry = lw.space
             if let entry, entry.kind == SpaceKind.fullscreen {
-                // 全屏应用：窗所在 Space kind == 全屏即是（SLS 口径，不依赖 bounds/AX；伴生工具条窗同理），
-                // 改记到该 Space（spec §7.3），不进 windows；同 Space 多窗只记首个
+                // Fullscreen app: window's Space kind is fullscreen (SLS rules, independent of bounds/AX; companion toolbars included);
+                // record it on the Space (spec §7.3), not in windows; retain only the first among multiple windows on one Space.
                 if fullscreenBySpaceID[entry.spaceID] == nil { fullscreenBySpaceID[entry.spaceID] = window.bundleID }
                 continue
             }
-            // 待补写窗：只在已就位目标屏时覆盖几何（屏归属仍按实况，未就位不伪造）
+            // Pending windows: override geometry only after reaching the target display (Display Ownership remains live; never fabricate placement).
             let override = geometryOverrides[window.windowID].flatMap { $0.displayUUID == display.uuid ? $0 : nil }
             drafts.append(Draft(
                 bundleID: window.bundleID,
@@ -87,7 +87,7 @@ public struct SnapshotComposer: Sendable {
                 minimized: member.minimized))
         }
 
-        // 兄弟序：与 ConservativeMatcher 存活侧同一排序规则（先 y 后 x，归一化坐标）
+        // Sibling Order: same sorting as ConservativeMatcher's live side (y then x, normalized coordinates).
         var windows: [SnapshotWindow] = []
         var grouped: [String: [Draft]] = [:]
         for draft in drafts {
@@ -118,23 +118,23 @@ public struct SnapshotComposer: Sendable {
                         windows: windows)
     }
 
-    // MARK: 内部
+    // MARK: Internals
 
-    /// Space 数据不可用 → 降级为空（spaces=[]、spaceIndex=1，几何层照常）
+    /// Space data unavailable → degrade to empty (spaces=[], spaceIndex=1; geometry layer unaffected).
     private func loadSpaceEntries() -> [SpaceEntry] {
         guard let spaces else { return [] }
         do { return try spaces.managedSpaces() }
         catch { return [] }
     }
 
-    /// nil = Space 数据不可用（LiveWindowSet 据此不按归属排除）
+    /// nil = Space data unavailable (LiveWindowSet then does not exclude by ownership).
     private func loadSpaceIDsByWindow() -> [UInt32: Int64]? {
         guard let spaces else { return nil }
         return try? spaces.spaceIDsByWindowID()
     }
 
-    /// 拓扑条目：稳定 UUID + 整块 CGDisplayBounds + 捕获旋转角（spec §7.2/§7.3）。
-    /// localizedName 与拓扑展示同源（Displays.localizedName：NSScreen.localizedName 优先）。
+    /// Topology entry: stable UUID + full CGDisplayBounds + captured rotation (spec §7.2/§7.3).
+    /// localizedName shares the topology presentation source (Displays.localizedName: prefer NSScreen.localizedName).
     private func topologyEntries(_ displays: [Displays.Info]) -> [TopologyDisplay] {
         displays.map { info in
             TopologyDisplay(

@@ -1,12 +1,12 @@
-@testable import Core  // @testable：测试需构造 Displays.Info（memberwise init 为 internal，Seams.swift 冻结不可改）
+@testable import Core  // @testable: tests construct Displays.Info (memberwise init is internal; frozen Seams.swift cannot be changed).
 import Foundation
 import SnapshotEngine
 import XCTest
 
-// Fakes — 票 12 测试注入桩：CG 枚举、AX 读取、Space 提供方、日志捕获。
-// 真实显示器/窗口操作只读；单测全部经注入 fake 驱动（票面「无法真实验证的部分用注入 fake 覆盖」）。
+// Fakes — ticket 12 injected test stubs: CG enumeration, AX reads, Space provider, log capture.
+// Real display/window operations are read-only; all unit tests use injected fakes (ticket: cover what cannot be verified live with injected fakes).
 
-/// 依次返回预置采样序列（超出后停留末位）；记录调用次数
+/// Return preset samples sequentially (stay on final sample after exhaustion); record call count.
 final class FakeEnumerator: WindowEnumerating, @unchecked Sendable {
     private let lock = NSLock()
     private let samples: [[CGWindowSample]]
@@ -17,7 +17,7 @@ final class FakeEnumerator: WindowEnumerating, @unchecked Sendable {
         self.samples = samples.isEmpty ? [[]] : samples
     }
 
-    /// 数组形式（采样序列程序化构造时用）
+    /// Array form (for programmatically constructed sample sequences).
     init(_ samples: [[CGWindowSample]]) {
         self.samples = samples.isEmpty ? [[]] : samples
     }
@@ -31,7 +31,7 @@ final class FakeEnumerator: WindowEnumerating, @unchecked Sendable {
     }
 }
 
-/// AX 读取桩：计数调用（AX 按需探测的断言用；批量探测走协议缺省 = 逐窗 probe，按窗计数）；minimized 按窗口 ID 预置
+/// AX read stub: counts calls (on-demand AX assertions; default batch protocol probes per window, counting each); minimized preset by window ID.
 final class FakeAXProber: WindowAXProbing, @unchecked Sendable {
     private let lock = NSLock()
     private let minimizedIDs: Set<UInt32>
@@ -48,11 +48,11 @@ final class FakeAXProber: WindowAXProbing, @unchecked Sendable {
     }
 }
 
-/// SpaceProviding fake（Core/Seams 冻结接缝的测试实现）
+/// SpaceProviding fake (test implementation of frozen Core/Seams contract).
 final class FakeSpaces: SpaceProviding, @unchecked Sendable {
     let entries: [SpaceEntry]
     let byWindow: [UInt32: Int64]
-    /// ordered out 的窗（SLSWindowIsOrderedIn == false）；nil = 排列数据不可用
+    /// Ordered-out windows (SLSWindowIsOrderedIn == false); nil = ordering data unavailable.
     let orderedOut: Set<UInt32>?
 
     init(entries: [SpaceEntry], byWindow: [UInt32: Int64], orderedOut: Set<UInt32>? = nil) {
@@ -68,13 +68,13 @@ final class FakeSpaces: SpaceProviding, @unchecked Sendable {
     }
 }
 
-/// 延迟几何端口 fake：预置覆盖
+/// Deferred geometry port fake: preset overrides.
 final class FakeDeferredGeometry: DeferredGeometryPort, @unchecked Sendable {
     var overrides: [UInt32: WindowGeometryOverride] = [:]
     func geometryOverrides() -> [UInt32: WindowGeometryOverride] { overrides }
 }
 
-/// 日志捕获（照 CoreTests 的 LogSpy 口径）
+/// Log capture (same pattern as CoreTests LogSpy).
 final class LogSpy: LogWriting, @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [String] = []
@@ -89,13 +89,13 @@ final class LogSpy: LogWriting, @unchecked Sendable {
 }
 
 extension XCTestCase {
-    /// 单屏 fake 拓扑：uuid 前缀 + 1000×1000
+    /// Single-display fake topology: UUID prefix + 1000×1000.
     func fakeDisplay(_ uuid: String, x: Double = 0, y: Double = 0,
                      w: Double = 1000, h: Double = 1000) -> Displays.Info {
         Displays.Info(id: 1, bounds: CGRect(x: x, y: y, width: w, height: h), uuid: uuid)
     }
 
-    /// 隔离临时目录（每个用例独享，用完清理）
+    /// Isolated temporary directory (one per case, cleaned up afterward).
     func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("winductor-enginetests-\(UUID().uuidString)")

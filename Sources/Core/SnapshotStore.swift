@@ -1,15 +1,15 @@
 import Darwin
 import Foundation
 
-// SnapshotStore.swift — 快照文件原语：原子写、损坏隔离、应用支持目录。票 11 起步，display-presets 票 02
-// 删除 live/history 布局与 UUID 集合拓扑键：预设与回滚快照的落盘布局见 PresetStore.swift，
-// 旧 live-*/history-*/undo-* 文件不再读取（不兼容、不迁移）。
-// 损坏隔离：原文件名追加 ".corrupt-<ISO8601时间戳>"（时间戳冒号以 "-" 代替，Finder 友好）。
+// SnapshotStore.swift — snapshot file primitives: atomic writes, corruption quarantine, application-support directory. Started in ticket 11; display-presets ticket 02
+// removed the live/history layout and UUID-set topology keys: see PresetStore.swift for preset and Undo Snapshot disk layout.
+// Old live-*/history-*/undo-* files are no longer read (no compatibility or migration).
+// Corruption quarantine appends ".corrupt-<ISO8601 timestamp>" to the original filename (replace timestamp colons with "-" for Finder).
 
 public struct SnapshotStore: Sendable {
     private static let applicationSupportDirectoryName = "Winductor"
 
-    /// 所管目录（隔离日志与相对路径口径用）
+    /// Managed directory (for quarantine logs and relative paths).
     public let directory: URL
     private let log: LogWriting?
 
@@ -18,7 +18,7 @@ public struct SnapshotStore: Sendable {
         self.log = log
     }
 
-    /// 默认日志目录：~/Library/Application Support/Winductor/logs/
+    /// Default log directory: ~/Library/Application Support/Winductor/logs/
     public static var defaultLogDirectory: URL {
         applicationSupportRoot()
             .appendingPathComponent("logs", isDirectory: true)
@@ -29,20 +29,20 @@ public struct SnapshotStore: Sendable {
             .appendingPathComponent(applicationSupportDirectoryName, isDirectory: true)
     }
 
-    // MARK: 写入
+    // MARK: Writing
 
-    /// 原子写 = 同目录临时文件 + rename(2)（同卷原子替换）：
-    /// 写入中途被杀只可能留下临时文件，目标路径要么旧内容完整、要么新内容完整。
+    /// Atomic write = temporary file in the same directory + rename(2) (atomic replacement on the same volume):
+    /// termination mid-write can leave only a temporary file; the target contains either the complete old or complete new content.
     public static func atomicWrite(_ data: Data, to url: URL) throws {
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let tmp = dir.appendingPathComponent(".tmp-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: tmp) }  // rename 成功后此调用无害
+        defer { try? FileManager.default.removeItem(at: tmp) }  // Harmless after a successful rename.
         try data.write(to: tmp)
         try rename(tmp, to: url)
     }
 
-    /// rename(2)：POSIX 语义下同卷目标已存在则原子替换；跨设备时回退 remove+move
+    /// rename(2): POSIX atomically replaces an existing same-volume target; cross-device moves fall back to remove+move.
     private static func rename(_ from: URL, to: URL) throws {
         if Darwin.rename(from.path, to.path) == 0 { return }
         let err = errno
@@ -54,10 +54,10 @@ public struct SnapshotStore: Sendable {
         try FileManager.default.moveItem(at: from, to: to)
     }
 
-    // MARK: 损坏隔离
+    // MARK: Corruption quarantine
 
-    /// 损坏隔离：改名 "<原名>.corrupt-<ISO8601时间戳>"；时间戳冲突追加 -2/-3…
-    /// 返回挪去的目标路径（失败返回 nil 并记日志）。
+    /// Quarantine: rename to "<original>.corrupt-<ISO8601 timestamp>"; append -2/-3… on timestamp collisions.
+    /// Return the destination path (nil on failure, with a log).
     @discardableResult
     public func quarantine(_ url: URL) -> URL? {
         let stamp = Self.corruptTimestampFormatter.string(from: Date())
@@ -78,7 +78,7 @@ public struct SnapshotStore: Sendable {
         }
     }
 
-    /// 隔离文件名时间戳：ISO8601 但冒号以 "-" 代替（Finder 中 ":" 会显示为 "/"）
+    /// Quarantine filename timestamp: ISO8601 with colons replaced by "-" (Finder displays ":" as "/").
     private static let corruptTimestampFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd'T'HH-mm-ssZ"

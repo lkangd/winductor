@@ -2,20 +2,20 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 
-// TopologyIdentity.swift — 拓扑身份（spec §3.1/§3.2/§3.3，ADR 0002）。纯函数，无 IO。
+// TopologyIdentity.swift — topology identity (spec §3.1/§3.2/§3.3, ADR 0002). Pure functions, no IO.
 
-/// 拓扑计算的输入：一块活动屏的当前状态（frame 为 CGDisplayBounds 口径的全局 point 坐标）
+/// Topology input: current state of one active display (frame uses global point coordinates from CGDisplayBounds).
 public struct TopologyScreen: Equatable, Sendable {
     public let uuid: String
     public let name: String
     public let frame: CGRect
     public let pixelWidth: Int
     public let pixelHeight: Int
-    /// 旋转角（0/90/180/270）
+    /// Rotation angle (0/90/180/270).
     public let rotation: Int
-    /// 是否处于镜像集合
+    /// Whether the display belongs to a mirrored set.
     public let isMirrored: Bool
-    /// 是否内置屏（CGDisplayIsBuiltin；nil = 未读取）。只进展示数据（排列图刘海），不参与身份
+    /// Whether built-in (CGDisplayIsBuiltin; nil = unread). Presentation only (arrangement diagram notch), excluded from identity.
     public let isBuiltin: Bool?
 
     public init(uuid: String, name: String, frame: CGRect, pixelWidth: Int, pixelHeight: Int,
@@ -26,23 +26,23 @@ public struct TopologyScreen: Equatable, Sendable {
     }
 }
 
-/// 屏的一条边（相对该屏：邻居在它的 左/右/上/下）
+/// An edge of a display (relative neighbor location: left/right/top/bottom).
 public enum TopologySide: String, CaseIterable, Sendable {
     case left, right, above, below
 }
 
-/// 拓扑身份：规范化描述 + 由它唯一决定的稳定拓扑键。
-/// 身份要素（spec §3.1）：UUID 集合 + 邻接排列（每屏每条边上贴合的邻居，按沿边先后排列）+ 各屏旋转；
-/// 分辨率、沿边偏移量、主屏（坐标原点）不参与——只用「贴合与否」与「沿边先后」，不用坐标值本身。
+/// Topology identity: canonical description + the stable topology key uniquely determined by it.
+/// Identity elements (spec §3.1): UUID set + adjacency arrangement (neighbors touching each edge, ordered along that edge) + each display's rotation;
+/// resolution, edge offsets, and main display (coordinate origin) are excluded: only contact and edge ordering matter, not coordinate values themselves.
 public struct TopologyIdentity: Hashable, Sendable {
-    /// 贴合容差（point）：吸收点坐标取整误差；沿边重叠也须超过它，仅角点相触不算邻接
+    /// Contact tolerance (points): absorb coordinate rounding; edge overlap must also exceed it, so corner-only contact is not adjacency.
     public static let adjacencyTolerance: CGFloat = 2
 
-    /// 人类可读的规范化描述（与枚举顺序无关；同目录存放供排查）
+    /// Human-readable canonical description (independent of enumeration order; stored alongside data for diagnosis).
     public let canonicalDescription: String
-    /// 稳定拓扑键：规范化描述的哈希（32 位小写十六进制），可直接作文件/目录名
+    /// Stable topology key: canonical-description hash (32 lowercase hex characters), suitable as a file/directory name.
     public let key: String
-    /// 屏幕 UUID 集合（字典序）
+    /// Display UUID set (lexicographic order).
     public let displayUUIDs: [String]
 
     init(screens: [TopologyScreen]) {
@@ -60,7 +60,7 @@ public struct TopologyIdentity: Hashable, Sendable {
         key = Self.hash(canonicalDescription)
     }
 
-    /// 贴在 screen 某条边上的邻居 UUID，按沿边先后（左右边自上而下、上下边自左而右）
+    /// UUIDs of neighbors touching a screen edge, ordered along it (top to bottom on left/right; left to right on top/bottom).
     static func neighbors(of screen: TopologyScreen, on side: TopologySide,
                           among all: [TopologyScreen]) -> [String] {
         let a = screen.frame, tol = adjacencyTolerance
@@ -82,30 +82,30 @@ public struct TopologyIdentity: Hashable, Sendable {
         min(a1, b1) - max(a0, b0)
     }
 
-    /// 旋转归一到 0/90/180/270
+    /// Normalize rotation to 0/90/180/270.
     static func normalizedRotation(_ degrees: Int) -> Int {
         let r = ((degrees % 360) + 360) % 360
         return (r + 45) / 90 % 4 * 90
     }
 
-    /// SHA-256 前 128 bit 的小写十六进制（定长 32，文件名安全）
+    /// Lowercase hex of the first 128 bits of SHA-256 (fixed length 32, filename-safe).
     private static func hash(_ text: String) -> String {
         SHA256.hash(data: Data(text.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 }
 
-/// 拓扑展示数据（spec §3.2）：供排列图与默认别名，随保存预设刷新，不参与身份
+/// Topology presentation data (spec §3.2): arrangement diagram and default alias; refreshed on preset save, excluded from identity.
 public struct TopologyDisplayInfo: Codable, Equatable, Sendable {
     public var uuid: String
     public var name: String
-    /// 最近一次见到的 frame（全局 point 坐标）
+    /// Most recently observed frame (global point coordinates).
     public var frame: SnapshotDisplayFrame
-    /// 分辨率（像素）
+    /// Resolution (pixels).
     public var pixelWidth: Int
     public var pixelHeight: Int
     public var rotation: Int
-    /// 是否内置屏（ui-refactor 票 04：排列图画刘海）。保存预设时随实况填入；旧数据无此键 → nil（按非内置画，不画刘海）。
-    /// 与其余展示数据一样不参与拓扑身份（身份只由 TopologyIdentity 从 UUID/邻接/旋转算出）
+    /// Whether built-in (ui-refactor ticket 04: draw a notch). Filled from live data on preset save; missing in old data → nil (render as external, without notch).
+    /// Excluded from topology identity, like other presentation data (TopologyIdentity uses only UUID/adjacency/rotation).
     public var isBuiltin: Bool?
 
     public init(uuid: String, name: String, frame: SnapshotDisplayFrame,
@@ -116,12 +116,12 @@ public struct TopologyDisplayInfo: Codable, Equatable, Sendable {
     }
 }
 
-/// 一次观测的拓扑：身份 + 展示数据 + 镜像标记
+/// One observed topology: identity + presentation data + mirroring flag.
 public struct ObservedTopology: Sendable {
     public let identity: TopologyIdentity
-    /// 展示数据，按从左到右（再自上而下）排列
+    /// Presentation data ordered left to right, then top to bottom.
     public let displays: [TopologyDisplayInfo]
-    /// 任一屏处于镜像集合（spec §3.3：此时不弹提示、不自动恢复、禁止保存）
+    /// Any display belongs to a mirrored set (spec §3.3: suppress prompts/auto restore and prohibit saving).
     public let isMirrored: Bool
 
     public init(screens: [TopologyScreen]) {

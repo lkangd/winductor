@@ -2,8 +2,8 @@ import CoreGraphics
 import XCTest
 @testable import Core
 
-// WindowSamplingTests — CG 窗口字典 → 候选采样（票 dp-11；诊断 acceptance4 R2）。
-// 接缝：CGWindowListEnumerator.sample(from:hiddenPIDs:)（sample() 的纯函数核心）。
+// WindowSamplingTests — CG window dictionaries → candidate samples (ticket dp-11; acceptance4 R2 diagnosis).
+// Seam: CGWindowListEnumerator.sample(from:hiddenPIDs:) (pure core of sample()).
 final class WindowSamplingTests: XCTestCase {
     private func dict(_ wid: Int, pid: Int = 7, onscreen: Bool? = nil) -> [String: Any] {
         var d: [String: Any] = [
@@ -17,13 +17,13 @@ final class WindowSamplingTests: XCTestCase {
         return d
     }
 
-    /// kCGWindowIsOnscreen 只在窗真在屏上时出现（实测 376 个 layer-0 窗只有 8 个带键）：缺键 = 不在屏
+    /// kCGWindowIsOnscreen exists only for truly onscreen windows (measured: 8 of 376 layer-0 windows had it); missing key = offscreen.
     func testMissingOnscreenKeyMeansOffscreen() {
         let samples = CGWindowListEnumerator.sample(from: [dict(1), dict(2, onscreen: true)], hiddenPIDs: [])
         XCTAssertEqual(samples.map(\.isOnscreen), [false, true])
     }
 
-    /// 所属应用被隐藏 → appHidden（按 pid 对位）
+    /// Owning app hidden → appHidden (matched by pid).
     func testAppHiddenFromHiddenPIDs() {
         let samples = CGWindowListEnumerator.sample(from: [dict(1, pid: 7), dict(2, pid: 8)], hiddenPIDs: [8])
         XCTAssertEqual(samples.map(\.appHidden), [false, true])

@@ -4,13 +4,13 @@ import Core
 import Darwin
 import Foundation
 
-// MinimalAXReader.swift — 票 12 自含的最小公开 AX 读取器（spec §7.5：AX 仅出现在落盘/实况收集路径——
-// 对 ordered-out 候选批量读 AXMinimized，见 Core.LiveWindowSet；全屏判定已改走 SLS Space kind，不读 AXFullScreen）。
-// ⚠️ 票 13 的 AXFacade（_AXUIElementGetWindow 配对 + 属性读写门面）并行开发中；
-//    本文件自含 ≈20 行最小实现，票 14 接线 AXFacade 后由其整体替代并删除本文件。
-// 写法照 05 spike / VerifyCLI：dlsym 取 _AXUIElementGetWindow，wid == CGWindowNumber。
+// MinimalAXReader.swift — ticket 12's self-contained minimal public AX reader (spec §7.5: AX only on persistence/live-collection paths;
+// batch AXMinimized reads for ordered-out candidates, see Core.LiveWindowSet; fullscreen detection now uses SLS Space kind, not AXFullScreen).
+// ⚠️ Ticket 13's AXFacade (_AXUIElementGetWindow pairing + attribute read/write facade) is developed in parallel;
+//    this file holds a minimal ≈20-line implementation, to be replaced and deleted when ticket 14 wires AXFacade.
+// Pattern follows spike 05 / VerifyCLI: resolve _AXUIElementGetWindow with dlsym, wid == CGWindowNumber.
 
-/// 一次 AX 探测结果（按候选窗口逐个查询，写盘路径个位数次）
+/// One AX probe result (queried per candidate window; single-digit calls on the write path).
 public struct WindowAXState: Sendable {
     public let minimized: Bool
     public let fullScreen: Bool
@@ -20,23 +20,23 @@ public struct WindowAXState: Sendable {
     }
 }
 
-/// AX 探测接缝：拍快照组装与恢复实况收集按需调用（CG 采样本身零 AX）；测试注入 FakeAXProber 计数调用。
+/// AX probe seam: snapshot composition and restore live collection call on demand (CG sampling itself uses zero AX); tests inject FakeAXProber to count calls.
 public protocol WindowAXProbing: Sendable {
     func probe(pid: Int32, windowID: UInt32) -> WindowAXState
 
-    /// 批量 minimized 探测（Core.LiveWindowSet 用）：返回其中 AXMinimized 为真者。
-    /// 生产实现按 pid 分组、每个 app 读一次 AXWindows（不得逐窗全量遍历）
+    /// Batch minimized probe (for Core.LiveWindowSet): return candidates whose AXMinimized is true.
+    /// Production groups by pid and reads AXWindows once per app (never fully traverse apps per window).
     func minimizedWindowIDs(_ windows: [CGWindowSample]) -> Set<UInt32>
 }
 
 public extension WindowAXProbing {
-    /// 缺省：逐窗 probe（测试假体/模拟接缝用；生产 MinimalAXReader 覆写为按 pid 批量）
+    /// Default: per-window probe (test fakes/simulation seams; production MinimalAXReader overrides with pid batches).
     func minimizedWindowIDs(_ windows: [CGWindowSample]) -> Set<UInt32> {
         Set(windows.filter { probe(pid: $0.pid, windowID: $0.windowID).minimized }.map(\.windowID))
     }
 }
 
-/// 最小公开 AX 读取器（票 14 接线 AXFacade 后替代）
+/// Minimal public AX reader (replaced when ticket 14 wires AXFacade).
 public struct MinimalAXReader: WindowAXProbing {
     private typealias GetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<UInt32>) -> AXError
 
@@ -66,8 +66,8 @@ public struct MinimalAXReader: WindowAXProbing {
         return WindowAXState(minimized: false, fullScreen: false)
     }
 
-    /// 按 pid 批量：AXFacade.makeWindowIndex 每个 app 只读一次 AXWindows（各 pid 并发、单 app 限时），
-    /// 再按 wid 查表读 AXMinimized
+    /// Batch by pid: AXFacade.makeWindowIndex reads AXWindows once per app (concurrent pids, per-app timeout),
+    /// then look up by wid and read AXMinimized.
     public func minimizedWindowIDs(_ windows: [CGWindowSample]) -> Set<UInt32> {
         let pids = Set(windows.map(\.pid).filter { $0 > 0 })
         guard !pids.isEmpty else { return [] }
@@ -77,7 +77,7 @@ public struct MinimalAXReader: WindowAXProbing {
         })
     }
 
-    /// 单 app AX 消息超时（秒）：防无响应进程拖住整批（同 AXGeometryWriter.prepare 口径）
+    /// Per-app AX message timeout (seconds): prevent an unresponsive process from blocking the batch (same policy as AXGeometryWriter.prepare).
     private static let messagingTimeoutPerApp: Float = 1.5
 
     private static func boolAttr(_ el: AXUIElement, _ name: String) -> Bool {
