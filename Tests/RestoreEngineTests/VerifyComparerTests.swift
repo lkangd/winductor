@@ -2,9 +2,9 @@
 import RestoreEngine
 import XCTest
 
-// VerifyComparer 单测 — verify 全量比对核心（spec §9.1，票 14）。
-// 预期 SKIP 集推导与恢复管线共用同一份 Core.ConservativeMatcher（08 #1）；
-// PASS = 几何精确 + 屏幕归属 + Space 归属全比对通过（数据缺失的维度不阻断，标注未比对）。
+// Full Verifier comparison tests (spec §9.1, ticket 14).
+// Expected SKIP derivation shares Core.ConservativeMatcher with restoration (08 #1).
+// PASS requires geometry, display and Space ownership; unavailable dimensions do not block.
 
 final class VerifyComparerTests: XCTestCase {
     let snapshot = Snapshot(
@@ -42,7 +42,7 @@ final class VerifyComparerTests: XCTestCase {
         XCTAssertEqual(results[0].displayMatched, true)
         XCTAssertEqual(results[0].spaceMatched, true)
         XCTAssertEqual(results[0].geometryDelta ?? 1, 0, accuracy: 1e-9)
-        // 快照外应用（com.t.gone 未运行）→ SKIP 推导 reason=app-not-running
+        // The snapshot application com.t.gone is not running: expected SKIP.
         XCTAssertEqual(results[1].verdict, .skip(reason: "app-not-running"))
     }
 
@@ -50,7 +50,7 @@ final class VerifyComparerTests: XCTestCase {
         let live = [LiveWindow(cgWindowID: 101, bundleID: "com.t.a", title: "Doc",
                                x: 0.2, y: 0.1, w: 0.4, h: 0.4, minimized: false)]
         guard case .fail(let reasons) = compare(live: live)[0].verdict else {
-            return XCTFail("应判 FAIL")
+            return XCTFail("Expected FAIL")
         }
         XCTAssertEqual(reasons, ["geometry"])
     }
@@ -61,7 +61,7 @@ final class VerifyComparerTests: XCTestCase {
         guard case .fail(let reasons) = compare(
             live: live,
             spaces: [101: World.entry("A-uuid", index: 2, id: 6)])[0].verdict else {
-            return XCTFail("应判 FAIL")
+            return XCTFail("Expected FAIL")
         }
         XCTAssertEqual(reasons, ["space"])
     }
@@ -72,14 +72,14 @@ final class VerifyComparerTests: XCTestCase {
         guard case .fail(let reasons) = compare(
             live: live, displays: [101: "B-uuid"],
             spaces: [101: World.entry("B-uuid", index: 1, id: 7)])[0].verdict else {
-            return XCTFail("应判 FAIL")
+            return XCTFail("Expected FAIL")
         }
-        // 期望 Space 是 A 屏的桌面（按 Space 身份比，票 15）：落在 B 屏 #1 同时不符屏与 Space
+        // Target Space belongs to display A: display B #1 mismatches both ownership dimensions.
         XCTAssertEqual(reasons, ["display", "space"])
     }
 
     func testMissingSpaceDataDoesNotBlockPass() throws {
-        // Space 数据不可用（降级）：该维度未比对不阻断 PASS（雏形口径，spec §8.5 降级阶梯）
+        // Unavailable Space data leaves that dimension unchecked without blocking PASS (§8.5).
         let live = [LiveWindow(cgWindowID: 101, bundleID: "com.t.a", title: "Doc",
                                x: 0.1, y: 0.1, w: 0.4, h: 0.4, minimized: false)]
         let results = compare(live: live, spaces: [:])
@@ -88,7 +88,7 @@ final class VerifyComparerTests: XCTestCase {
     }
 
     func testUnmatchedSameAppSkipsWithUnmatchedReason() throws {
-        // 同应用在跑但标题/几何都配不上 → SKIP reason=unmatched（预期跳过集推导）
+        // Running application with neither title nor geometry match: expected unmatched SKIP.
         let live = [LiveWindow(cgWindowID: 101, bundleID: "com.t.a", title: "New Tab",
                                x: 0.9, y: 0.9, w: 0.4, h: 0.4, minimized: false)]
         let results = compare(live: live)
@@ -96,7 +96,7 @@ final class VerifyComparerTests: XCTestCase {
         XCTAssertEqual(results[1].verdict, .skip(reason: "app-not-running"))
     }
 
-    /// 标题变了（如文档改名）但几何兜底配上：照常核验，并标出经兜底配对（verify 报告据此注明新旧标题）
+    /// A renamed title with matching geometry is flagged for reporting both titles.
     func testGeometryFallbackMatchIsFlagged() throws {
         let live = [LiveWindow(cgWindowID: 101, bundleID: "com.t.a", title: "Doc (edited)",
                                x: 0.1, y: 0.1, w: 0.4, h: 0.4, minimized: false)]
@@ -109,9 +109,9 @@ final class VerifyComparerTests: XCTestCase {
         XCTAssertEqual(exact[0].viaGeometryFallback, false)
     }
 
-    // MARK: display-presets 票 15 — Space 比对与恢复落位同口径（同屏用户桌面序号映射，Core 共用一份）
+    // MARK: - Space mapping shared with restoration (display-presets ticket 15)
 
-    /// 单屏 A：快照 [u,u,FS,FS] 窗在 #2；实况 [u,FS,FS,u]（用户把全屏 Space 挪到前面）
+    /// Display A: snapshot [u,u,FS,FS] window #2; live [u,FS,FS,u] after fullscreen reordering.
     func reorderedCompare(liveSpaceIndexOfWindow index: Int) -> VerifyEntryResult {
         let snapshot = Snapshot(
             capturedAt: Date(),
@@ -134,7 +134,7 @@ final class VerifyComparerTests: XCTestCase {
     }
 
     func testReorderedSpacesWindowOnMappedUserDesktopPasses() throws {
-        // 快照第 2 个用户桌面 → 实况第 2 个用户桌面 #4：恢复落在这里，verify 须判通过
+        // Snapshot user desktop 2 maps to live user desktop 2 at #4; verification must pass.
         let result = reorderedCompare(liveSpaceIndexOfWindow: 4)
         XCTAssertEqual(result.verdict, .pass)
         XCTAssertEqual(result.spaceMatched, true)
@@ -142,7 +142,7 @@ final class VerifyComparerTests: XCTestCase {
     }
 
     func testReorderedSpacesWindowOnSameAbsoluteIndexFails() throws {
-        // 同绝对 index #2 在实况是全屏 Space：不是恢复目标 → space 失败
+        // Absolute index #2 is now fullscreen, so it fails target Space ownership.
         let result = reorderedCompare(liveSpaceIndexOfWindow: 2)
         XCTAssertEqual(result.verdict, .fail(reasons: ["space"]))
         XCTAssertEqual(result.spaceMatched, false)

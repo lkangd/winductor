@@ -31,6 +31,7 @@ let package = Package(
         ),
         .testTarget(name: "DebugCLITests", dependencies: ["DebugCLI", "Localization", "Core", "RestoreEngine"]),
         .testTarget(name: "MenubarKitTests", dependencies: ["Localization", "MenubarKit"]),
+        .testTarget(name: "VerifyCLITests", dependencies: ["VerifyCLI", "Localization", "Core"]),
         .testTarget(name: "CoreTests", dependencies: ["Localization", "Core"]),
         .testTarget(name: "SnapshotEngineTests", dependencies: ["Localization", "SnapshotEngine", "Core"]),
         .testTarget(name: "RestoreEngineTests", dependencies: ["Localization", "RestoreEngine", "Core"]),

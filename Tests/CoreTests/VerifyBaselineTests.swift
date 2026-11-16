@@ -1,9 +1,10 @@
 import CoreGraphics
+import Localization
 import XCTest
 @testable import Core
 
-// VerifyBaselineTests — 验证器比对基准口径（spec §7）。
-// 接缝：VerifyBaseline.parse（参数 → 基准来源）与 VerifyBaseline.resolve（来源 + 预设存储 + 当前拓扑 → 快照）。
+// Verifier baseline selection tests (spec §7).
+// Public seams: argument parsing and baseline resolution against an isolated Preset store.
 final class VerifyBaselineTests: XCTestCase {
     private var root: URL!
     private var store: PresetStore!
@@ -41,39 +42,39 @@ final class VerifyBaselineTests: XCTestCase {
                                           x: 0, y: 0, w: 0.5, h: 0.5, minimized: false)])
     }
 
-    // MARK: 基准解析
+    // MARK: - Baseline resolution
 
-    /// 缺省基准 = 当前拓扑最近一次恢复所用的预设（不是自动、不是最近保存）
+    /// Default to the last restored Preset, independent of Auto Preset and save order.
     func testDefaultBaselineIsLastRestoredPresetOfCurrentTopology() throws {
         let work = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         let demo = try store.addPreset(name: "演示", snapshot: snap("b"), topology: dual())
         _ = try store.addPreset(name: "阅读", snapshot: snap("c"), topology: dual())
         try store.recordRestored(presetID: demo.id, topologyKey: dual().identity.key)
-        // 其他拓扑的最近恢复不串
+        // Another Topology’s last restore must not affect the current baseline.
         let solo = try store.addPreset(name: "单屏", snapshot: snap("s"), topology: single())
         try store.recordRestored(presetID: solo.id, topologyKey: single().identity.key)
 
         let preset = try VerifyBaseline.lastRestored.resolvePreset(in: store, topology: dual())
         XCTAssertEqual(preset.id, demo.id)
         XCTAssertEqual(preset.snapshot, snap("b"))
-        XCTAssertNotEqual(preset.id, work.id, "自动预设不是缺省基准")
+        XCTAssertNotEqual(preset.id, work.id, "Auto Preset is not the default baseline")
     }
 
-    /// 当前拓扑从未恢复过 / 无预设 / 镜像中 → 无比对基准
+    /// Never restored, no Presets, and mirrored displays all lack a comparison baseline.
     func testDefaultBaselineMissingIsNoBaseline() throws {
-        assertNoBaseline(try VerifyBaseline.lastRestored.resolvePreset(in: store, topology: dual()), "拓扑无预设")
+        assertNoBaseline(try VerifyBaseline.lastRestored.resolvePreset(in: store, topology: dual()), "No Presets for the Topology")
         _ = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
-        assertNoBaseline(try VerifyBaseline.lastRestored.resolvePreset(in: store, topology: dual()), "从未恢复")
+        assertNoBaseline(try VerifyBaseline.lastRestored.resolvePreset(in: store, topology: dual()), "Never restored")
 
         let work = try XCTUnwrap(store.topology(key: dual().identity.key)?.presets.first)
         try store.recordRestored(presetID: work.id, topologyKey: dual().identity.key)
-        assertNoBaseline(try VerifyBaseline.lastRestored.resolvePreset(in: store, topology: dual(mirrored: true)), "镜像中")
+        assertNoBaseline(try VerifyBaseline.lastRestored.resolvePreset(in: store, topology: dual(mirrored: true)), "Mirrored")
     }
 
-    /// --preset 按名称取当前拓扑下的预设（名称去首尾空白后精确比较）；别的拓扑同名预设不算
+    /// Trim names and resolve only within the current Topology.
     func testNamedPresetResolvesWithinCurrentTopologyOnly() throws {
         XCTAssertThrowsError(try VerifyBaseline.preset(name: "工作").resolvePreset(in: store, topology: dual())) { error in
-            XCTAssertEqual(error as? VerifyBaselineError, .presetNotFound(name: "工作", available: []), "拓扑无预设")
+            XCTAssertEqual(error as? VerifyBaselineError, .presetNotFound(name: "工作", available: []), "No Presets for the Topology")
         }
         _ = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         let demo = try store.addPreset(name: "演示", snapshot: snap("b"), topology: dual())
@@ -94,16 +95,16 @@ final class VerifyBaselineTests: XCTestCase {
         }
     }
 
-    // MARK: 参数
+    // MARK: - Arguments
 
-    /// 三种来源：缺省 = 最近恢复预设；--preset <名称>；--snapshot <文件>
+    /// Sources: last restored, --preset <name>, and --snapshot <file>.
     func testParseThreeSources() throws {
         XCTAssertEqual(try VerifyBaseline.parse([]), .lastRestored)
         XCTAssertEqual(try VerifyBaseline.parse(["--preset", "工作"]), .preset(name: "工作"))
         XCTAssertEqual(try VerifyBaseline.parse(["--snapshot", "/tmp/a.json"]), .snapshotFile(path: "/tmp/a.json"))
     }
 
-    /// --preset 与 --snapshot 互斥；缺值、未知参数、重复给定都是用法错误
+    /// Reject mutually exclusive options, missing values, unknown flags and duplicates.
     func testParseRejectsConflictingOrMalformedArguments() {
         for args in [["--preset", "工作", "--snapshot", "/tmp/a.json"],
                      ["--preset", "工作", "--preset", "演示"],
@@ -114,5 +115,34 @@ final class VerifyBaselineTests: XCTestCase {
                 guard case VerifyBaselineError.usage = error else { return XCTFail("\(args): \(error)") }
             }
         }
+    }
+}
+
+extension VerifyBaselineTests {
+    func testUsageErrorsLocalizeWithoutTranslatingTheArgument() throws {
+        for (language, expected) in [(Language.english, "Unknown argument --未知"),
+                                     (.simplifiedChinese, "未知参数 --未知"),
+                                     (.traditionalChinese, "未知引數 --未知")] {
+            XCTAssertThrowsError(try VerifyBaseline.parse(["--未知"])) { error in
+                XCTAssertEqual((error as? VerifyBaselineError)?.message(localization: Localization(language: language)), expected)
+            }
+        }
+    }
+}
+
+extension VerifyBaselineTests {
+    func testBaselineSelectionErrorsPreserveNamesAndKeepDiagnosticsIndependentOfLanguage() {
+        let missing = VerifyBaselineError.presetNotFound(name: "我的 Preset", available: ["演示", "Demo"])
+        for (language, expected) in [(Language.english, "No Preset named"),
+                                     (.simplifiedChinese, "当前屏幕排列下没有"),
+                                     (.traditionalChinese, "目前螢幕排列中沒有")] {
+            let localization = Localization(language: language)
+            let message = missing.message(localization: localization)
+            XCTAssertTrue(message.hasPrefix(expected))
+            XCTAssertTrue(message.contains("「我的 Preset」"))
+            XCTAssertTrue(message.contains("「演示」 「Demo」"))
+            XCTAssertTrue(VerifyBaselineError.noBaseline(.noPresets("external-key")).message(localization: localization).contains("external-key"))
+        }
+        XCTAssertEqual(String(describing: VerifyBaselineError.usage(.unknownArgument("--value"))), "usage(Core.VerifyBaselineError.Usage.unknownArgument(\"--value\"))")
     }
 }
