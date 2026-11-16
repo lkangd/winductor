@@ -209,13 +209,13 @@ developer_id() {
 
 has_developer_id() { [[ -n "$(developer_id)" ]]; }
 
-# wait_until "说明" 命令…：反复检测直到命令成功；人工完成后回车重测，输入 q 退出向导。
+# wait_until "description" command…: retry until success; press Enter after the manual step, or q to quit.
 wait_until() {
   local what="$1" reply=""; shift
   until "$@" >/dev/null 2>&1; do
-    printf '  %s%s 尚未就绪；完成后回车重新检测（q 退出，之后可重新运行本向导）%s ' "$DIM" "$what" "$RESET"
+    printf '  %s%s is not ready; press Enter to retry after completion (q quits; rerun this wizard later)%s ' "$DIM" "$what" "$RESET"
     read -r reply || exit 1
-    [[ "$reply" == "q" ]] && { note "已退出；重新运行 make setup-dist 会跳过已完成的步骤。"; exit 0; }
+    [[ "$reply" == "q" ]] && { note "Exited; rerunning make setup-dist skips completed steps."; exit 0; }
   done
   printf '  %s✓ %s%s\n' "$GREEN" "$what" "$RESET"
 }
@@ -225,108 +225,108 @@ run_wizard() {
 cd "$(dirname "$0")/.."
 TOTAL_STAGES=6
 
-banner "Winductor Developer ID 分发前置设置"
+banner "Winductor Developer ID distribution setup"
 
 # ──────────────────────────────────────────────────────────────────────────
-stage "加入 Apple Developer Program"
+stage "Join the Apple Developer Program"
 if [[ -n "$(developer_id)" ]]; then
-  say "钥匙串里已有 Developer ID 证书，说明账号已付费，跳过。"
+  say "A Developer ID certificate is already in Keychain; the account is enrolled. Skipping."
 else
-  say "Developer ID 证书只有付费账号（99 美元/年）的 Account Holder 能创建。"
+  say "Only the Account Holder of a paid membership (USD 99/year) can create Developer ID certificates."
   open_url "https://developer.apple.com/programs/enroll/"
-  step "用你的 Apple ID 登录，选择以个人（Individual）身份加入并付款。"
-  step "等待审核通过的邮件（通常 1–2 天）。"
-  if ! confirm "会员资格已经生效了吗？"; then
-    note "审核通过后重新运行 make setup-dist 即可，从这一步继续。"
+  step "Sign in with your Apple ID, enroll as an Individual, and pay."
+  step "Wait for the approval email (usually 1–2 days)."
+  if ! confirm "Is your membership active"; then
+    note "After approval, rerun make setup-dist to resume here."
     exit 0
   fi
 fi
-pause "回车继续"
+pause "Press Enter to continue"
 
 # ──────────────────────────────────────────────────────────────────────────
-stage "创建 Developer ID Application 证书"
+stage "Create a Developer ID Application certificate"
 if [[ -z "$(developer_id)" ]]; then
-  open -a Xcode >/dev/null 2>&1 || warn "没能打开 Xcode，请手动打开"
-  step "Xcode → Settings… → Accounts，左侧没有你的 Apple ID 就点 + 登录。"
-  step "选中你的个人 Team → Manage Certificates…"
-  step "左下角 + → 选「Developer ID Application」，完成后关闭窗口。"
-  wait_until "Developer ID Application 证书" has_developer_id
+  open -a Xcode >/dev/null 2>&1 || warn "Could not open Xcode; open it manually"
+  step "Xcode → Settings… → Accounts; if your Apple ID is absent on the left, click + to sign in."
+  step "Select your personal Team → Manage Certificates…"
+  step "Click + at the lower left → Developer ID Application; close the window when done."
+  wait_until "Developer ID Application certificate" has_developer_id
 fi
-say "已找到：$(developer_id)"
-pause "回车继续"
+say "Found: $(developer_id)"
+pause "Press Enter to continue"
 
 # ──────────────────────────────────────────────────────────────────────────
-stage "导出 .p12 私密备份"
-say "私钥只存在这台 Mac 的钥匙串里；丢了就只能新建证书，所有用户都要重新授权。"
+stage "Export a private .p12 backup"
+say "The private key exists only in this Mac’s Keychain; losing it requires a new certificate and reauthorization by every user."
 open -a "Keychain Access" >/dev/null 2>&1 || true
-step "钥匙串访问 → 左侧「登录」→ 顶部「我的证书」。"
-step "右键「$(developer_id)」→ 导出…，格式选「个人信息交换 (.p12)」，设一个强密码。"
-step "存到私密位置（私人云盘或加密盘），不要放进任何 git 仓库。"
-pause "备份好后回车继续"
+step "Keychain Access → login on the left → My Certificates at the top."
+step "Right-click $(developer_id) → Export…; choose Personal Information Exchange (.p12) and a strong password."
+step "Save in private storage (a private cloud drive or encrypted disk), outside all Git repositories."
+pause "Press Enter after completing the backup"
 
 # ──────────────────────────────────────────────────────────────────────────
-stage "保存公证凭据"
+stage "Save notarization credentials"
 if xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; then
-  say "钥匙串里已有可用的公证凭据「$NOTARY_PROFILE」，跳过。"
+  say "Usable notarization credentials for $NOTARY_PROFILE already exist in Keychain. Skipping."
 else
   TEAM_ID="$(developer_id | sed -n 's/.*(\([A-Z0-9]*\))$/\1/p')"
-  say "公证需要 Apple ID + App 专用密码 + Team ID，存进钥匙串后脚本按名字「$NOTARY_PROFILE」读取。"
+  say "Notarization requires an Apple ID, app-specific password, and Team ID; scripts read the saved Keychain profile $NOTARY_PROFILE."
   open_url "https://account.apple.com/account/manage"
-  step "登录与安全 → App 专用密码 → 生成一个，名字可填 winductor-notary，复制密码。"
-  ask APPLE_ID "Apple ID 邮箱："
-  ask_secret APP_PASSWORD "App 专用密码（形如 xxxx-xxxx-xxxx-xxxx，输入不回显）："
-  say "Team ID：$TEAM_ID（取自证书名）"
+  step "Sign-In and Security → App-Specific Passwords → generate one, name it winductor-notary, and copy the password."
+  ask APPLE_ID "Apple ID email:"
+  ask_secret APP_PASSWORD "App-specific password (xxxx-xxxx-xxxx-xxxx; input hidden):"
+  say "Team ID: $TEAM_ID (from certificate name)"
   xcrun notarytool store-credentials "$NOTARY_PROFILE" \
     --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD"
   unset APP_PASSWORD
-  wait_until "公证凭据「$NOTARY_PROFILE」" xcrun notarytool history --keychain-profile "$NOTARY_PROFILE"
+  wait_until "Notarization credentials for $NOTARY_PROFILE" xcrun notarytool history --keychain-profile "$NOTARY_PROFILE"
 fi
-pause "回车继续"
+pause "Press Enter to continue"
 
 # ──────────────────────────────────────────────────────────────────────────
-stage "GitHub 仓库"
+stage "GitHub repository"
 if ! gh auth status >/dev/null 2>&1; then
-  say "gh 未登录，下面会启动 gh auth login，按提示在浏览器里授权。"
+  say "gh is not authenticated; gh auth login will start next. Follow the browser authorization prompts."
   gh auth login
 fi
 if git remote get-url origin >/dev/null 2>&1; then
-  say "已有 origin：$(git remote get-url origin)，跳过建仓。"
+  say "origin already exists: $(git remote get-url origin). Skipping repository creation."
 else
-  ask REPO_NAME "GitHub 仓库名（直接回车用 winductor）："
+  ask REPO_NAME "GitHub repository name (Enter for winductor):"
   REPO_NAME="${REPO_NAME:-winductor}"
   VISIBILITY="--private"
-  note "私有仓库的 Releases 只有你能下载；要给别人下载就选公开。"
-  confirm "设为公开仓库？" && VISIBILITY="--public"
+  note "Only authorized users can download private repository releases; choose public to share downloads with everyone."
+  confirm "Make the repository public" && VISIBILITY="--public"
   gh repo create "$REPO_NAME" "$VISIBILITY" --source . --remote origin --push
 fi
-wait_until "origin 远程仓库" git ls-remote origin
-pause "回车继续"
+wait_until "origin remote repository" git ls-remote origin
+pause "Press Enter to continue"
 
 # ──────────────────────────────────────────────────────────────────────────
-stage "切换到新签名并重新授权"
-say "旧签名留下的授权（旧 bundle ID，以及过渡期自签证书签的同 bundle ID）都已无效，先清掉，再用 Developer ID 构建并授权一次。"
+stage "Switch to the new signature and reauthorize"
+say "Permissions from old signatures (the old bundle ID and the same bundle ID signed with the transitional self-signed certificate) are invalid. Clear them, build with Developer ID, then authorize again."
 for bundle in "$LEGACY_BUNDLE_ID" "$BUNDLE_ID"; do
   for service in Accessibility ScreenCapture; do
-    tccutil reset "$service" "$bundle" >/dev/null 2>&1 || warn "清理 $bundle 的 $service 授权失败，可在系统设置里手动删掉旧条目"
+    tccutil reset "$service" "$bundle" >/dev/null 2>&1 || warn "Could not clear $service permission for $bundle; remove the old entry manually in System Settings"
   done
 done
 for cert in "${LEGACY_CERTS[@]}"; do
   if security find-certificate -c "$cert" >/dev/null 2>&1 \
-    && confirm "删除钥匙串里不再使用的自签证书「$cert」（含私钥，不可恢复）？"; then
+    && confirm "Delete unused self-signed certificate $cert from Keychain (including its private key; irreversible)"; then
     security delete-identity -c "$cert" >/dev/null 2>&1 \
       || security delete-certificate -c "$cert" >/dev/null 2>&1 \
-      || warn "删除失败，可在钥匙串访问里手动删除"
+      || warn "Deletion failed; remove it manually in Keychain Access"
   fi
 done
 pkill -x Winductor 2>/dev/null || true
 bash Scripts/make-app.sh
 open build/Winductor.app
-step "按应用引导依次打开：辅助功能 → 屏幕与系统录音（系统设置 → 隐私与安全性）。"
-step "两项都打开后，退出并重新打开 Winductor 一次让授权生效。"
-pause "授权完成后回车"
+step "Follow the app guidance to enable Accessibility, then Screen & System Audio Recording (System Settings → Privacy & Security)."
+step "After enabling both, quit and reopen Winductor once to activate the permissions."
+pause "Press Enter after authorization"
 
 finish
-say "以后发布：改 VERSION 并提交，然后 make release。"
+say "For future releases: update VERSION and commit, then run make release."
 printf '\n'
 }
 

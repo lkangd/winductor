@@ -1,27 +1,27 @@
-// brand-subject.swift — 一次性派生：白底应用图标原图 → 透明底主体（ui-refactor 票 08）。
-// 用法（仓库根）：swiftc -O Scripts/brand-subject.swift -o /tmp/brand-subject && /tmp/brand-subject <Approved_Original_1254.png> Resources/Brand
-// 输入：用户批准的原图（1254×1254 RGB 白底、无 alpha；主 checkout assets/Winductor-All-Icon-Sizes-REPACK/）。
-// 产出：
-//   AppIconSubject.png           透明底主体，按 alpha 外接框裁切（关于页 / 界面用）
-//   AppIcon.icon/Assets/Subject.png  1024 画布前景，构图与已批准 1024 图标一致（Icon Composer 图层）
-// 方法：
-//   1) 从四边 flood fill：浅色（255 − min(rgb) ≤ 70）且相邻像素色差 ≤ 3 的连通区 = 背景（含柔和投影），alpha 置 0。
-//   2) 白描边与投影平滑相接、颜色上分不开的两处手工封口：指挥棒（胶囊形，解析覆盖率抗锯齿）、
-//      头部描边左下段（该区域内按「到头发深色像素距离 ≤ 22px」重建描边外缘）。坐标均为原图像素。
-//   3) 主体距背景 ≤ 2.5px 的边缘带：取内部色 F（距背景 ≥ 3.5px 的最近像素）与局部背景色 W 线性解混求 alpha，去白边。
-// 换原图须重新标定第 2 步的坐标。
+// brand-subject.swift — One-time derivation: original app icon on white → transparent subject (ui-refactor ticket 08).
+// Usage (repository root): swiftc -O Scripts/brand-subject.swift -o /tmp/brand-subject && /tmp/brand-subject <Approved_Original_1254.png> Resources/Brand
+// Input: user-approved original (1254×1254 RGB on white, no alpha; main checkout assets/Winductor-All-Icon-Sizes-REPACK/).
+// Outputs:
+//   AppIconSubject.png           Transparent subject, cropped to alpha bounds (About page / UI)
+//   AppIcon.icon/Assets/Subject.png  Foreground on a 1024 canvas, matching the approved 1024 icon composition (Icon Composer layer)
+// Method:
+//   1) Flood fill from four edges: connected light pixels (255 − min(rgb) ≤ 70) with adjacent color difference ≤ 3 form the background (including soft shadow); set alpha to 0.
+//   2) Manually seal two gaps where white outlines blend into shadows: baton (capsule with analytical coverage antialiasing),
+//      and lower-left head outline (reconstruct the outer edge within 22px of dark hair pixels). Coordinates use original-image pixels.
+//   3) For subject edges ≤ 2.5px from background, linearly unmix interior F (nearest pixel ≥ 3.5px from background) and local background W to recover alpha and remove white fringing.
+// Recalibrate step 2 coordinates when changing the original image.
 import AppKit
 
 let args = CommandLine.arguments
 guard args.count == 3 else {
-    print("用法：brand-subject <原图.png> <输出目录>")
+    print("Usage: brand-subject <original.png> <output-directory>")
     exit(2)
 }
 
 let maxLightness = 70.0, maxStep = 3.0, band = 2.5, interior = 3.5
 let batons: [(x0: Double, y0: Double, x1: Double, y1: Double, r: Double)] = [(816.2, 410.5, 780, 545, 21.6)]
 let outlineZone = (x0: 370, y0: 740, x1: 530, y1: 850), hairMaxY = 812, outlineRadius = 22.0
-// 已批准 1024 图标 = 原图 × 0.98571 后平移 (−106.1, −114.3)（两图主体外接框求得）
+// Approved 1024 icon = original × 0.98571, translated by (−106.1, −114.3), derived from subject bounds in both images
 let iconScale = 0.98571, iconOffset = (x: -106.1, y: -114.3)
 
 let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: args[1]) as CFURL, nil)!
@@ -34,7 +34,7 @@ func rgbaContext(_ cw: Int, _ ch: Int) -> CGContext {
 }
 let input = rgbaContext(w, h)
 input.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-let pixels = input.data!.bindMemory(to: UInt8.self, capacity: n * 4) // 行序自上而下
+let pixels = input.data!.bindMemory(to: UInt8.self, capacity: n * 4) // Rows run top to bottom
 var color = [SIMD3<Double>](repeating: .zero, count: n)
 for i in 0 ..< n {
     color[i] = SIMD3(Double(pixels[i * 4]), Double(pixels[i * 4 + 1]), Double(pixels[i * 4 + 2]))
@@ -45,7 +45,7 @@ func step(_ i: Int, _ j: Int) -> Double {
     return max(abs(v.x), abs(v.y), abs(v.z))
 }
 
-// 手工封口：覆盖率 1 的像素挡住 flood，部分覆盖的像素按覆盖率给 alpha
+// Manual seals: full-coverage pixels block flood fill; partial pixels receive coverage-based alpha
 var keep = [Double](repeating: 0, count: n)
 for y in 0 ..< h {
     for x in 0 ..< w {
@@ -62,7 +62,7 @@ var hair = [(Int, Int)]()
 for y in (outlineZone.y0 - 30) ..< hairMaxY {
     for x in (outlineZone.x0 - 30) ..< (outlineZone.x1 + 30) {
         let c = color[y * w + x]
-        if c.max() < 170, c.max() - c.min() < 60 { hair.append((x, y)) } // 深色低饱和 = 头发（排除绿色窗）
+        if c.max() < 170, c.max() - c.min() < 60 { hair.append((x, y)) } // Dark, low-saturation pixels identify hair (excluding the green window)
     }
 }
 for y in outlineZone.y0 ..< outlineZone.y1 {
@@ -75,7 +75,7 @@ for y in outlineZone.y0 ..< outlineZone.y1 {
     }
 }
 
-// 1) 背景 flood fill
+// 1) Background flood fill
 var background = [Bool](repeating: false, count: n)
 var stack = [Int]()
 for x in 0 ..< w { stack += [x, (h - 1) * w + x] }
@@ -93,7 +93,7 @@ while let i = stack.popLast() {
     }
 }
 
-// 3) 边缘解混
+// 3) Edge unmixing
 let radius = 6
 var distanceToBackground = [Double](repeating: .infinity, count: n)
 for y in 0 ..< h {
@@ -131,7 +131,7 @@ for y in 0 ..< h {
         let bg = bgCount > 0 ? bgSum / bgCount : SIMD3(repeating: 254)
         let span = inner - bg
         let spanSquared = (span * span).sum()
-        guard spanSquared > 900 else { continue } // 内部色与背景太近（白描边外缘）：无法解混，保持不透明
+        guard spanSquared > 900 else { continue } // Interior and background colors too similar (outer white outline): cannot unmix; keep opaque
         let a = max(0, min(1, ((color[i] - bg) * span).sum() / spanSquared))
         alpha[i] = max(a, keep[i])
         output[i] = a < 0.3 ? inner
@@ -153,7 +153,7 @@ let subject = subjectContext.makeImage()!
 func save(_ image: CGImage, _ path: String) {
     let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil)!
     CGImageDestinationAddImage(dest, image, nil)
-    guard CGImageDestinationFinalize(dest) else { fatalError("写入失败：\(path)") }
+    guard CGImageDestinationFinalize(dest) else { fatalError("Write failed: \(path)") }
 }
 let outDir = args[2]
 save(subject.cropping(to: CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1))!,
@@ -164,4 +164,4 @@ let drawnHeight = Double(h) * iconScale
 icon.draw(subject, in: CGRect(x: iconOffset.x, y: 1024 - (iconOffset.y + drawnHeight),
                               width: Double(w) * iconScale, height: drawnHeight))
 save(icon.makeImage()!, outDir + "/AppIcon.icon/Assets/Subject.png")
-print("主体外接框（原图像素）：x \(minX) y \(minY) w \(maxX - minX + 1) h \(maxY - minY + 1)")
+print("Subject bounds (original-image pixels): x \(minX) y \(minY) w \(maxX - minX + 1) h \(maxY - minY + 1)")
