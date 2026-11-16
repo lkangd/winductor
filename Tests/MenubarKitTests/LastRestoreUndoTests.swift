@@ -1,3 +1,4 @@
+import Localization
 import Foundation
 import SpaceAdapter
 import XCTest
@@ -6,6 +7,30 @@ import XCTest
 @testable import RestoreEngine
 
 final class LastRestoreUndoTests: XCTestCase {
+    func testUndoNotificationsUseSelectedLanguageAndPreserveTechnicalDetails() {
+        let cases: [(Language, String, String, String)] = [
+            (.english, "Undo complete", "No Undo Snapshot available", "Exit fullscreen"),
+            (.simplifiedChinese, "撤销完成", "无可用回滚快照", "退出全屏"),
+            (.traditionalChinese, "復原完成", "沒有可用的復原快照", "結束全螢幕"),
+        ]
+        for (language, title, missing, instruction) in cases {
+            let localization = Localization(language: language, region: Locale(identifier: "en_US"))
+            let undo = LastRestoreUndo(performer: performer, readiness: { true }, enqueue: { $0() },
+                notifier: notifier, refresh: {}, localization: localization)
+            performer.outcome = .success(UndoReport(okCount: 4, skipCount: 2, failCount: 0, matchedCount: 4,
+                untouchedLiveCount: 0, undoSnapshotURL: URL(fileURLWithPath: "/tmp/undo.json"), fullscreenPendingCount: 2))
+            undo.request()
+            XCTAssertEqual(notifier.deliveries.last?.title, title)
+            XCTAssertTrue(notifier.deliveries.last?.body.contains(instruction) == true)
+            performer.outcome = .failure(RestoreEngineError.undoSnapshotMissing)
+            undo.request()
+            XCTAssertTrue(notifier.deliveries.last?.body.contains(missing) == true)
+            performer.outcome = .failure(RestoreEngineError.undoSnapshotCorrupt("外部 EIO /tmp/原名"))
+            undo.request()
+            XCTAssertTrue(notifier.deliveries.last?.body.contains("外部 EIO /tmp/原名") == true)
+        }
+    }
+
     private var performer: TestUndoPerformer!
     private var notifier: TestNotificationRecorder!
     private var ready = true
@@ -27,7 +52,7 @@ final class LastRestoreUndoTests: XCTestCase {
                             if queuedExecution { queued.append(work) } else { work() }
                         },
                         notifier: notifier,
-                        refresh: { [unowned self] in refreshes += 1 })
+                        refresh: { [unowned self] in refreshes += 1 }, localization: Localization(language: .simplifiedChinese))
     }
 
     func testAvailabilityIsLiveAndShortCircuitsWhenNotReady() {
@@ -39,7 +64,7 @@ final class LastRestoreUndoTests: XCTestCase {
         XCTAssertTrue(undo.isAvailable())
         performer.canUndoValue = false
         XCTAssertFalse(undo.isAvailable())
-        XCTAssertEqual(performer.availabilityReads, 2, "不缓存可用性")
+        XCTAssertEqual(performer.availabilityReads, 2, "Do not cache availability")
     }
 
     func testConditionalRequestRechecksAvailabilityButAttemptDoesNot() {
@@ -55,7 +80,7 @@ final class LastRestoreUndoTests: XCTestCase {
         let reads = performer.availabilityReads
 
         undo.request()
-        XCTAssertEqual(performer.availabilityReads, reads, "旧菜单与恢复告知不新增可用性探测")
+        XCTAssertEqual(performer.availabilityReads, reads, "Stale menus and notices add no availability probe")
         XCTAssertEqual(performer.undoCalls, 1)
         XCTAssertEqual(notifier.deliveries.last?.body, "撤销失败：无可用回滚快照")
         XCTAssertEqual(refreshes, 1)
@@ -91,7 +116,7 @@ final class LastRestoreUndoTests: XCTestCase {
         queued.removeFirst()()
         XCTAssertEqual(performer.undoCalls, 0)
         XCTAssertTrue(notifier.deliveries.isEmpty)
-        XCTAssertEqual(refreshes, 0, "权限拒绝不走完成刷新")
+        XCTAssertEqual(refreshes, 0, "Permission rejection does not refresh completion")
     }
 
     func testRepeatedRequestsAreNotCoalesced() {
@@ -124,7 +149,7 @@ final class LastRestoreUndoTests: XCTestCase {
     func testEveryFailurePreservesNotificationAndRefreshOrder() {
         let cases: [(Error, String)] = [
             (RestoreEngineError.undoSnapshotMissing, "撤销失败：无可用回滚快照"),
-            (RestoreEngineError.undoSnapshotCorrupt("bad-json"), "撤销失败：回滚快照不可用（已按 §7.4 隔离，下次恢复重写）"),
+            (RestoreEngineError.undoSnapshotCorrupt("bad-json"), "撤销失败：回滚快照不可用，下次恢复时将重写。详情：bad-json"),
             (RestoreEngineError.noActiveDisplay, "撤销失败：无活动显示器"),
             (OtherFailure(), "撤销失败：test-failure"),
         ]
@@ -137,15 +162,15 @@ final class LastRestoreUndoTests: XCTestCase {
                 events.append("notify")
             }
             let undo = LastRestoreUndo(performer: performer, readiness: { true }, enqueue: { $0() },
-                                       notifier: notifier, refresh: { events.append("refresh") })
+                                       notifier: notifier, refresh: { events.append("refresh") }, localization: Localization(language: .simplifiedChinese))
             undo.request()
-            XCTAssertEqual(events, ["notify", "refresh"], "先通知，再刷新")
+            XCTAssertEqual(events, ["notify", "refresh"], "Notify before refreshing")
         }
     }
 
     func testBackgroundExecutionRefreshesOnMainAfterNotification() {
-        let notified = expectation(description: "后台通知")
-        let refreshed = expectation(description: "主线程刷新")
+        let notified = expectation(description: "Background notification")
+        let refreshed = expectation(description: "Main-thread refresh")
         performer.onUndo = { XCTAssertFalse(Thread.isMainThread) }
         notifier.onDelivery = { _, _ in
             XCTAssertFalse(Thread.isMainThread)
@@ -157,7 +182,7 @@ final class LastRestoreUndoTests: XCTestCase {
                                        XCTAssertTrue(Thread.isMainThread)
                                        XCTAssertEqual(recorder.deliveries.count, 1)
                                        refreshed.fulfill()
-                                   })
+                                   }, localization: Localization(language: .simplifiedChinese))
         undo.request()
         wait(for: [notified, refreshed], timeout: 3, enforceOrder: true)
         withExtendedLifetime(undo) {}
@@ -181,7 +206,7 @@ final class LastRestoreUndoTests: XCTestCase {
         let engine = RestoreEngine(store: store, spaces: UnusedSpaces(), displaysProvider: { displays },
                                    rotationProvider: { _ in 0 })
         let undo = LastRestoreUndo(performer: engine, readiness: { true }, notifier: notifier,
-                                   refresh: { XCTFail("可用性读取不能刷新呈现") })
+                                   refresh: { XCTFail("Availability reads must not refresh presentation") }, localization: Localization(language: .simplifiedChinese))
         let url = store.undoURL(topologyKey: Displays.topologyIdentity(of: displays, rotation: { _ in 0 }).key)
         XCTAssertFalse(undo.isAvailable())
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -189,7 +214,7 @@ final class LastRestoreUndoTests: XCTestCase {
         XCTAssertTrue(undo.isAvailable())
         try Data("broken".utf8).write(to: url)
         XCTAssertFalse(undo.isAvailable())
-        XCTAssertEqual(try Data(contentsOf: url), Data("broken".utf8), "展示读取不隔离损坏文件")
+        XCTAssertEqual(try Data(contentsOf: url), Data("broken".utf8), "Presentation reads must not quarantine corrupt files")
         try FileManager.default.removeItem(at: url)
         XCTAssertFalse(undo.isAvailable())
     }

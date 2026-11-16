@@ -1,12 +1,22 @@
+import Localization
 import Core
 import CoreGraphics
 import XCTest
 @testable import MenubarKit
 
-// display-presets 票 07：排列图布局计算（display-presets spec §6.4 右上排列图，仿系统设置「显示器」）。
-// 接缝：DisplayArrangementLayout.layout(_:in:padding:) —— 展示数据（全局 point frame）→ 画布内缩放后的视图矩形。
-// 独立事实来源：手算的等比缩放 + 居中结果（画布左上原点、y 向下，与 CGDisplayBounds 全局坐标同向）。
+// Public DisplayArrangementLayout geometry (display-presets §6.4). Expected rectangles are independently
+// hand-calculated uniform scaling and centering results; coordinates have a top-left origin and downward Y
+// axis.
 final class DisplayArrangementLayoutTests: XCTestCase {
+    func testResolutionUsesRegionWithoutTranslatingDisplayName() {
+        for language in Language.allCases {
+            let arranged = DisplayArrangementLayout.layout([display("a", 0, 0, 1920, 1080, name: "外部 Display")],
+                in: CGSize(width: 240, height: 150), localization: Localization(language: language, region: Locale(identifier: "de_DE")))
+            XCTAssertEqual(arranged.first?.name, "外部 Display")
+            XCTAssertEqual(arranged.first?.resolutionText, "3.840 × 2.160")
+        }
+    }
+
     private func display(_ uuid: String, _ x: Double, _ y: Double, _ w: Double, _ h: Double,
                          name: String = "屏", pixels: (Int, Int)? = nil, rotation: Int = 0) -> TopologyDisplayInfo {
         TopologyDisplayInfo(uuid: uuid, name: name, frame: SnapshotDisplayFrame(x: x, y: y, w: w, h: h),
@@ -14,7 +24,7 @@ final class DisplayArrangementLayoutTests: XCTestCase {
                             rotation: rotation)
     }
 
-    /// 并排两屏：按包围盒等比缩放，短边方向居中
+    /// Two side-by-side screens scale uniformly and center on the short axis.
     func testSideBySideScreensScaleToFitAndCenterVertically() {
         let arranged = DisplayArrangementLayout.layout(
             [display("a", 0, 0, 2000, 1000), display("b", 2000, 0, 2000, 1000)],
@@ -27,7 +37,7 @@ final class DisplayArrangementLayoutTests: XCTestCase {
         ])
     }
 
-    /// 右侧竖屏且上移（负 y）：竖屏照实画成高矩形，相对位置保留
+    /// Preserve a right-hand portrait display's relative negative-Y offset and tall geometry.
     func testPortraitScreenDrawnTallAtItsRelativeOffset() {
         let arranged = DisplayArrangementLayout.layout(
             [display("main", 0, 0, 1920, 1080), display("tall", 1920, -420, 1080, 1920, rotation: 90)],
@@ -39,7 +49,7 @@ final class DisplayArrangementLayoutTests: XCTestCase {
         ])
     }
 
-    /// 上下堆叠（上屏较窄且居中偏移）：纵向受限时横向居中
+    /// Vertically constrained stacked displays center horizontally, preserving the narrower upper display's offset.
     func testStackedScreensKeepVerticalOrderAndHorizontalOffset() {
         let arranged = DisplayArrangementLayout.layout(
             [display("main", 0, 0, 2560, 1440), display("top", 320, -1080, 1920, 1080)],
@@ -51,7 +61,7 @@ final class DisplayArrangementLayoutTests: XCTestCase {
         ])
     }
 
-    /// 四屏田字格 + 内边距：可用区 = 画布减四周 padding
+    /// Four-screen grid: available canvas excludes padding on every edge.
     func testFourScreenGridRespectsPadding() {
         let arranged = DisplayArrangementLayout.layout(
             [display("tl", 0, 0, 1000, 500), display("tr", 1000, 0, 1000, 500),
@@ -66,14 +76,15 @@ final class DisplayArrangementLayoutTests: XCTestCase {
         ])
     }
 
-    /// 标注：屏名 + 分辨率（像素，「宽 × 高」）；是否内置屏（刘海）随展示数据，旧数据缺省按非内置
+    /// Labels preserve display names and regional pixel dimensions. Built-in status controls the notch;
+    /// missing legacy data is external.
     func testLabelsCarryNameAndPixelResolution() {
         let arranged = DisplayArrangementLayout.layout(
             [display("a", 0, 0, 1920, 1080, name: "DELL U2723QE", pixels: (3840, 2160))],
             in: CGSize(width: 100, height: 100))
 
         XCTAssertEqual(arranged.first?.name, "DELL U2723QE")
-        XCTAssertEqual(arranged.first?.resolutionText, "3840 × 2160")
+        XCTAssertEqual(arranged.first?.resolutionText, "3,840 × 2,160")
         XCTAssertEqual(arranged.first?.isBuiltin, false)
 
         var builtin = display("b", 0, 0, 1512, 982)
@@ -82,7 +93,7 @@ final class DisplayArrangementLayoutTests: XCTestCase {
                        true)
     }
 
-    /// 同名屏按排列顺序加「#n」，与预设详情卡片的屏名一致（点屏后对得上卡片，ui-refactor 票 04）
+    /// Duplicate names receive arrangement-order #n suffixes matching detail cards.
     func testSameNamedScreensDisambiguatedLikeDetailCards() {
         let arranged = DisplayArrangementLayout.layout(
             [display("a", 0, 0, 2560, 1440, name: "DELL"), display("b", 2560, 0, 2560, 1440, name: "DELL"),
@@ -92,7 +103,7 @@ final class DisplayArrangementLayoutTests: XCTestCase {
         XCTAssertEqual(arranged.map(\.name), ["DELL #1", "DELL #2", "内置"])
     }
 
-    /// 无屏 / 画布小于内边距：空结果，不除零
+    /// No displays or insufficient padded canvas returns an empty result without division by zero.
     func testEmptyInputOrDegenerateCanvasYieldsNothing() {
         XCTAssertEqual(DisplayArrangementLayout.layout([], in: CGSize(width: 100, height: 100)), [])
         XCTAssertEqual(DisplayArrangementLayout.layout([display("a", 0, 0, 100, 100)],

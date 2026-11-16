@@ -5,19 +5,16 @@ import CoreGraphics
 import Foundation
 import SnapshotEngine
 
-// DeferredGeometry.swift — 后台窗延迟几何（实测缺陷：AX 树只暴露可见 Space 的窗口，
-// 恢复时后台窗几何写报 elementInvalid；一次性语义的保留形态 = 每窗延迟单次应用：
-// restore 时记录 pending，该窗所在 Space 变为活跃时由 Applier 补写一次，之后不再管）。
+// Deferred geometry preserves one-shot semantics for background windows missing from AX: record the target during Restore, apply it once when its Space becomes active, then stop tracking it.
 
-/// 延迟几何模块：记录（恢复管线）、快照覆盖（SnapshotEngine 拍快照）、可见即补写（自驱轮询 + Space 切换）。
-/// 内部：DeferredGeometryStore（pending 文件）+ DeferredGeometryApplier（AX 补写/回读/重试）。
+/// Coordinates pending recording, snapshot overrides, and application on visibility changes. Internally uses DeferredGeometryStore for persistence and DeferredGeometryApplier for AX writes, readback, and bounded retries.
 public final class DeferredGeometry: DeferredGeometryPort, @unchecked Sendable {
     private let store: DeferredGeometryStore
     private let applier: DeferredGeometryApplier
     private let spaces: SpaceBridge
     private let session: SkyLightSession
     private let log: LogWriting?
-    /// 补写串行队列（轮询 tick、Space 切换补一轮共用）
+    /// Serial consumer queue shared by polling and Space-change events.
     private let queue = DispatchQueue(label: "winductor.deferred-geometry")
 
     public init(directory: URL, spaces: SpaceBridge, session: SkyLightSession,
@@ -33,13 +30,12 @@ public final class DeferredGeometry: DeferredGeometryPort, @unchecked Sendable {
         self.log = log
     }
 
-    /// 本轮恢复的 pending 整写替换（一次性语义：上轮未消费的 pending 作废）
+    /// Replace pending entries for this Restore; invalidate unconsumed work from the previous round.
     func replacePending(_ entries: [PendingGeometryEntry]) {
         store.save(entries)
     }
 
-    /// 该窗有补写在途（只在排空超时后会与管线重叠）：管线须在自己写它之前查，若在途则写后再记一条 pending，
-    /// 由下一轮补写在迟到的旧写之后重写本轮目标（补写队列串行，下一轮必在旧写返回之后）
+    /// An old write may remain in flight after drain timeout. Check before pipeline placement and enqueue the current target again afterward; the serial consumer then reapplies it after the old write completes.
     func isApplying(windowID: UInt32) -> Bool {
         applier.isApplying(windowID: windowID)
     }
@@ -50,17 +46,14 @@ public final class DeferredGeometry: DeferredGeometryPort, @unchecked Sendable {
         }, uniquingKeysWith: { a, _ in a })
     }
 
-    /// Space 切换 → 补写的延迟（秒）：只避开切换动画最初一段；仍未进 AX 树的窗由 Applier 的
-    /// elementInvalid 快速重试兜住（不耗失败额度），不必为保守再多等
+    /// Delay only past the start of the Space animation. Fast elementInvalid retries handle windows not yet in AX without consuming the failure budget.
     static let spaceChangeDelay: TimeInterval = 0.15
 
     private var timer: DispatchSourceTimer?
     private var spaceObserver: NSObjectProtocol?
     private var center: NotificationCenter?
 
-    /// 启动自驱消费（app 根装配时调用）：2s 轮询 + Space 切换即补一轮（11-03 实测反馈
-    /// 「能感觉到有些窗口在慢慢恢复」）。timer 回调强持有自身（实测缺陷 11-03：曾用 [weak self]，
-    /// 装配处只有局部变量时随函数返回释放，pending 从未被消费），stop() 断环释放。
+    /// Start 2-second polling plus immediate Space-change consumption. The timer retains this service so assembly-local instances survive; stop() breaks the cycle.
     public func start(interval: TimeInterval = 2.0,
                       center: NotificationCenter = NSWorkspace.shared.notificationCenter) {
         let t = DispatchSource.makeTimerSource(queue: queue)
@@ -78,22 +71,18 @@ public final class DeferredGeometry: DeferredGeometryPort, @unchecked Sendable {
     public func stop() {
         if let spaceObserver { center?.removeObserver(spaceObserver) }
         spaceObserver = nil
-        // 先清回调再 cancel：cancel 的源由 GCD 异步回收，回调里的强引用须同步断开
+        // Clear the callback before cancellation to break its strong reference synchronously; GCD releases cancelled sources asynchronously.
         timer?.setEventHandler(handler: nil)
         timer?.cancel()
         timer = nil
     }
 
-    /// 单轮消费（pending 空 / 管线独占时零成本返回）。
-    /// 采样 isOnscreen 曾因缺键缺省 true 对跨 Space 后台窗恒为 true（display-presets 票 11 已改为缺键 = false），
-    /// 可见性迁移在跨 Space 场景永不触发
-    /// （11-03 实测：WeChat 记 pending 后一直「可见」却再无补写时机），故以「窗当前 Space ∈ 任一屏活跃 Space」
-    /// 判定可写。source 只进日志（space-change / timer）：实测量「切 Space → 补写」延迟
+    /// Consume once, returning cheaply when no work exists or a pipeline owns the session. Use active Space membership to determine writability: CG visibility alone previously missed background-window transitions. The source tag measures Space-change-to-write latency.
     func tick(source: String = "timer") {
         _ = session.shared { tickShared(source: source) }
     }
 
-    /// 上一次读失败的描述（同一失败只落一行日志，防 2s 轮询刷屏；只在串行队列/单测线程访问）
+    /// Last read failure, logged once to avoid poll spam. Access only from the serial queue or test thread.
     private var lastReadFailure: String?
 
     private func tickShared(source: String) {
@@ -121,12 +110,12 @@ public final class DeferredGeometry: DeferredGeometryPort, @unchecked Sendable {
     }
 }
 
-/// 单条延迟几何：windowID + 目标屏 + 归一比例坐标（快照口径）
+/// One pending geometry target: window ID, target display, and normalized snapshot coordinates.
 public struct PendingGeometryEntry: Codable, Equatable, Sendable {
     public let windowID: UInt32
     public let displayUUID: String
     public let x: Double, y: Double, w: Double, h: Double
-    /// 已失败的补写次数（nil = 0；旧文件无此键兼容解码）
+    /// Failed application attempts. Missing values decode as zero for older files.
     public var failedAttempts: Int?
 
     public init(windowID: UInt32, displayUUID: String, x: Double, y: Double, w: Double, h: Double,
@@ -138,7 +127,7 @@ public struct PendingGeometryEntry: Codable, Equatable, Sendable {
     }
 }
 
-/// pending 集合的 JSON 文件存取（restore 结束整写替换 = 上轮 pending 作废，一次性语义）
+/// Persist pending entries as JSON. Restore replaces the whole set, invalidating earlier work.
 public final class DeferredGeometryStore: @unchecked Sendable {
     private let url: URL
     private let lock = NSLock()
@@ -152,7 +141,7 @@ public final class DeferredGeometryStore: @unchecked Sendable {
         return unlockedLoad()
     }
 
-    /// 锁内读-改-写（消费方只改自己那条；防阻塞期间读到的旧表覆盖新一轮恢复整写的 pending）
+    /// Read-modify-write under lock so a consumer updates only its entry and cannot overwrite a newer Restore's pending set.
     public func update(_ transform: (inout [PendingGeometryEntry]) -> Void) {
         lock.lock(); defer { lock.unlock() }
         var entries = unlockedLoad()
@@ -176,35 +165,32 @@ public final class DeferredGeometryStore: @unchecked Sendable {
         try? data.write(to: url, options: .atomic)
     }
 
-    /// 移除单条并落盘（延迟应用成功/失败后一次性消费）
+    /// Remove and persist one entry after it has been consumed.
     public func remove(windowID: UInt32) {
         update { $0.removeAll { $0.windowID == windowID } }
     }
 }
 
-/// 延迟几何应用器：消费轮询判定窗口可写（所在 Space 活跃）时查 pending 补写 AX 几何
-/// （此时窗口在可见 Space，AX 可达）。成功即消费；失败保留重试，达 maxAttempts 丢弃
-///（实测 11-03 WeCom：切 Space 后首次补写 elementInvalid，一次性丢弃使窗停在缩过的高度）。
+/// Apply pending geometry once a window's Space is active and AX is reachable. Remove on success; retry failures up to maxAttempts because AX can lag behind a Space switch.
 public final class DeferredGeometryApplier: @unchecked Sendable {
-    /// 单窗补写尝试上限（含首次；消费轮询 2s 一次 ⇒ 约数秒内覆盖 AX 树滞后）
+    /// Per-window attempt limit, including the first attempt. Polling every 2 seconds covers short AX delays.
     public static let maxAttempts = 3
-    /// 批量补写对「窗未进 AX 树」的快速重试轮数（不计失败额度）：切 Space 动画期间窗尚未进 AX 树，
-    /// 等下一个 2s tick 用户看得见窗口迟迟才归位（11-03 09:29 实测）
+    /// Fast retries for windows absent from AX during Space animations do not consume the failure budget, avoiding a visibly delayed next poll.
     public static let elementInvalidQuickRetries = 4
 
     private let store: DeferredGeometryStore
     private let writer: WindowGeometryWriting
     private let displaysProvider: () -> [Displays.Info]
     private let log: LogWriting?
-    /// 写后回读（nil = 读不到，不判定）：实测 11-03 WeChat 补写 AX 调用成功但实际高度仍缺 Dock 高度
+    /// Read geometry back after writing; nil means unavailable. AX success can still leave an incorrect frame.
     private let frameReader: @Sendable (UInt32) -> CGRect?
-    /// 回读前等待（app 异步回弹 frame 的观察窗口）
+    /// Delay before readback to observe asynchronous frame rebound.
     private let readBackDelay: TimeInterval
-    /// 快速重试轮间隔
+    /// Interval between fast retries.
     private let elementInvalidRetryInterval: TimeInterval
-    /// 回读容差（pt；终端类 app 按字符格对齐尺寸，小偏差不算失败）
+    /// Readback tolerance in points. Small character-grid rounding differences are accepted.
     static let readBackTolerance: CGFloat = 10
-    /// 独占代次源：AX 写期间管线开工（排空超时后照常开始）→ 本次结果过期，不消费不计失败
+    /// Session generation detects pipelines that start during a timed-out deferred write; stale results neither consume work nor count failure.
     private let session: SkyLightSession
     private let inFlight = LockedWindowIDs()
 
@@ -221,7 +207,7 @@ public final class DeferredGeometryApplier: @unchecked Sendable {
         self.displaysProvider = displaysProvider
         self.log = log
         self.session = session
-        // 注入 reader（测试）不等待；生产 AX 回读前留 0.3s、elementInvalid 重试间隔 0.15s
+        // Injected readers do not wait. Production waits 0.3 seconds before readback and 0.15 seconds between elementInvalid retries.
         self.readBackDelay = readBackDelay ?? (frameReader == nil ? 0.3 : 0)
         self.elementInvalidRetryInterval = elementInvalidRetryInterval ?? (frameReader == nil ? 0.15 : 0)
         self.frameReader = frameReader ?? { wid in
@@ -232,25 +218,20 @@ public final class DeferredGeometryApplier: @unchecked Sendable {
         }
     }
 
-    /// 单窗入口（单次尝试不快速重试）：有 pending 则应用一次。返回 true = 存在 pending（成功消费；失败未达上限则保留重试）。
-    /// 读与回写分离：AX 写可阻塞数秒，期间新一轮恢复可能整写替换 pending（实测 11-03 第二轮
-    /// WeCom 条目被旧表覆盖丢失）→ 回写只在锁内改「同一条」（同 wid 且同目标），不碰其余条目。
+    /// Apply one pending entry without fast retries. True means work existed. Because AX may block while Restore replaces the pending set, update only the matching window and target under lock.
     @discardableResult
     public func applyIfPending(windowID: UInt32) -> Bool {
         attempt(windowID: windowID, deferAXMissing: false) != .noPending
     }
 
-    /// 批量补写（消费轮询用）：每轮按 owner pid 建一次 AX 索引（同 app 多窗共用一次枚举），并发写；
-    /// 窗未进 AX 树（elementInvalid / 非 AX）的条目隔 elementInvalidRetryInterval 重建索引再试，
-    /// 不计失败额度，末轮仍缺才计一次失败。实测 11-04 01:52：逐窗反查 + 单条内重试让 Chrome 13 窗
-    /// ≈ 40 次 AX 枚举在其主线程串行，整批 19s。每条开工前检查让出（恢复管线已开始则不再补写）。
+    /// Batch application indexes AX once per owner PID and writes concurrently. Missing AX windows rebuild the index between fast retries, charging only the final failure. Check yielding before each entry so a newly started Restore takes priority.
     public func applyPending(windowIDs: [UInt32], shouldYield: () -> Bool) {
         var remaining = windowIDs
         var round = 0
         while !remaining.isEmpty, !shouldYield() {
             if round > 0 {
                 if elementInvalidRetryInterval > 0 { Thread.sleep(forTimeInterval: elementInvalidRetryInterval) }
-                if shouldYield() { return }  // 等待期间恢复管线开工：不再建索引与其争 AX
+                if shouldYield() { return }  // Restore started during the wait; yield without building an AX index.
             }
             writer.prepare(windowIDs: remaining)
             let batch = remaining
@@ -276,9 +257,9 @@ public final class DeferredGeometryApplier: @unchecked Sendable {
 
     private enum Attempt { case noPending, handled, axMissing }
 
-    /// deferAXMissing = true：窗未进 AX 树不记失败，交调用方下一轮重试
+    /// When deferAXMissing is true, leave absent AX windows for the next caller retry without counting failure.
     private func attempt(windowID: UInt32, deferAXMissing: Bool) -> Attempt {
-        // 登记与取代次先于读 pending：管线据登记决定是否重申，晚登记会让它漏掉这次写
+        // Register the write and capture generation before reading pending work so the pipeline cannot miss an in-flight write.
         inFlight.append(windowID)
         defer { inFlight.remove(windowID) }
         let generation = session.exclusiveGeneration
@@ -345,7 +326,7 @@ public final class DeferredGeometryApplier: @unchecked Sendable {
         return .handled
     }
 
-    /// 窗尚未进 AX 树：反查不到（elementInvalid）或所属 app 索引里没有（notAXWindow）
+    /// The window is absent from AX: lookup fails with elementInvalid, or the owning app's index excludes it as notAXWindow.
     static func isAXMissing(_ error: Error) -> Bool {
         if let error = error as? AXFacadeError, case .elementInvalid = error { return true }
         return (error as? RestoreEngineError) == .notAXWindow
@@ -356,7 +337,7 @@ public final class DeferredGeometryApplier: @unchecked Sendable {
     }
 }
 
-/// 并发安全的 wid 表：批量补写轮内收集「仍缺」的窗 / 在途补写登记（与管线 L1 线程并发读）
+/// Thread-safe window-ID set for missing AX entries and in-flight writes, also read by concurrent pipeline L1 lanes.
 private final class LockedWindowIDs: @unchecked Sendable {
     private let lock = NSLock()
     private var _items: [UInt32] = []
@@ -369,7 +350,7 @@ private final class LockedWindowIDs: @unchecked Sendable {
     }
 }
 
-/// concurrentPerform 闭包内调用非 Sendable 的让出判定（判定只读 SkyLightSession.shouldYield，线程安全）
+/// Wrap the non-Sendable yield closure for concurrentPerform; it only reads thread-safe SkyLightSession.shouldYield.
 private struct UncheckedBox<T>: @unchecked Sendable {
     let value: T
     init(_ value: T) { self.value = value }

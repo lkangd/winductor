@@ -1,6 +1,6 @@
 import Foundation
 
-/// 编辑预设只改变普通桌面归属；同一行应用的所有窗口（包括最小化窗口）一起移动。
+/// Editing changes only user-desktop membership. All windows in the app row move together, including minimized windows.
 public enum PresetEditing {
     public static func movingApp(_ bundleID: String, on displayUUID: String, from source: Int, to target: Int,
                                  in snapshot: Snapshot) -> Snapshot? {

@@ -1,20 +1,25 @@
+import Localization
 import AppKit
 import Core
 import SnapshotEngine
 import RestoreEngine
 import XCTest
 @testable import MenubarKit
-@testable import Core  // 构造 Displays.Info（memberwise init 为 internal，Seams.swift 冻结不可改）
-@testable import RestoreEngine  // 构造 RestoreReport（memberwise init 为 internal）
+@testable import Core  // Construct internal Displays.Info memberwise fixtures.
+@testable import RestoreEngine  // Construct internal RestoreReport memberwise fixtures.
 
-// 票 19 → display-presets 票 06：菜单接线协调器（display-presets spec §6.1 菜单 + 状态行四态；§8.5 通知 + §8.1 图标三态沿用）。
-// 接缝：MenuRestoreCoordinator 的全量菜单（makeReadyMenu，经菜单项 target/action 点击）对注入接缝的输出——
-//   SnapshotRestoring fake（断言恢复调用、所恢复的快照与图标装饰顺序）、UndoPerforming fake（撤销调用与 §8.6 通知）、
-//   SystemNotifying fake（通知投递）、StatusIconControlling fake、菜单刷新闭包；共享撤销使用真实 LastRestoreUndo。
-//   PresetStore 用真实存储（临时目录）；TriggerChain 用真机（fake 调度器驱动）；保存流程用真实 SavePresetFlow
-//   （拍快照与输入框经注入假件，两段执行器同步执行）。
+// Menu coordinator tests invoke real menu target/actions and observe injected Restore/Undo, notification, icon, and refresh boundaries. Use real temporary PresetStore, TriggerChain, SavePresetFlow, and LastRestoreUndo with controlled system adapters.
 final class MenuRestoreCoordinatorTests: XCTestCase {
-    // MARK: 假件
+    func testManualRestoreRejectionsExplainTheReasonInAllLanguages() {
+        let cases: [(Language, String)] = [(.english, "Restore is in progress. Try again shortly."),
+            (.simplifiedChinese, "恢复进行中，请稍后再试"), (.traditionalChinese, "正在還原，請稍後再試")]
+        for (language, message) in cases {
+            XCTAssertEqual(MenuRestoreCoordinator.message(for: .restoreInProgress,
+                localization: Localization(language: language)), message)
+        }
+    }
+
+    // MARK: - Test adapters
 
     private final class FakeRestorer: SnapshotRestoring, @unchecked Sendable {
         private(set) var restoreCalls = 0
@@ -53,7 +58,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         }
     }
 
-    /// 输入框假件：按脚本依次应答（nil = 取消）
+    /// Scripted name dialog; nil cancels.
     private final class ScriptedPrompt: PresetNamePrompting {
         var answers: [String?]
         private(set) var askedCount = 0
@@ -64,7 +69,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         }
     }
 
-    /// 覆盖确认框假件：按脚本应答（用尽 = 取消）
+    /// Scripted overwrite confirmation; exhausted responses cancel.
     private final class ScriptedConfirm: PresetOverwriteConfirming {
         var answers: [Bool]
         init(_ answers: [Bool]) { self.answers = answers }
@@ -84,7 +89,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
             lock.lock(); pending.append((after, fire)); lock.unlock()
         }
         func cancelScheduled() { lock.lock(); pending.removeAll(); lock.unlock() }
-        /// 逐点触发挂起回调（防抖/稳定轮次）
+        /// Step pending debounce/stability callbacks explicitly.
         func fireAll() {
             lock.lock(); let current = pending; pending.removeAll(); lock.unlock()
             current.forEach { $1() }
@@ -97,7 +102,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         func render(_ presentation: RestorePopoverPresentation) { rendered.append(presentation) }
     }
 
-    // MARK: 装配
+    // MARK: - Assembly
 
     private var displays: [Displays.Info] = []
     private var mirrored = false
@@ -125,7 +130,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         ]
         refreshCalls = 0
         capabilityReads = 0
-        // 每次写入时钟前进 1 分钟：预设按保存时间排序可预期（同秒才按名称）
+        // Advance save time by one minute for deterministic preset ordering.
         let clock = TickingClock()
         presetStore = PresetStore(directory: FileManager.default.temporaryDirectory
             .appendingPathComponent("winductor-menutests-\(UUID().uuidString)"), now: { clock.tick() })
@@ -151,7 +156,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         }
     }
 
-    /// 当前 displays 的拓扑观测（屏并排贴合；mirrored = 首屏处于镜像集合；不读真实 CG）
+    /// Synthetic adjacent displays and mirroring without reading CG state.
     private var observedTopology: ObservedTopology {
         ObservedTopology(screens: displays.enumerated().map { index, info in
             TopologyScreen(uuid: info.uuid ?? "", name: "屏", frame: info.bounds, pixelWidth: 2000, pixelHeight: 1200,
@@ -159,7 +164,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         })
     }
 
-    /// 当前布局的快照（marker 写进首屏 Space 的全屏应用字段，用来区分不同预设的快照）
+    /// Current-layout snapshot with a fullscreen bundle marker identifying the selected preset.
     private func currentSnapshot(marker: String = "") -> Snapshot {
         let topology = displays.map {
             TopologyDisplay(uuid: $0.uuid ?? "", localizedName: "屏",
@@ -172,7 +177,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         return Snapshot(capturedAt: Date(timeIntervalSince1970: 1_794_000_000), topology: topology, spaces: spaces, windows: [])
     }
 
-    /// 当前拓扑存一个预设（拓扑首个预设默认自动）
+    /// Save a preset for the current topology; its first preset defaults to automatic.
     @discardableResult
     private func addPreset(_ name: String) throws -> Preset {
         try presetStore.addPreset(name: name, snapshot: currentSnapshot(marker: name), topology: observedTopology)
@@ -207,7 +212,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         let execute = enqueue ?? { [weak self] work in self?.enqueueUsed = true; work() }
         let refresh = refresh ?? { [weak self] in self?.refreshCalls += 1 }
         let undoFlow = sharedUndo ?? LastRestoreUndo(performer: undo, readiness: readiness,
-                                                     enqueue: execute, notifier: notifier, refresh: refresh)
+                                                     enqueue: execute, notifier: notifier, refresh: refresh, localization: Localization(language: .simplifiedChinese))
         return MenuRestoreCoordinator(
             presetStore: presetStore,
             restorer: restorer,
@@ -229,7 +234,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
             openSettings: openSettings,
             overwritePreset: overwrite,
             refreshMenu: refresh,
-            popover: popover)
+            popover: popover, localization: Localization(language: .simplifiedChinese))
     }
 
     private func titles(_ menu: NSMenu) -> [String] { menu.items.filter { !$0.isSeparatorItem }.map(\.title) }
@@ -242,29 +247,29 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         return nil
     }
 
-    /// 经全量菜单项 target/action 触发动作（与真实点击同路径）
+    /// Invoke menu target/action exactly as a click would.
     private func perform(_ coordinator: MenuRestoreCoordinator, title: String) throws {
-        let menuItem = try XCTUnwrap(item(coordinator.makeReadyMenu(), title), "菜单缺项：\(title)")
-        _ = menuItem.target?.perform(try XCTUnwrap(menuItem.action, "项不可点：\(title)"), with: menuItem)
+        let menuItem = try XCTUnwrap(item(coordinator.makeReadyMenu(), title), "Missing menu item")
+        _ = menuItem.target?.perform(try XCTUnwrap(menuItem.action, "Menu item is not actionable"), with: menuItem)
     }
 
-    /// 「恢复预设 ▸」子菜单项（按显示标题取）
+    /// Find a Restore Preset submenu item by displayed title.
     private func restoreItem(_ menu: NSMenu, _ title: String) throws -> NSMenuItem {
-        let submenu = try XCTUnwrap(item(menu, "恢复预设")?.submenu, "恢复预设无子菜单")
-        return try XCTUnwrap(submenu.items.first { $0.title == title }, "子菜单缺项：\(title)")
+        let submenu = try XCTUnwrap(item(menu, "恢复预设")?.submenu, "Restore Preset submenu is missing")
+        return try XCTUnwrap(submenu.items.first { $0.title == title }, "Missing submenu item")
     }
 
     private func click(_ menuItem: NSMenuItem) throws {
         _ = menuItem.target?.perform(try XCTUnwrap(menuItem.action), with: menuItem)
     }
 
-    // MARK: 状态行四态（spec §6.1，随拓扑 / 预设 / 镜像切换）
+    // MARK: - Status follows topology, presets, and mirroring
 
     func testStatusLineFollowsTopologyPresetsAndMirroring() throws {
         let coordinator = makeCoordinator()
         XCTAssertEqual(titles(coordinator.makeReadyMenu()).first, "3 屏 · 无预设")
 
-        try addPreset("工作")  // 拓扑首个预设默认自动
+        try addPreset("工作")  // The topology's first preset defaults to automatic.
         try addPreset("家")
         XCTAssertEqual(titles(coordinator.makeReadyMenu()).first, "3 屏 · 2 个预设（自动：工作）")
 
@@ -272,14 +277,14 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
                                 topologyKey: currentKey)
         XCTAssertEqual(titles(coordinator.makeReadyMenu()).first, "3 屏 · 2 个预设")
 
-        displays = Self.makeDisplays(["d-1", "d-2"])  // 拔一块屏 = 另一拓扑（无预设）
+        displays = Self.makeDisplays(["d-1", "d-2"])  // Disconnecting a display creates a topology without presets.
         XCTAssertEqual(titles(coordinator.makeReadyMenu()).first, "2 屏 · 无预设")
 
         mirrored = true
         XCTAssertEqual(titles(coordinator.makeReadyMenu()).first, "镜像中")
     }
 
-    /// 菜单打开时原位刷新：状态行/撤销可用性按打开时刻现状重算
+    /// Opening the menu refreshes status and Undo availability in place from current state.
     func testMenuWillOpenRefreshesItemsInPlace() throws {
         try addPreset("工作")
         undo.canUndoValue = true
@@ -287,7 +292,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         let menu = coordinator.makeReadyMenu()
         XCTAssertEqual(titles(menu).first, "3 屏 · 1 个预设（自动：工作）")
 
-        displays = Self.makeDisplays(["e-1", "e-2", "e-3"])  // 拓扑变化且新拓扑无预设
+        displays = Self.makeDisplays(["e-1", "e-2", "e-3"])  // The changed topology has no presets.
         undo.canUndoValue = false
         coordinator.refreshItemsInPlace(menu)
 
@@ -296,24 +301,24 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(item(menu, "恢复预设")?.isEnabled, false)
     }
 
-    // MARK: 恢复预设 ▸（与自动恢复同一管线：触发链 → 恢复引擎 → 记录最近恢复 → 完成通知）
+    // MARK: - Restore Preset uses the shared pipeline and completion delivery
 
-    /// 子菜单列出当前拓扑预设（保存时间升序），自动预设带标记；无预设 / 镜像中置灰
+    /// List current-topology presets by save time, mark Auto Preset, and disable for absent presets or mirroring.
     func testRestoreSubmenuListsCurrentTopologyPresets() throws {
         let coordinator = makeCoordinator()
-        XCTAssertEqual(item(coordinator.makeReadyMenu(), "恢复预设")?.isEnabled, false, "无预设置灰")
+        XCTAssertEqual(item(coordinator.makeReadyMenu(), "恢复预设")?.isEnabled, false, "Disable without presets")
 
         try addPreset("工作")
         try addPreset("家")
         let submenu = try XCTUnwrap(item(coordinator.makeReadyMenu(), "恢复预设")?.submenu)
-        // 恢复子菜单仅含当前排列预设，不再混入覆盖动作
+        // Restore menus contain only current-arrangement presets, never overwrite actions.
         XCTAssertEqual(submenu.items.map(\.title), ["工作（自动）", "家"])
 
         mirrored = true
-        XCTAssertEqual(item(coordinator.makeReadyMenu(), "恢复预设")?.isEnabled, false, "镜像中禁用恢复（spec §3.3）")
+        XCTAssertEqual(item(coordinator.makeReadyMenu(), "恢复预设")?.isEnabled, false, "Disable Restore while mirrored")
     }
 
-    /// 点击子菜单项：经触发链离主线程恢复该预设快照一次，记录最近恢复，完成通知计数照 §8.5，图标恢复中→常态
+    /// Click restores the selected snapshot once off-main, records last-restored, delivers counts, and resets the icon.
     func testRestoreSubmenuItemRestoresThroughChainAndRecordsLastRestored() throws {
         try addPreset("工作")
         let home = try addPreset("家")
@@ -321,16 +326,16 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
 
         try click(try restoreItem(coordinator.makeReadyMenu(), "家"))
 
-        XCTAssertEqual(restorer.restoredSnapshots, [home.snapshot], "恢复所点预设的快照")
-        XCTAssertTrue(enqueueUsed, "恢复管线经注入执行器（离主线程）")
-        XCTAssertEqual(presetStore.topology(key: currentKey)?.lastRestoredPresetID, home.id, "成功后记录最近恢复（spec §4.4）")
+        XCTAssertEqual(restorer.restoredSnapshots, [home.snapshot], "Restore the selected preset snapshot")
+        XCTAssertTrue(enqueueUsed, "Use the injected off-main executor")
+        XCTAssertEqual(presetStore.topology(key: currentKey)?.lastRestoredPresetID, home.id, "Record the successfully restored preset")
         XCTAssertEqual(notifier.deliveries.map(\.title), ["恢复完成"])
         XCTAssertEqual(notifier.deliveries.first?.body, "恢复完成：12 窗口归位、1 跳过、0 失败")
-        XCTAssertEqual(icon.sequence, ["restoring", "normal"], "恢复中图标，结束即回（ui-refactor §4.2）")
-        XCTAssertGreaterThanOrEqual(refreshCalls, 1, "恢复后刷新菜单")
+        XCTAssertEqual(icon.sequence, ["restoring", "normal"], "Show restoring icon, then reset on completion")
+        XCTAssertGreaterThanOrEqual(refreshCalls, 1, "Refresh menus after Restore")
     }
 
-    /// 菜单打开后拓扑已变：点旧拓扑的预设不恢复（仅当前拓扑，spec §5.2）
+    /// An old menu preset is rejected after topology changes.
     func testRestoreSubmenuItemIgnoredAfterTopologyChanged() throws {
         try addPreset("工作")
         let coordinator = makeCoordinator()
@@ -341,11 +346,11 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(restorer.restoreCalls, 0)
         XCTAssertNil(presetStore.topology(key: currentKey))
-        XCTAssertEqual(notifier.deliveries.map(\.title), ["未恢复预设"], "被拒不静默：告知用户")
+        XCTAssertEqual(notifier.deliveries.map(\.title), ["未恢复预设"], "Present rejection instead of silently dropping it")
         XCTAssertEqual(notifier.deliveries.first?.body, "屏幕排列已变化，只能恢复当前屏幕排列下的预设")
     }
 
-    /// 恢复提示「恢复」被拒（提示弹出后拓扑已变）：与菜单同口径告知，不恢复
+    /// Prompt Restore rejection uses the same notice as menu rejection and performs no Restore.
     func testPromptRestoreRejectedNotifiesUser() throws {
         let coordinator = makeCoordinator()
         try addPreset("工作")
@@ -358,7 +363,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(notifier.deliveries.map(\.title), ["未恢复预设"])
     }
 
-    /// 「保存预设 ▸」→「覆盖预设 ▸」（spec §4.3，display-presets 票 07）：确认后把当前布局写进所点预设，名称与自动保留，刷新菜单
+    /// Confirmed overwrite saves current layout into the selected preset, preserving name/automatic status and refreshing menus.
     func testOverwriteSubmenuItemOverwritesPresetWithCurrentLayout() throws {
         try addPreset("工作")
         let home = try addPreset("家")
@@ -372,11 +377,11 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         XCTAssertNotEqual(stored?.snapshot, home.snapshot)
         XCTAssertEqual(stored?.name, "家")
         XCTAssertEqual(stored?.isAuto, false)
-        XCTAssertGreaterThanOrEqual(refreshCalls, 1, "覆盖后刷新菜单")
-        XCTAssertEqual(restorer.restoreCalls, 0, "覆盖不触发恢复")
+        XCTAssertGreaterThanOrEqual(refreshCalls, 1, "Refresh menus after overwrite")
+        XCTAssertEqual(restorer.restoreCalls, 0, "Overwrite must not trigger Restore")
     }
 
-    /// 恢复进行中：「覆盖预设」置灰（与保存同口径）
+    /// Disable overwrite during Restore, matching Save admission.
     func testOverwriteSubmenuDisabledWhileRestoring() throws {
         try addPreset("工作")
         let coordinator = makeCoordinator()
@@ -385,7 +390,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(item(coordinator.makeReadyMenu(), "覆盖预设")).isEnabled, false)
     }
 
-    /// 降级附注：恢复后 [degrade] 收集层名拼进通知（§8.5「本次 Space 归属层失效（几何已恢复）」）
+    /// Collected degraded layers appear in the completion notice.
     func testRestoreNoticeIncludesDegradeAppendix() throws {
         try addPreset("工作")
         let collector = DegradeCollectingLog(inner: nil)
@@ -395,28 +400,28 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         try click(try restoreItem(coordinator.makeReadyMenu(), "工作（自动）"))
 
         XCTAssertEqual(notifier.deliveries.first?.body,
-                       "恢复完成：12 窗口归位、1 跳过、0 失败；本次 Space 归属层失效（几何已恢复）")
+                       "恢复完成：12 窗口归位、1 跳过、0 失败；本次无法使用的功能：桌面归属（已恢复位置和大小）")
     }
 
-    /// 自动触发链路（观察者入口 → 防抖 → 稳定两轮 → 自动预设恢复 → 告知）：同一管线
+    /// Screen event → debounce → stability → Auto Restore uses the same pipeline.
     func testScreenParametersChangeDrivesAutoRestoreAndNotice() throws {
         let coordinator = makeCoordinator()
-        displays = Self.makeDisplays(["d-1", "d-2", "d-3", "d-4"])  // 插屏：新拓扑带自动预设
+        displays = Self.makeDisplays(["d-1", "d-2", "d-3", "d-4"])  // Connect a display whose topology has an Auto Preset.
         try addPreset("工作")
         coordinator.screenParametersDidChange()
 
-        scheduler.fireAll()  // 防抖 1.5s 到点
-        scheduler.fireAll()  // 稳定判据第 1 轮到点
-        scheduler.fireAll()  // 稳定判据第 2 轮到点 → 触发恢复
+        scheduler.fireAll()  // Debounce expires after 1.5 seconds.
+        scheduler.fireAll()  // First stability sample.
+        scheduler.fireAll()  // Second stable sample triggers Restore.
 
-        XCTAssertEqual(restorer.restoreCalls, 1, "新拓扑有自动预设 → 自动恢复一次")
-        XCTAssertTrue(notifier.deliveries.isEmpty, "自动恢复告知改走 popover，不再发系统通知（§6.3）")
-        guard case .notice(let notice, _)? = popover.rendered.last else { return XCTFail("应弹自动恢复告知") }
+        XCTAssertEqual(restorer.restoreCalls, 1, "Restore the new topology's Auto Preset once")
+        XCTAssertTrue(notifier.deliveries.isEmpty, "Auto Restore uses a popover instead of a system notification")
+        guard case .notice(let notice, _)? = popover.rendered.last else { return XCTFail("Expected Auto Restore notice") }
         XCTAssertEqual(notice.headline, "已按『工作』恢复")
         XCTAssertEqual(notice.detail, "12 窗口归位、1 跳过、0 失败")
-        XCTAssertEqual(refreshCalls >= 1, true, "屏幕变化必须刷新菜单（状态行四态）")
+        XCTAssertEqual(refreshCalls >= 1, true, "Screen changes refresh menu state")
 
-        // 告知「撤销」走菜单同款撤销管线（离主线程 + 撤销完成通知）
+        // Notice Undo uses the same off-main pipeline and notification as menu Undo.
         undo.canUndoValue = true
         popover.onEvent?(.undoTapped)
         XCTAssertEqual(undo.undoCalls, 1)
@@ -424,9 +429,9 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(notifier.deliveries.first?.title, "撤销完成")
     }
 
-    // MARK: 保存新预设（display-presets 票 03 SavePresetFlow）
+    // MARK: - Save a new preset
 
-    /// 点击：拍快照 → 输入框 → 存入当前拓扑；保存后刷新菜单，状态行与「恢复预设 ▸」随之更新
+    /// Capture, prompt, save to current topology, then refresh status and Restore menus.
     func testSavePresetItemRunsFlowAndRefreshesMenu() throws {
         prompt.answers = ["工作"]
         let coordinator = makeCoordinator()
@@ -435,13 +440,13 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(prompt.askedCount, 1)
         XCTAssertEqual(presetStore.topology(key: currentKey)?.presets.map(\.name), ["工作"])
-        XCTAssertEqual(refreshCalls, 1, "保存后刷新菜单")
+        XCTAssertEqual(refreshCalls, 1, "Refresh menus after saving")
         let menu = coordinator.makeReadyMenu()
         XCTAssertEqual(titles(menu).first, "3 屏 · 1 个预设（自动：工作）")
         XCTAssertNoThrow(try restoreItem(menu, "工作（自动）"))
     }
 
-    /// 取消输入框：不写、不刷新
+    /// Cancelling the name dialog writes and refreshes nothing.
     func testSavePresetCancelledWritesNothing() throws {
         prompt.answers = [nil]
         let coordinator = makeCoordinator()
@@ -452,7 +457,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(refreshCalls, 0)
     }
 
-    /// 镜像中 / 恢复进行中：保存项置灰（spec §4.3）
+    /// Disable Save while mirrored or restoring.
     func testSavePresetItemDisabledWhileMirroredOrRestoring() {
         let coordinator = makeCoordinator()
         XCTAssertEqual(item(coordinator.makeReadyMenu(), "保存新预设")?.isEnabled, true)
@@ -465,10 +470,10 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(item(coordinator.makeReadyMenu(), "保存新预设")?.isEnabled, false)
     }
 
-    // MARK: 管理预设…（打开主窗口，此处只验入口接缝）
+    // MARK: - Manage Presets opens Main Window through the injected boundary
 
     func testManagePresetsRoutesToInjectedOpener() throws {
-        XCTAssertEqual(item(makeCoordinator().makeReadyMenu(), "管理预设…")?.isEnabled, false, "未装配窗口：置灰")
+        XCTAssertEqual(item(makeCoordinator().makeReadyMenu(), "管理预设…")?.isEnabled, false, "Disable when no window opener is installed")
 
         var opened = 0
         let coordinator = makeCoordinator(openPresetManager: { opened += 1 })
@@ -521,17 +526,17 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(restorer.restoreCalls, 1)
     }
 
-    // MARK: 撤销上次恢复（§8.6 两段式通知 + 计数通知）
+    // MARK: - Undo counts and Two-stage Undo notifications
 
-    /// 撤销经注入执行器离开调用线程（undo 跑全管线 ≈ 分钟级，不能阻塞主线程）
+    /// Undo uses the injected executor rather than blocking the caller thread.
     func testUndoRunsViaRestoreEnqueue() throws {
         undo.canUndoValue = true
         let coordinator = makeCoordinator()
 
         try perform(coordinator, title: "撤销上次恢复")
 
-        XCTAssertEqual(enqueueUsed, true, "撤销管线必须经注入执行器（离主线程）")
-        XCTAssertEqual(notifier.deliveries.count, 1, "完成通知照常投递")
+        XCTAssertEqual(enqueueUsed, true, "Undo must use the injected off-main executor")
+        XCTAssertEqual(notifier.deliveries.count, 1, "Deliver the completion notification")
     }
 
     func testUndoOldCallbackDoesNotEnqueueAfterPermissionLossAndRecovers() throws {
@@ -550,7 +555,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(undo.undoCalls, 1)
     }
 
-    /// canUndo == false：撤销菜单项置灰且不触发引擎（spec §7.4 入口禁用）
+    /// Unavailable Undo disables the menu item and never invokes the engine.
     func testUndoItemDisabledWhenCanUndoFalse() throws {
         undo.canUndoValue = false
         let menuItem = item(makeCoordinator().makeReadyMenu(), "撤销上次恢复")
@@ -559,7 +564,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(undo.undoCalls, 0)
     }
 
-    // MARK: 真实呈现链与生产弱刷新路由（不替代 assembleAppRoot 的设备验收）
+    // MARK: - Presentation and production weak-refresh routing; actual-device assembly acceptance remains separate
 
     private final class NoManagerDialogs: PresetManagerDialogs, PresetOverwriteConfirming {
         func promptRename(currentName: String, message: String?) -> String? { nil }
@@ -589,7 +594,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         let monitor = PermissionMonitor(accessibilityProbe: { true }, screenCaptureProbe: { true }, titleSampler: { [] })
         monitor.checkNow()
         let shared = LastRestoreUndo(performer: undo, readiness: { monitor.status.isReady }, enqueue: { $0() },
-                                     notifier: notifier, refresh: { links.refreshPresentations() })
+                                     notifier: notifier, refresh: { links.refreshPresentations() }, localization: Localization(language: .simplifiedChinese))
         let dialogs = NoManagerDialogs()
         let overwrite = OverwritePresetFlow(
             store: presetStore,
@@ -627,7 +632,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         fixture.window.model.reload()
         fixture.window.model.openPresetsFolder()
         fixture.window.model.openLogsFolder()
-        XCTAssertEqual(capabilityReads, probes, "通用页重读与目录动作不构建菜单")
+        XCTAssertEqual(capabilityReads, probes, "General-page reads and folder actions do not rebuild menus")
 
         undo.onUndo = { [unowned self] in undo.canUndoValue = false }
         try click(try XCTUnwrap(fixture.status.menu?.item(withTitle: "撤销上次恢复")))
@@ -678,16 +683,16 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(undo.undoCalls, 0)
     }
 
-    // MARK: 通知桥接与能力状态行
+    // MARK: - Notifications and capability status
 
-    /// 判定结果桥接（§6.2）：请求提示 → 恢复提示 popover；「恢复」走触发链手动恢复（完成通知照常）；收起提示 → 收起
+    /// Prompt outcomes render a popover; Restore invokes shared manual execution, and dismissal hides it.
     func testOutcomeBridgeShowsPromptRestoresAndDismisses() throws {
         let coordinator = makeCoordinator()
         try addPreset("工作")
         let topology = try XCTUnwrap(presetStore.topology(key: currentKey))
 
         coordinator.handle(outcome: .promptNeeded(topology))
-        guard case .prompt(let content)? = popover.rendered.last else { return XCTFail("应弹恢复提示") }
+        guard case .prompt(let content)? = popover.rendered.last else { return XCTFail("Expected Restore Prompt") }
         XCTAssertEqual(content.selected?.name, "工作")
         XCTAssertTrue(notifier.deliveries.isEmpty)
 
@@ -700,7 +705,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(popover.rendered.last, .hidden)
     }
 
-    /// 能力状态行随 probeLayers 结果呈现降级措辞（fake 探针）
+    /// Capability probe results control degradation wording.
     func testCapabilityLineFollowsProbeResult() throws {
         capabilityLayers[0] = CapabilityLayerStatus(layerNumber: 2, displayName: "Space 归属", available: false)
         let coordinator = makeCoordinator()

@@ -1,3 +1,4 @@
+import Localization
 import AppKit
 import Core
 import SwiftUI
@@ -25,7 +26,7 @@ final class ArrangementLabelsTests: XCTestCase {
         request.recognitionLevel = .accurate
         try VNImageRequestHandler(cgImage: image).perform([request])
         let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
-        let compact = text.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "x", with: "×")
+        let compact = text.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "x", with: "×").replacingOccurrences(of: ",", with: "")
         for resolution in ["1920×1080", "2560×1440", "1440×2560"] {
             XCTAssertTrue(compact.contains(resolution), "Missing \(resolution): \(text)")
         }

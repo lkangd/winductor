@@ -1,19 +1,17 @@
 @testable import Core
-import AXFacade  // AxFacadeError.elementInvalid：后台窗延迟几何触发条件
+import AXFacade  // AXFacadeError.elementInvalid triggers deferred background geometry.
 import RestoreEngine
-import SpaceAdapter  // SpaceAdapterError.layerUnavailable：L2 层失效连坐分类（票 15）
+import SpaceAdapter  // Classify L2 layerUnavailable separately from entry failures.
 import SnapshotEngine
 import XCTest
 
-// 票 14 恢复管线单测（fake 注入驱动，spec §6.4/§6.7/§6.8/§7.1/§7.4）。
-// 命名按用例矩阵：A7 已关闭应用不启动 / A8 快照外不动 / A9–A13 匹配与 Space 处置。
+// Injected pipeline tests for absent apps, untouched extra windows, matching, Space targeting, and Undo Snapshot ordering.
 
 final class RestorePipelineTests: XCTestCase {
     let aOrigin = CGPoint(x: 0, y: 0), bOrigin = CGPoint(x: 2000, y: 0)
     let screenSize = CGSize(width: 1000, height: 1000)
 
-    /// 标准场景：快照两条目（com.t.a「Doc」→A#1；com.t.gone「Gone」→B#1，应用已退出），
-    /// 实况 = 101(com.t.a Doc，被折腾到 B#1) + 202(com.t.other「Extra」，快照外)。
+    /// Fixture: saved Doc targets A#1, Gone targets B#1 but its app exited; live Doc 101 moved to B#1 and Extra 202 is outside the snapshot.
     func makeWorld(bridgeAvailable: Bool = true) -> (snapshot: Snapshot, samples: [CGWindowSample],
                                                      bridge: FakeBridge, geometry: FakeGeometry,
                                                      log: LogSpy, store: PresetStore) {
@@ -60,7 +58,7 @@ final class RestorePipelineTests: XCTestCase {
             log: world.log)
     }
 
-    // MARK: A7/A8 + 回滚快照（§7.4）
+    // MARK: - A7/A8 and Undo Snapshot safety (spec §7.4)
 
     func testRestoreMovesMatchedSkipsQuitAppAndNeverTouchesOutOfSnapshotWindows() throws {
         let world = makeWorld()
@@ -70,22 +68,21 @@ final class RestorePipelineTests: XCTestCase {
 
         let report = try engine.restore(snapshot: world.snapshot)
 
-        // A7：已退出应用（com.t.gone）不启动 → 只 skip（reason=app-not-running），不产生任何动作
-        // 统一 §10.4 格式：规划期整窗 skip 按首个动作层 L2 记（target = 快照意愿；未配对 wid=0）
+        // A7: absent apps are never launched. Emit an L2 planning skip with snapshot target and unmatched wid=0.
         let skipLine = try XCTUnwrap(world.log.all.first {
             $0.contains("app=com.t.gone") && $0.contains("reason=app-not-running") },
-            "应记 skip 行 reason=app-not-running，实际：\(world.log.all)")
+            "Expected app-not-running skip: \(world.log.all)")
         XCTAssertTrue(skipLine.contains("[restore] L2 wid=0 app=com.t.gone action=move-to-space"),
-                      "skip 行应走统一格式化器（冻结字段 + reason 扩展键），实际：\(skipLine)")
+                      "Expected stable skip fields and reason: \(skipLine)")
         XCTAssertTrue(skipLine.contains("target=B-uuid/1 before=- after=- result=skip"),
-                      "skip 行应携带快照意愿 target 与 result=skip，实际：\(skipLine)")
-        XCTAssertTrue(world.bridge.moves.flatMap(\.wids).contains(101), "匹配窗口应被桥接移动")
+                      "Expected snapshot target and result=skip: \(skipLine)")
+        XCTAssertTrue(world.bridge.moves.flatMap(\.wids).contains(101), "Bridge the matched window")
 
-        // A8：快照外窗口 202 一律不动 → 无桥接、无几何写
-        XCTAssertFalse(world.bridge.moves.flatMap(\.wids).contains(202), "快照外窗口不得桥接移动")
-        XCTAssertFalse(world.geometry.calls.map(\.windowID).contains(202), "快照外窗口不得写几何")
+        // A8: live window 202 is outside the snapshot and receives no bridge or geometry writes.
+        XCTAssertFalse(world.bridge.moves.flatMap(\.wids).contains(202), "Never bridge windows outside the snapshot")
+        XCTAssertFalse(world.geometry.calls.map(\.windowID).contains(202), "Never position windows outside the snapshot")
 
-        // 匹配窗口 101：桥接回 A#1(id5) + 几何摆位（B 屏 → A 屏，比例 (0.1,0.1,0.4,0.4)）
+        // Matched window 101 moves to A#1 (id5) with saved proportional geometry.
         XCTAssertEqual(world.bridge.moves.count, 1)
         XCTAssertEqual(world.bridge.moves[0].wids, [101])
         XCTAssertEqual(world.bridge.moves[0].spaceID, 5)
@@ -93,26 +90,26 @@ final class RestorePipelineTests: XCTestCase {
                                                           position: CGPoint(x: 100, y: 100),
                                                           size: CGSize(width: 400, height: 400))])
 
-        // 计数：ok=1（101）skip=1（com.t.gone）fail=0；matched=1；快照外=1
+        // Expected counts: one success, one skip, zero failures, one match, and one untouched live window.
         XCTAssertEqual(report.okCount, 1)
         XCTAssertEqual(report.skipCount, 1)
         XCTAssertEqual(report.failCount, 0)
         XCTAssertEqual(report.matchedCount, 1)
         XCTAssertEqual(report.untouchedLiveCount, 1)
 
-        // 回滚快照：恢复后存在，内容 = 恢复前实况（含快照外窗口）
-        XCTAssertTrue(FileManager.default.fileExists(atPath: undoURL.path), "回滚快照应已落盘")
+        // The Undo Snapshot contains pre-Restore live state, including extra windows.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: undoURL.path), "Persist the Undo Snapshot")
         let undo = try Snapshot.decode(from: Data(contentsOf: undoURL))
-        XCTAssertEqual(undo.windows.count, 2, "回滚快照应记录恢复前全部实况窗口")
+        XCTAssertEqual(undo.windows.count, 2, "Capture all pre-Restore live windows in Undo")
         XCTAssertTrue(undo.windows.contains { $0.bundleID == "com.t.other" })
 
-        // 落盘顺序：undo 写入行必须先于首个 [restore] L2 动作行
+        // The Undo Snapshot write record must precede the first L2 action.
         let undoIdx = try XCTUnwrap(world.log.all.firstIndex { $0.contains("/undo.json") && $0.contains("result=ok") })
         let firstActionIdx = try XCTUnwrap(world.log.all.firstIndex { $0.contains("[restore] L2") })
-        XCTAssertLessThan(undoIdx, firstActionIdx, "动手恢复前必须先落回滚快照")
+        XCTAssertLessThan(undoIdx, firstActionIdx, "Persist Undo before the first Restore action")
     }
 
-    /// 管线全程独占 SkyLight：执行中（L1 几何写时刻）后台 shared 一律跳过，结束后放行
+    /// SkyLight shared work is denied throughout Restore and allowed again after completion.
     func testPipelineHoldsSkyLightSessionExclusively() throws {
         let world = makeWorld()
         let session = SkyLightSession()
@@ -125,12 +122,12 @@ final class RestorePipelineTests: XCTestCase {
         world.geometry.onApply = { sharedDuringPipeline = .some(session.shared { 1 }) }
         try engine.restore(snapshot: world.snapshot)
 
-        XCTAssertEqual(sharedDuringPipeline, .some(nil), "管线执行中 shared 应被拦")
-        XCTAssertEqual(session.shared { 1 }, 1, "管线结束后放行")
+        XCTAssertEqual(sharedDuringPipeline, .some(nil), "Deny shared work during the pipeline")
+        XCTAssertEqual(session.shared { 1 }, 1, "Allow shared work after completion")
     }
 
     func testUndoWriteFailureAbortsBeforeAnyMutation() throws {
-        // 存储目录路径被一个普通文件挡住 → 原子写必失败 → restore 中止且零动作（无撤销保险不动手）
+        // A regular file blocks the store directory, so atomic Undo writing fails and no windows move.
         let dir = try makeTempDir()
         try Data("blocker".utf8).write(to: dir.appendingPathComponent("snapshots"))
         let blockedStore = PresetStore(directory: dir.appendingPathComponent("snapshots"))
@@ -145,15 +142,15 @@ final class RestorePipelineTests: XCTestCase {
                                            display: "A-uuid", space: 1, x: 0.1, y: 0.1, w: 0.4, h: 0.4)])
         XCTAssertThrowsError(try engine.restore(snapshot: snapshot)) { error in
             guard case RestoreEngineError.undoSnapshotWriteFailed = error else {
-                return XCTFail("应抛 undoSnapshotWriteFailed，实际 \(error)")
+                return XCTFail("Expected undoSnapshotWriteFailed")
             }
         }
-        XCTAssertTrue(world.bridge.moves.isEmpty, "回滚快照写失败必须中止，不得动手")
+        XCTAssertTrue(world.bridge.moves.isEmpty, "Abort without moving anything when Undo cannot be saved")
         XCTAssertTrue(world.geometry.calls.isEmpty)
     }
 }
 
-// MARK: A12/A13 — Space 数量不符双向处置（spec §6.7）
+// MARK: - A12/A13 Space-count mismatch (spec §6.7)
 
 extension RestorePipelineTests {
     func singleDisplayEngine(snapshot: Snapshot, samples: [CGWindowSample],
@@ -172,7 +169,7 @@ extension RestorePipelineTests {
     }
 
     func testSnapshotSpaceBeyondExistingMergesToNearestWithLog() throws {
-        // A12：快照目标 A#2，现状 A 屏只剩 #1 → 按 index 就近并入 id5 + space-merge 日志（不补建）
+        // A12: saved A#2 merges into existing A#1 (id5) with a space-merge record; never create a Space.
         let snapshot = Snapshot(
             capturedAt: Date(),
             topology: [World.topologyEntry(uuid: "A-uuid", name: "A", orientation: 0, x: 0, y: 0, w: 1000, h: 1000)],
@@ -191,16 +188,16 @@ extension RestorePipelineTests {
 
         XCTAssertEqual(bridge.moves.count, 1)
         XCTAssertEqual(bridge.moves[0].wids, [101])
-        XCTAssertEqual(bridge.moves[0].spaceID, 5, "应就近并入既有 #1")
+        XCTAssertEqual(bridge.moves[0].spaceID, 5, "Merge into existing desktop one")
         XCTAssertTrue(log.all.contains { $0.contains("space-merge") && $0.contains("snapshotIndex=2 mergedTo=1") },
-                      "应记 space-merge 行，实际：\(log.all)")
+                      "Expected space-merge record, actual: \(log.all)")
         XCTAssertTrue(log.all.contains { $0.contains("action=move-to-space target=A-uuid/1") && $0.contains("result=ok") })
         XCTAssertEqual(report.okCount, 1); XCTAssertEqual(report.failCount, 0); XCTAssertEqual(report.skipCount, 0)
-        XCTAssertEqual(geometry.calls.map(\.windowID), [101], "并入后几何摆位照常")
+        XCTAssertEqual(geometry.calls.map(\.windowID), [101], "Position normally after merging")
     }
 
     func testCurrentSpacesBeyondSnapshotPlaceByIndexNormally() throws {
-        // A13：现状多出（A 屏 #1..#3，快照只记 #2/#3）→ 照 index 正常落位，无 space-merge 行
+        // A13: extra live Spaces keep normal index targeting and produce no merge record.
         let snapshot = Snapshot(
             capturedAt: Date(),
             topology: [World.topologyEntry(uuid: "A-uuid", name: "A", orientation: 0, x: 0, y: 0, w: 1000, h: 1000)],
@@ -232,32 +229,31 @@ extension RestorePipelineTests {
         XCTAssertEqual(bridge.moves.count, 2)
         XCTAssertEqual(bridge.moves[0].wids, [101]); XCTAssertEqual(bridge.moves[0].spaceID, 6)
         XCTAssertEqual(bridge.moves[1].wids, [102]); XCTAssertEqual(bridge.moves[1].spaceID, 7)
-        XCTAssertFalse(log.all.contains { $0.contains("space-merge") }, "现状多出不产生 merge 行")
+        XCTAssertFalse(log.all.contains { $0.contains("space-merge") }, "Extra live desktops do not produce a merge record")
         XCTAssertEqual(report.okCount, 2); XCTAssertEqual(report.failCount, 0)
     }
 
     func testBridgeUnavailableSkipsMoveButStillPositions() throws {
-        // FORCE_DEGRADED=bridge 等效：L2 降级 skip 行 + L1 几何照常（spec §6.1 逐层降级）
+        // Unavailable L2 emits degradation skips while L1 geometry continues.
         let world = makeWorld(bridgeAvailable: false)
         let engine = makeEngine(world)
 
         let report = try engine.restore(snapshot: world.snapshot)
 
-        XCTAssertTrue(world.bridge.moves.isEmpty, "L2 不可用不得调用桥接")
+        XCTAssertTrue(world.bridge.moves.isEmpty, "Unavailable L2 must not call bridging")
         XCTAssertTrue(world.log.all.contains {
             $0.contains("[restore] L2") && $0.contains("action=move-to-space") && $0.contains("result=skip") },
-            "应记 L2 skip 行，实际：\(world.log.all)")
+            "Expected L2 skip: \(world.log.all)")
         XCTAssertEqual(world.geometry.calls, [FakeGeometry.Call(windowID: 101,
                                                            position: CGPoint(x: 100, y: 100),
                                                            size: CGSize(width: 400, height: 400))],
-                       "L1 几何照常")
-        XCTAssertEqual(report.okCount, 1, "降级 skip 不计失败")
+                       "L1 geometry continues")
+        XCTAssertEqual(report.okCount, 1, "Degraded skips are not failures")
         XCTAssertEqual(report.failCount, 0)
     }
 
     func testMinimizedLiveWindowRestoredViaL4AndSnapshotMinimizedEntryExpandedRestoredNormally() throws {
-        // 票 15 L4 归口更新：实况最小化窗口一律经 L4（直移回快照 Space 并保持最小化）；
-        // 快照 minimized 但实况已展开的条目走常规恢复（终态是否最小化尊重实况，不强行重新最小化）
+        // Live minimized windows use L4. Saved minimized windows that are currently expanded follow ordinary Restore without forced re-minimization.
         let snapshot = Snapshot(
             capturedAt: Date(),
             topology: [World.topologyEntry(uuid: "A-uuid", name: "A", orientation: 0, x: 0, y: 0, w: 1000, h: 1000)],
@@ -272,7 +268,7 @@ extension RestorePipelineTests {
         let samples = [
             World.sample(wid: 101, bundleID: "com.t.a", title: "Doc",
                          displayOrigin: aOrigin, displaySize: screenSize, x: 0.1, y: 0.6, w: 0.4, h: 0.3,
-                         onscreen: false),  // 最小化窗口 isOnscreen=false（CG 契约），AX minimized 由此读到
+                         onscreen: false),  // CG marks minimized windows offscreen; AX provides minimized state.
             World.sample(wid: 102, bundleID: "com.t.b", title: "Mini",
                          displayOrigin: aOrigin, displaySize: screenSize, x: 0.5, y: 0.6, w: 0.4, h: 0.3),
         ]
@@ -282,7 +278,7 @@ extension RestorePipelineTests {
         let engine = RestoreEngine(
             store: PresetStore(directory: try makeTempDir()),
             spaces: bridge, enumerator: FakeEnumerator(samples),
-            ax: FakeAX(minimizedIDs: [101]),  // 101 实况最小化
+            ax: FakeAX(minimizedIDs: [101]),  // Window 101 is currently minimized.
             geometry: geometry,
             displaysProvider: { [Displays.Info(id: 1, bounds: CGRect(x: 0, y: 0, width: 1000, height: 1000),
                                                uuid: "A-uuid")] },
@@ -290,24 +286,24 @@ extension RestorePipelineTests {
 
         let report = try engine.restore(snapshot: snapshot)
 
-        // 101（实况最小化，快照 Doc 未最小化）→ L4：目标 A#1(id5) 已在 → 零动作 ok（票 17：不调直移）
+        // Window 101 is minimized and already on A#1; count success without direct bridging.
         XCTAssertTrue(bridge.directMinimizedMoves.isEmpty)
-        // 102 走常规桥接；101 不出现在常规桥接列表（已走 L4 直移）
+        // Only ordinary window 102 appears in the regular bridge list.
         XCTAssertEqual(bridge.moves.map(\.wids), [[102]])
-        XCTAssertTrue(geometry.calls.map(\.windowID).contains(101) == false, "最小化窗几何不触碰")
+        XCTAssertTrue(geometry.calls.map(\.windowID).contains(101) == false, "Do not change minimized-window geometry")
 
-        // 102（快照 Mini minimized=true，实况已展开）→ 常规恢复：几何照写（尊重实况展开态）
+        // Window 102 is currently expanded, so restore geometry despite its saved minimized state.
         XCTAssertEqual(geometry.calls.map(\.windowID), [102])
-        XCTAssertEqual(report.okCount, 2, "101 L4 ok + 102 常规 ok")
+        XCTAssertEqual(report.okCount, 2, "Both minimized and ordinary entries succeed")
         XCTAssertEqual(report.skipCount, 0)
         XCTAssertEqual(report.failCount, 0)
     }
 }
 
-// MARK: L1 几何摆位 — 比例坐标 × 所属屏 bounds + 旋转轴向互换 + AX 失败路径
+// MARK: - L1 proportional geometry, rotation, and AX failures
 
 extension RestorePipelineTests {
-    /// 双屏场景：窗口 101 实况在 A 屏，快照要求落 B 屏（跨屏桥接 + 几何按 B 屏 bounds 摆位）
+    /// Two-display fixture: live window 101 is on A and must move to saved display B.
     func makeCrossScreenWorld(capturedBOrientation: Int, currentBOrientation: Int,
                               geometryError: Error? = nil) -> (Snapshot, FakeBridge, FakeGeometry, LogSpy, RestoreEngine) {
         let snapshot = Snapshot(
@@ -338,29 +334,29 @@ extension RestorePipelineTests {
     }
 
     func testGeometryIsRatioTimesTargetDisplayBounds() throws {
-        // 同旋转：比例 (0.1,0.2,0.5,0.6) × B 屏 bounds (2000,0,1000,500) → 绝对 pos/size
+        // With matching rotation, multiply normalized geometry by display B's absolute bounds.
         let (snapshot, bridge, geometry, log, engine) = makeCrossScreenWorld(
             capturedBOrientation: 0, currentBOrientation: 0)
 
         _ = try engine.restore(snapshot: snapshot)
 
-        XCTAssertEqual(bridge.moves[0].spaceID, 6, "先桥接移到 B 屏 Space")
+        XCTAssertEqual(bridge.moves[0].spaceID, 6, "Bridge to display B's Space first")
         XCTAssertEqual(geometry.calls, [FakeGeometry.Call(windowID: 101,
                                                           position: CGPoint(x: 2000 + 0.1 * 1000, y: 0.2 * 500),
                                                           size: CGSize(width: 0.5 * 1000, height: 0.6 * 500))])
         XCTAssertTrue(log.all.contains { $0.contains("[restore] L1") && $0.contains("action=position")
             && $0.contains("result=ok") && $0.contains("target=B-uuid rot=0") },
-            "应记 L1 ok 行，实际：\(log.all)")
+            "Expected L1 success, actual: \(log.all)")
     }
 
     func testRotationChangeSwapsAxesBestEffort() throws {
-        // A14 雏形：捕获竖屏 90° vs 当前横屏 0° → 比例轴向互换 (x,y,w,h)→(y,x,h,w)
+        // A14: captured portrait versus current landscape swaps normalized axes (x,y,w,h) to (y,x,h,w).
         let (snapshot, _, geometry, log, engine) = makeCrossScreenWorld(
             capturedBOrientation: 90, currentBOrientation: 0)
 
         _ = try engine.restore(snapshot: snapshot)
 
-        // 互换后比例 (0.2,0.1,0.6,0.5) × B 屏 (2000,0,1000,500) → pos (2200,50) size (600,250)
+        // Swapped geometry yields position (2200,50) and size (600,250).
         XCTAssertEqual(geometry.calls, [FakeGeometry.Call(windowID: 101,
                                                           position: CGPoint(x: 2200, y: 50),
                                                           size: CGSize(width: 600, height: 250))])
@@ -368,29 +364,29 @@ extension RestorePipelineTests {
     }
 
     func testAXPermissionDeniedCountsFailAndLogs() throws {
-        // 「AX 权限不足」路径 = 验收行为：L2 已完成、L1 result=fail + 详情行 + 计数 fail（不中断）
+        // AX permission failure after L2 produces an L1 failure, detail record, and failure count without aborting.
         let (snapshot, bridge, geometry, log, engine) = makeCrossScreenWorld(
             capturedBOrientation: 0, currentBOrientation: 0,
             geometryError: FakeAXPermissionError())
 
         let report = try engine.restore(snapshot: snapshot)
 
-        XCTAssertEqual(bridge.moves.count, 1, "L2 已执行（逐层降级：单动作失败不影响他层已完成的动作）")
+        XCTAssertEqual(bridge.moves.count, 1, "Completed L2 work remains valid after an L1 failure")
         XCTAssertTrue(log.all.contains { $0.contains("[restore] L1") && $0.contains("action=position")
-            && $0.contains("result=fail") }, "应记 L1 fail 行，实际：\(log.all)")
+            && $0.contains("result=fail") }, "Expected L1 failure, actual: \(log.all)")
         XCTAssertTrue(log.all.contains { $0.contains("[restore] detail") && $0.contains("action=position") },
-            "失败详情应独立成行")
+            "Failure details use a separate record")
         XCTAssertEqual(report.failCount, 1)
         XCTAssertEqual(report.okCount, 0)
         XCTAssertEqual(report.skipCount, 0)
     }
 }
 
-// MARK: A9/A10/A11 — 管线级匹配行为 + one-shot 幂等（§6.3）
+// MARK: - A9/A10/A11 matching and one-shot idempotency
 
 extension RestorePipelineTests {
     func testTitleMismatchFallsBackToGeometryWithinThreshold() throws {
-        // A9：标题失配（浏览器切 tab）→ 二级几何兜底成功，动作照常落到该窗口
+        // A9: changed title still restores through Geometry Fallback.
         let snapshot = Snapshot(
             capturedAt: Date(),
             topology: [World.topologyEntry(uuid: "A-uuid", name: "A", orientation: 0, x: 0, y: 0, w: 1000, h: 1000)],
@@ -407,14 +403,14 @@ extension RestorePipelineTests {
 
         let report = try engine.restore(snapshot: snapshot)
 
-        XCTAssertEqual(geometry.calls.map(\.windowID), [101], "兜底配上的窗口应照常摆位")
+        XCTAssertEqual(geometry.calls.map(\.windowID), [101], "Position the Geometry Fallback match")
         XCTAssertEqual(report.matchedCount, 1)
         XCTAssertEqual(report.okCount, 1)
         XCTAssertTrue(log.all.contains { $0.contains("app=com.t.a") && $0.contains("action=position") })
     }
 
     func testTitleMismatchFarAwayStaysUntouched() throws {
-        // A10：标题失配且几何兜底失败（距离超阈）→ 保守跳过不动
+        // A10: changed title outside the geometry threshold is conservatively skipped.
         let snapshot = Snapshot(
             capturedAt: Date(),
             topology: [World.topologyEntry(uuid: "A-uuid", name: "A", orientation: 0, x: 0, y: 0, w: 1000, h: 1000)],
@@ -439,7 +435,7 @@ extension RestorePipelineTests {
     }
 
     func testSameTitleWindowsAlignBySiblingOrder() throws {
-        // A11：同应用同标题双窗 → 存活侧按「先 y 后 x」排序，与快照 siblingIndex 对位
+        // A11: same-app/title windows pair by live y-then-x Sibling Order and saved siblingIndex.
         let snapshot = Snapshot(
             capturedAt: Date(),
             topology: [
@@ -453,7 +449,7 @@ extension RestorePipelineTests {
                 World.snapshotWindow(bundleID: "com.t.a", title: "Doc", sibling: 1,
                                      display: "B-uuid", space: 1, x: 0.1, y: 0.1, w: 0.4, h: 0.4),
             ])
-        // 存活侧：111 在上方（y=0.1 → sibling 0），222 在下方（y=0.5 → sibling 1）
+        // Window 111 is above window 222, giving sibling indices zero and one.
         let samples = [
             World.sample(wid: 222, bundleID: "com.t.a", title: "Doc",
                          displayOrigin: aOrigin, displaySize: screenSize, x: 0.1, y: 0.5, w: 0.4, h: 0.4),
@@ -473,7 +469,7 @@ extension RestorePipelineTests {
 
         let report = try engine.restore(snapshot: snapshot)
 
-        // sibling 0 → A#1(id5) 对 111；sibling 1 → B#1(id6) 对 222
+        // Sibling zero targets A#1; sibling one targets B#1.
         let byWid = Dictionary(uniqueKeysWithValues: bridge.moves.map { ($0.wids[0], $0.spaceID) })
         XCTAssertEqual(byWid[111], 5)
         XCTAssertEqual(byWid[222], 6)
@@ -482,7 +478,7 @@ extension RestorePipelineTests {
     }
 
     func testRerunAfterRestoreIsStableNoDrift() throws {
-        // one-shot 幂等（§6.3/§9.3）：恢复完成后再跑一轮 → 归属与几何不再漂移、计数不劣化
+        // Repeating a completed Restore preserves membership, geometry, and counts.
         let world = makeWorld()
         let engine = makeEngine(world)
 
@@ -492,27 +488,26 @@ extension RestorePipelineTests {
 
         let second = try engine.restore(snapshot: world.snapshot)
 
-        XCTAssertEqual(world.bridge.byWindow, stateAfterFirst, "复跑不改变 Space 归属")
-        XCTAssertEqual(world.geometry.calls.count, geometryAfterFirst.count * 2, "复跑重写同一批几何（值恒等）")
+        XCTAssertEqual(world.bridge.byWindow, stateAfterFirst, "Repeated Restore preserves Space membership")
+        XCTAssertEqual(world.geometry.calls.count, geometryAfterFirst.count * 2, "Repeated Restore writes identical geometry")
         XCTAssertEqual(world.geometry.calls.suffix(geometryAfterFirst.count), geometryAfterFirst,
-                       "复跑写入的 pos/size 与首轮逐值相同")
+                       "Repeated placement matches the first round's position and size")
         XCTAssertEqual(first.okCount, second.okCount)
         XCTAssertEqual(second.failCount, 0)
         XCTAssertEqual(second.skipCount, first.skipCount)
     }
 }
 
-// MARK: L3 全屏最后（票 15，A17）— 快照 fullscreen Space（kind=fullscreen 携带 bundleID）恢复
+// MARK: - L3 fullscreen last (A17)
 
 extension RestorePipelineTests {
     func testFullscreenWriteAcceptedWithoutFullscreenSpaceMustNotReportSuccess() throws {
-        // Notion 插回外屏：AX 写成功，但实际仍是普通桌面窗口。
-        // 只接受写入，不创建全屏 Space，复现这次日志里的假成功。
+        // Model Notion accepting AXFullScreen without creating a fullscreen Space, reproducing false success.
         let world = makeFullscreenWorld()
         world.fs.createsSpace = false
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertEqual(report.failCount, 1, "没有进入目标屏的全屏 Space 必须报告失败")
+        XCTAssertEqual(report.failCount, 1, "Failure to enter fullscreen on the target display must be reported")
         XCTAssertFalse(world.log.all.contains {
             $0.contains("app=com.t.fs") && $0.contains("action=fullscreen") && $0.contains("result=ok")
         })
@@ -522,14 +517,14 @@ extension RestorePipelineTests {
         let world = makeFullscreenWorld()
         world.fs.onSet = {
             let placement = world.geometry.calls.first { $0.windowID == 202 }
-            XCTAssertNotNil(placement, "桥接只改变 Space；进入全屏前还须把坐标移到目标屏")
+            XCTAssertNotNil(placement, "Position on the target display before entering fullscreen")
             if let placement {
                 XCTAssertTrue(World.displays()[1].bounds.contains(CGRect(origin: placement.position, size: placement.size)))
             }
         }
         let report = try world.engine.restore(snapshot: world.snapshot)
         XCTAssertEqual(report.failCount, 0)
-        XCTAssertEqual(world.geometry.calls.filter { $0.windowID == 202 }.count, 1, "全屏后不再写几何")
+        XCTAssertEqual(world.geometry.calls.filter { $0.windowID == 202 }.count, 1, "No geometry writes after entering fullscreen")
     }
 
     func testFullscreenOnWrongDisplayAfterWriteIsFailure() throws {
@@ -546,16 +541,13 @@ extension RestorePipelineTests {
         let world = makeFullscreenWorld()
         world.geometry.error = AXFacadeError.elementInvalid
         _ = try world.engine.restore(snapshot: world.snapshot)
-        XCTAssertTrue(world.fs.calls.isEmpty, "未完成坐标落位时不得在错误屏上请求全屏")
+        XCTAssertTrue(world.fs.calls.isEmpty, "Never request fullscreen before target placement succeeds")
         XCTAssertTrue(world.log.all.contains {
             $0.contains("app=com.t.fs") && $0.contains("action=fullscreen") && $0.contains("result=fail")
         })
     }
 
-    /// A17 场景：双屏。快照 = A#1 user + B#1 user + B#2 fullscreen(com.t.fs)；
-    /// 实况 = 101(com.t.a Doc，被折腾到 B#1) + 202(com.t.fs Full，全屏应用窗现落在 A 整屏)。
-    /// 全屏应用不进 snapshot.windows（schema §7.3），由 fullscreen Space 携带 bundleID 表示。
-    /// leadingSamples：排在采样最前的额外实况窗（票 17：同 bundle 伴生条先于主窗出现）
+    /// A17 fixture: ordinary Doc moves to A, fullscreen app 202 moves to B. Fullscreen intent is a Space bundle ID, not a window entry. leadingSamples can add companion windows before the main sample.
     func makeFullscreenWorld(fsWindowLive: Bool = true,
                              leadingSamples: [(sample: CGWindowSample, spaceID: Int64)] = [])
         -> (snapshot: Snapshot, bridge: FakeBridge,
@@ -604,73 +596,71 @@ extension RestorePipelineTests {
     }
 
     func testFullscreenAppRestoredLastOntoSnapshotDisplayAndGeometryOnlyBeforeFullscreen() throws {
-        // A17：全屏应用恢复至快照屏 type=4 Space，且发生在该屏其余落位之后；全屏窗几何不再触碰
+        // A17: restore the fullscreen app on its target display only after ordinary placement, then never touch its geometry again.
         let world = makeFullscreenWorld()
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        // 目标屏就位：L2 先归位 101 → A#1(id5)，L3 预移位 202 → B 屏既有 Space(B#1 id6)（05 #4）
-        XCTAssertEqual(world.bridge.moves.map(\.wids), [[101], [202]], "L2 常规窗在前，L3 预移位在后")
+        // Move 101 to A#1 before prepositioning 202 on B#1.
+        XCTAssertEqual(world.bridge.moves.map(\.wids), [[101], [202]], "Ordinary L2 precedes L3 prepositioning")
         XCTAssertEqual(world.bridge.moves.map(\.spaceID), [5, 6])
 
-        // 202 还是普通窗时落位；进入全屏后几何不再触碰。
+        // Position 202 while still ordinary; stop geometry writes after entering fullscreen.
         XCTAssertEqual(world.geometry.calls.map(\.windowID), [101, 202])
 
-        // AXFullScreen=true 恰一次、对 202（进入后台可完成，§5.2/§8.6）
+        // Set AXFullScreen=true exactly once for 202; background entry is supported.
         XCTAssertEqual(world.fs.calls.map(\.windowID), [202])
         XCTAssertEqual(world.fs.calls.map(\.value), [true])
 
-        // 顺序铁律（§6.8 全屏最后）：L1 几何（101）必须先于 L3 全屏（202）
+        // L1 placement of 101 must precede L3 fullscreen for 202 (spec §6.8).
         let l1Idx = try XCTUnwrap(world.log.all.firstIndex {
             $0.contains("[restore] L1") && $0.contains("wid=101") && $0.contains("result=ok") })
         let l3Idx = try XCTUnwrap(world.log.all.firstIndex {
             $0.contains("[restore] L3") && $0.contains("action=fullscreen") && $0.contains("result=ok") })
-        XCTAssertLessThan(l1Idx, l3Idx, "全屏必须在该屏其余落位完成之后")
+        XCTAssertLessThan(l1Idx, l3Idx, "Fullscreen follows all ordinary placement on the display")
 
-        // 计数：常规窗 1 ok + 全屏 Space 1 ok；无跳过无失败
+        // One ordinary entry and one fullscreen Space succeed with no skips or failures.
         XCTAssertEqual(report.okCount, 2)
         XCTAssertEqual(report.skipCount, 0)
         XCTAssertEqual(report.failCount, 0)
     }
 
     func testFullscreenSkipsPreMoveWhenSpaceAlreadyOnTargetDespiteStaleFrame() throws {
-        // 屏归属以 Space 为准（GLOSSARY）：202 的 frame 是过期值仍落在 A，但 SLS 报它已在 B#1(id6)
-        // = 已在目标屏 → 免桥接预移位，直接 AXFullScreen
+        // Space ownership overrides stale frames: 202 already belongs to B#1, so no bridge prepositioning is needed.
         let world = makeFullscreenWorld()
         world.bridge.byWindow[202] = 6
         _ = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertEqual(world.bridge.moves.map(\.wids), [[101]], "202 已在目标屏，不得预移位")
-        XCTAssertTrue(world.geometry.calls.contains { $0.windowID == 202 }, "Space 已到目标屏但 frame 仍在原屏也须落位")
+        XCTAssertEqual(world.bridge.moves.map(\.wids), [[101]], "Already on target display; do not bridge again")
+        XCTAssertTrue(world.geometry.calls.contains { $0.windowID == 202 }, "Correct Space membership still requires correcting a stale frame")
         XCTAssertEqual(world.fs.calls.map(\.windowID), [202])
     }
 }
 
 extension RestorePipelineTests {
     func testFullscreenLayerDegradedSkipsFullscreenButRestoresTheRest() throws {
-        // A20 同构（FORCE_DEGRADED=fullscreen 走同一 isLayerAvailable 判定路径）：
-        // L3 降级只降该层 —— 全屏应用不动，L2/L1 照常
+        // Unavailable L3 leaves fullscreen apps untouched while L2/L1 continue.
         let world = makeFullscreenWorld()
         world.bridge.layerAvailability[.fullscreen] = false
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertTrue(world.fs.calls.isEmpty, "L3 降级不写全屏")
-        XCTAssertEqual(world.bridge.moves.map(\.wids), [[101]], "常规窗 L2 照常")
-        XCTAssertEqual(world.geometry.calls.map(\.windowID), [101], "L1 照常")
-        XCTAssertFalse(world.bridge.moves.flatMap(\.wids).contains(202), "降级层不动全屏应用窗")
+        XCTAssertTrue(world.fs.calls.isEmpty, "Unavailable L3 must not write fullscreen")
+        XCTAssertEqual(world.bridge.moves.map(\.wids), [[101]], "Ordinary L2 continues")
+        XCTAssertEqual(world.geometry.calls.map(\.windowID), [101], "L1 continues")
+        XCTAssertFalse(world.bridge.moves.flatMap(\.wids).contains(202), "Unavailable layers leave fullscreen windows untouched")
 
-        // 降级 skip 行：无具体窗口可归（未选窗），统一 §10.4 格式（wid=0 + reason 扩展键）
+        // Degraded fullscreen skips use wid=0 and the stable reason extension field.
         let skipLine = try XCTUnwrap(world.log.all.first {
             $0.contains("[restore] L3") && $0.contains("result=skip") && $0.contains("app=com.t.fs") })
         XCTAssertTrue(skipLine.contains("wid=0") && skipLine.contains("reason=fullscreen-layer-unavailable"),
-                      "实际：\(skipLine)")
+                      "Actual: \(skipLine)")
 
         XCTAssertEqual(report.okCount, 1)
         XCTAssertEqual(report.skipCount, 1)
-        XCTAssertEqual(report.failCount, 0, "降级 skip 不计失败")
+        XCTAssertEqual(report.failCount, 0, "Degraded skips are not failures")
     }
 
     func testFullscreenSkipsAsAppNotRunningWhenAppHasNoLiveWindow() throws {
-        // 全屏应用已退出（§6.4a 不启动）→ 该 fullscreen Space 跳过，不产生任何动作
+        // A fullscreen app that exited is skipped without launching or other actions.
         let world = makeFullscreenWorld(fsWindowLive: false)
         let report = try world.engine.restore(snapshot: world.snapshot)
 
@@ -678,18 +668,17 @@ extension RestorePipelineTests {
         XCTAssertTrue(world.bridge.moves.flatMap(\.wids).contains(202) == false)
         let line = try XCTUnwrap(world.log.all.first {
             $0.contains("app=com.t.fs") && $0.contains("reason=app-not-running") })
-        XCTAssertTrue(line.contains("result=skip") || line.contains("skip"), "实际：\(line)")
-        XCTAssertEqual(report.okCount, 1, "只剩常规窗 101 ok")
+        XCTAssertTrue(line.contains("result=skip") || line.contains("skip"), "Expected skip record")
+        XCTAssertEqual(report.okCount, 1, "Only the ordinary window succeeds")
         XCTAssertEqual(report.skipCount, 1)
         XCTAssertEqual(report.failCount, 0)
     }
 }
 
-// MARK: L4 最小化恢复（票 15，A16）— 送回快照 Space 并保持最小化
+// MARK: - L4 minimized Restore (A16)
 
 extension RestorePipelineTests {
-    /// A16 场景：双屏。快照 = com.t.m「Mail」→ B#2（minimized=true）；
-    /// 实况 = 101 Mail 最小化（isOnscreen=false，CG 契约），在原 Space A#1(id5)。
+    /// A16 fixture: minimized Mail 101 is on A#1 and must return to saved B#2.
     func makeMinimizedWorld() -> (snapshot: Snapshot, bridge: FakeBridge, geometry: FakeGeometry,
                                   mini: FakeMinimize, log: LogSpy, engine: RestoreEngine) {
         let snapshot = Snapshot(
@@ -730,22 +719,22 @@ extension RestorePipelineTests {
     }
 
     func testMinimizedWindowSentBackToSnapshotSpaceAndStaysMinimizedViaDirectBridge() throws {
-        // A16：最小化窗直移可行（§6.5）→ 送回快照 Space 且保持最小化，零首尾 AXMinimized 动作
+        // Direct minimized bridging preserves minimized state without AXMinimized writes.
         let world = makeMinimizedWorld()
         let report = try world.engine.restore(snapshot: world.snapshot)
 
         XCTAssertEqual(world.bridge.directMinimizedMoves.map(\.windowID), [101],
-                       "先试最小化状态直接桥接")
+                       "Try direct minimized bridging first")
         XCTAssertEqual(world.bridge.directMinimizedMoves.map(\.spaceID), [7],
-                       "目标 = 快照 Space B#2(id7)")
-        XCTAssertTrue(world.mini.calls.isEmpty, "直移成功不触碰 AXMinimized")
-        XCTAssertTrue(world.bridge.moves.isEmpty, "不走常规 moveWindowsToSpace")
-        XCTAssertTrue(world.geometry.calls.isEmpty, "最小化窗几何不触碰")
-        XCTAssertEqual(world.bridge.byWindow[101], 7, "归属实际变更到快照 Space")
+                       "Target is saved Space B#2 (id7)")
+        XCTAssertTrue(world.mini.calls.isEmpty, "Direct success avoids AXMinimized writes")
+        XCTAssertTrue(world.bridge.moves.isEmpty, "Do not use ordinary bridging")
+        XCTAssertTrue(world.geometry.calls.isEmpty, "Do not change minimized-window geometry")
+        XCTAssertEqual(world.bridge.byWindow[101], 7, "Membership reaches the saved Space")
 
         let l4 = try XCTUnwrap(world.log.all.first {
             $0.contains("[restore] L4") && $0.contains("action=minimize") })
-        XCTAssertTrue(l4.contains("wid=101") && l4.contains("result=ok"), "实际：\(l4)")
+        XCTAssertTrue(l4.contains("wid=101") && l4.contains("result=ok"), "Expected successful L4 record for window 101")
 
         XCTAssertEqual(report.okCount, 1)
         XCTAssertEqual(report.skipCount, 0)
@@ -755,46 +744,46 @@ extension RestorePipelineTests {
 
 extension RestorePipelineTests {
     func testMinimizedWindowFallsBackToUnminimizeBridgeReminimizeWhenDirectBridgeFails() throws {
-        // §6.5 回退：直移不可行 → 取消最小化（落回原 Space）→ 桥接 → 重新最小化，语义不变
+        // If direct movement fails, unminimize → bridge → minimize preserves final semantics.
         let world = makeMinimizedWorld()
         world.bridge.minimizedDirectMoveFails = true
         let report = try world.engine.restore(snapshot: world.snapshot)
 
         XCTAssertEqual(world.mini.calls.map(\.windowID), [101, 101])
-        XCTAssertEqual(world.mini.calls.map(\.value), [false, true], "取消最小化 → 重新最小化")
+        XCTAssertEqual(world.mini.calls.map(\.value), [false, true], "Unminimize, then minimize again")
         XCTAssertEqual(world.bridge.moves.map(\.wids), [[101]])
-        XCTAssertEqual(world.bridge.moves.map(\.spaceID), [7], "取消后桥接移至快照 Space")
+        XCTAssertEqual(world.bridge.moves.map(\.spaceID), [7], "Bridge to the saved Space after unminimizing")
         XCTAssertEqual(report.okCount, 1); XCTAssertEqual(report.failCount, 0); XCTAssertEqual(report.skipCount, 0)
     }
 
     func testMinimizedWindowCountsFailWhenFallbackBridgeIsSilentNoOp() throws {
-        // 回退桥接 no-op（perform 后归属未变更）→ 计失败（同 L2 口径）；仍尽力重最小化保持终态
+        // A fallback bridge no-op counts failure but still attempts to restore minimized state.
         let world = makeMinimizedWorld()
         world.bridge.minimizedDirectMoveFails = true
         world.bridge.moveReturnsFalse = true
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertEqual(world.mini.calls.map(\.value), [false, true], "终态仍恢复最小化")
+        XCTAssertEqual(world.mini.calls.map(\.value), [false, true], "Preserve final minimized state")
         XCTAssertEqual(report.failCount, 1); XCTAssertEqual(report.okCount, 0)
         XCTAssertTrue(world.log.all.contains {
             $0.contains("[restore] L4") && $0.contains("result=fail") })
     }
 
     func testMinimizedWindowSkipsWhenBridgeLayerUnavailableInFallback() throws {
-        // L2 层失效连坐（探针未过 / 运行时 no-op 已标死）：重最小化后原地保持，按 skip 不判本窗失败
+        // Unavailable L2 leaves the window re-minimized in place and counts a skip, not a failure.
         let world = makeMinimizedWorld()
         world.bridge.minimizedDirectMoveFails = true
         world.bridge.moveError = SpaceAdapterError.layerUnavailable(.bridge)
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertEqual(world.mini.calls.map(\.value), [false, true], "终态原地保持最小化")
+        XCTAssertEqual(world.mini.calls.map(\.value), [false, true], "Leave the window minimized in place")
         XCTAssertEqual(report.skipCount, 1); XCTAssertEqual(report.failCount, 0); XCTAssertEqual(report.okCount, 0)
         XCTAssertTrue(world.log.all.contains {
             $0.contains("[restore] L4") && $0.contains("result=skip") })
     }
 
     func testMinimizedWindowCountsFailWhenBridgeMoveErrorsUnexpectedly() throws {
-        // 非层失效类桥接错误（如 bridgedOpFailed）→ 计失败
+        // Other bridge errors count failures.
         let world = makeMinimizedWorld()
         world.bridge.minimizedDirectMoveFails = true
         world.bridge.moveError = FakeAXPermissionError()
@@ -805,22 +794,21 @@ extension RestorePipelineTests {
     }
 
     func testMinimizedWindowCountsFailWhenUnminimizeWriteFails() throws {
-        // 取消最小化 AX 写失败 → 计失败，窗口保持最小化原地
+        // Unminimize AX failure leaves the window minimized in place and counts failure.
         let world = makeMinimizedWorld()
         world.bridge.minimizedDirectMoveFails = true
         world.mini.error = FakeAXPermissionError()
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertEqual(world.mini.calls.map(\.value), [false], "取消最小化失败后不再重最小化")
+        XCTAssertEqual(world.mini.calls.map(\.value), [false], "Do not re-minimize after unminimizing itself fails")
         XCTAssertEqual(report.failCount, 1); XCTAssertEqual(report.okCount, 0); XCTAssertEqual(report.skipCount, 0)
     }
 }
 
-// MARK: 降级阶梯逐层独立（票 15，A20/A21 同构：FORCE_DEGRADED 走同一 isLayerAvailable 判定路径）
+// MARK: - Independent Degradation Ladder layers
 
 extension RestorePipelineTests {
-    /// 混合场景：A#1 user + B#1/#2 user + B#3 fullscreen(com.t.fs)；
-    /// 实况 = 101 Doc 在 B#1（常规）、202 fs 在 A 整屏（全屏应用）、301 Mail 最小化在 A#1。
+    /// Mixed fixture: ordinary Doc 101, fullscreen app 202, and minimized Mail 301 across displays A and B.
     func makeMixedWorld() -> (snapshot: Snapshot, bridge: FakeBridge, geometry: FakeGeometry,
                               fs: FakeFullScreen, mini: FakeMinimize, log: LogSpy, engine: RestoreEngine) {
         let snapshot = Snapshot(
@@ -872,12 +860,12 @@ extension RestorePipelineTests {
     }
 
     func testMinimizedLayerUnavailableLeavesWindowUntouchedAsSkipWhileOthersProceed() throws {
-        // A21 同构：FORCE_DEGRADED=minimized → L4 降级：最小化窗原地保持最小化不动、不报失败（skip）
+        // Unavailable L4 leaves minimized windows untouched and counts skips.
         let world = makeMixedWorld()
         world.bridge.layerAvailability[.minimized] = false
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        // L4 失效路径：零动作（无直移、无 AXMinimized 写、无几何、无桥接）
+        // Degraded L4 makes no direct, minimized-state, geometry, or bridge writes.
         XCTAssertTrue(world.bridge.directMinimizedMoves.isEmpty)
         XCTAssertTrue(world.mini.calls.isEmpty)
         XCTAssertFalse(world.geometry.calls.map(\.windowID).contains(301))
@@ -885,45 +873,45 @@ extension RestorePipelineTests {
 
         let skip = try XCTUnwrap(world.log.all.first {
             $0.contains("[restore] L4") && $0.contains("action=minimize") && $0.contains("result=skip") })
-        XCTAssertTrue(skip.contains("wid=301"), "实际：\(skip)")
+        XCTAssertTrue(skip.contains("wid=301"), "Expected skip for window 301")
 
-        // 其余层照常：101 L2+L1、202 L3 全屏
+        // Other layers continue: 101 uses L2/L1 and 202 uses L3.
         XCTAssertEqual(world.bridge.moves.map(\.wids), [[101], [202]])
         XCTAssertEqual(world.geometry.calls.map(\.windowID), [101, 202])
         XCTAssertEqual(world.fs.calls.map(\.windowID), [202])
 
-        XCTAssertEqual(report.okCount, 2, "101 常规 + L3 全屏")
-        XCTAssertEqual(report.skipCount, 1, "L4 降级 skip")
-        XCTAssertEqual(report.failCount, 0, "L4 降级不报失败")
+        XCTAssertEqual(report.okCount, 2, "Ordinary and fullscreen entries succeed")
+        XCTAssertEqual(report.skipCount, 1, "Unavailable L4 counts a skip")
+        XCTAssertEqual(report.failCount, 0, "Unavailable L4 is not an entry failure")
     }
 
     func testFullscreenLayerDegradedKeepsMinimizedLayerWorking() throws {
-        // FORCE_DEGRADED=fullscreen 语义：L3 降级全屏应用不动，L4 最小化恢复照常
+        // Unavailable fullscreen capability leaves L4 minimized restoration available.
         let world = makeMixedWorld()
         world.bridge.layerAvailability[.fullscreen] = false
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertTrue(world.fs.calls.isEmpty, "L3 降级不写全屏")
-        XCTAssertFalse(world.bridge.moves.flatMap(\.wids).contains(202), "全屏应用窗不预移位")
+        XCTAssertTrue(world.fs.calls.isEmpty, "Unavailable L3 must not write fullscreen")
+        XCTAssertFalse(world.bridge.moves.flatMap(\.wids).contains(202), "Do not preposition the fullscreen app")
 
-        XCTAssertEqual(world.bridge.directMinimizedMoves.map(\.windowID), [301], "L4 照常")
-        XCTAssertTrue(world.mini.calls.isEmpty, "直移成功无首尾动作")
-        XCTAssertEqual(world.bridge.byWindow[301], 8, "送回快照 Space B#2(id8)")
+        XCTAssertEqual(world.bridge.directMinimizedMoves.map(\.windowID), [301], "L4 continues normally")
+        XCTAssertTrue(world.mini.calls.isEmpty, "Direct success needs no minimized-state writes")
+        XCTAssertEqual(world.bridge.byWindow[301], 8, "Return to saved B#2")
 
-        // L2/L1 照常
+        // L2 and L1 continue normally.
         XCTAssertEqual(world.bridge.moves.map(\.wids), [[101]])
         XCTAssertEqual(world.geometry.calls.map(\.windowID), [101])
 
-        XCTAssertEqual(report.okCount, 2, "101 常规 + 301 L4")
-        XCTAssertEqual(report.skipCount, 1, "L3 降级 skip")
+        XCTAssertEqual(report.okCount, 2, "Ordinary and L4 entries succeed")
+        XCTAssertEqual(report.skipCount, 1, "Unavailable L3 counts a skip")
         XCTAssertEqual(report.failCount, 0)
     }
 }
 
-// MARK: - 桥接超时降级（实测缺陷：WindowServer 迁移单窗可阻塞 159s，超时后本轮剩余桥接项快速跳过）
+// MARK: - Bridge timeout degradation
 
 extension RestorePipelineTests {
-    /// 第 1 个桥接移动后桥接失效 → 第 2 个条目跳过 L2（不再碰桥）但仍走 L1 几何
+    /// After the first move disables bridging, the second entry skips L2 but still receives L1 geometry.
     func testBridgeDegradedMidRunSkipsRemainingBridgeMovesButKeepsGeometry() throws {
         let snapshot = Snapshot(
             capturedAt: Date(),
@@ -938,7 +926,7 @@ extension RestorePipelineTests {
                 World.snapshotWindow(bundleID: "com.t.b", title: "Mail", sibling: 0,
                                      display: "A-uuid", space: 1, x: 0.5, y: 0.1, w: 0.4, h: 0.4),
             ])
-        // 实况两窗都跑到 B#1（快照外位置）→ 都需要桥接移回 A#1
+        // Both live windows are on B#1 and need bridging back to A#1.
         let samples = [
             World.sample(wid: 101, bundleID: "com.t.a", title: "Doc",
                          displayOrigin: bOrigin, displaySize: screenSize, x: 0.1, y: 0.1, w: 0.4, h: 0.4),
@@ -948,7 +936,7 @@ extension RestorePipelineTests {
         let bridge = FakeBridge(
             entries: [World.entry("A-uuid", index: 1, id: 5), World.entry("B-uuid", index: 1, id: 6)],
             byWindow: [101: 6, 202: 6])
-        bridge.degradeBridgeAfterMoves = 1  // 第 1 次移动后桥接失效（超时降级模拟）
+        bridge.degradeBridgeAfterMoves = 1  // Disable bridging after the first move to model timeout degradation.
         let geometry = FakeGeometry()
         let log = LogSpy()
         let engine = RestoreEngine(
@@ -959,17 +947,17 @@ extension RestorePipelineTests {
 
         _ = try engine.restore(snapshot: snapshot)
 
-        XCTAssertEqual(bridge.moves.count, 1, "失效后不再碰桥（实测：后续调用被同一楔死拖住 111s）")
-        XCTAssertEqual(geometry.calls.count, 2, "L1 几何照常，两窗都摆位")
+        XCTAssertEqual(bridge.moves.count, 1, "Do not call bridging again after degradation")
+        XCTAssertEqual(geometry.calls.count, 2, "Position both windows through L1")
         let skipLines = log.all.filter { $0.contains("[restore] L2") && $0.contains("result=skip") }
-        XCTAssertEqual(skipLines.count, 1, "失效后剩余桥接项记 skip")
+        XCTAssertEqual(skipLines.count, 1, "Skip remaining bridge entries after degradation")
     }
 }
 
-// MARK: - 管线死线（实测缺陷：系统级楔死可把通知拖到数分钟后；死线保证计数有界到达）
+// MARK: - Pipeline deadline bounds completion latency
 
 extension RestorePipelineTests {
-    /// 桥接每窗阻塞 > 死线 → 死线触发、剩余项计 skip、restore 在有界时间内返回
+    /// A bridge call exceeds the deadline; skip remaining entries and return within a bounded duration.
     func testPipelineDeadlineMarksRemainingItemsSkippedAndReturnsBounded() throws {
         let snapshot = Snapshot(
             capturedAt: Date(),
@@ -993,7 +981,7 @@ extension RestorePipelineTests {
         let bridge = FakeBridge(
             entries: [World.entry("A-uuid", index: 1, id: 5), World.entry("B-uuid", index: 1, id: 6)],
             byWindow: [101: 6, 202: 6])
-        // 每次桥接移动阻塞 0.3s（模拟楔死）
+        // Each bridge call blocks for 0.3 seconds to simulate a stalled system call.
         bridge.moveHook = { Thread.sleep(forTimeInterval: 0.3) }
         let log = LogSpy()
         let engine = RestoreEngine(
@@ -1008,17 +996,17 @@ extension RestorePipelineTests {
         let report = try engine.restore(snapshot: snapshot)
         let elapsed = Date().timeIntervalSince(start)
 
-        XCTAssertLessThan(elapsed, 5.0, "死线保证有界返回")
-        XCTAssertTrue(log.all.contains { $0.contains("action=deadline") }, "死线触发要落日志")
+        XCTAssertLessThan(elapsed, 5.0, "The deadline bounds pipeline completion")
+        XCTAssertTrue(log.all.contains { $0.contains("action=deadline") }, "Log deadline exhaustion")
         XCTAssertEqual(report.okCount + report.skipCount + report.failCount,
-                       3, "计数闭合不丢条目：ok 1 + 死线跳过 1 + 缺席 skip 1")
+                       3, "Account for every entry: one success, one deadline skip, and one absent-entry skip")
     }
 }
 
-// MARK: - 后台窗延迟几何（实测缺陷：AX 树只含可见 Space 窗，后台窗几何写 elementInvalid）
+// MARK: - Deferred geometry for background AX-invisible windows
 
 extension RestorePipelineTests {
-    /// L1 写后台窗报 elementInvalid → pending 落盘（延迟单次应用的数据源）
+    /// An elementInvalid L1 failure persists a pending one-shot geometry target.
     func testBackgroundWindowGeometryDeferredToPendingFile() throws {
         let deferred = DeferredGeometry(directory: try makeTempDir(), spaces: FakeBridge(entries: [], byWindow: [:]),
                                         session: SkyLightSession())
@@ -1036,7 +1024,7 @@ extension RestorePipelineTests {
         let samples = [
             World.sample(wid: 101, bundleID: "com.t.a", title: "Doc",
                          displayOrigin: bOrigin, displaySize: screenSize, x: 0.1, y: 0.1, w: 0.4, h: 0.4,
-                         onscreen: false),  // 后台窗：AX 不可见
+                         onscreen: false),  // Background window absent from AX.
         ]
         let geometry = FakeGeometry()
         geometry.error = AXFacadeError.elementInvalid
@@ -1054,15 +1042,15 @@ extension RestorePipelineTests {
         _ = try engine.restore(snapshot: snapshot)
 
         let overrides = deferred.geometryOverrides()
-        XCTAssertEqual(Array(overrides.keys), [101], "后台窗几何写失败 → pending 落盘")
+        XCTAssertEqual(Array(overrides.keys), [101], "Persist deferred background geometry")
         XCTAssertEqual(overrides[101]?.displayUUID, "A-uuid")
-        XCTAssertTrue(log.all.contains { $0.contains("offscreen-deferred") }, "落观测日志")
+        XCTAssertTrue(log.all.contains { $0.contains("offscreen-deferred") }, "Log deferred placement")
         XCTAssertTrue(log.all.contains { $0.contains("wid=101") && $0.contains("action=position") && $0.contains("result=skip") },
-                      "后台窗 L1 计 skip（未尝试 ≠ 失败）")
-        XCTAssertTrue(geometry.calls.isEmpty, "不打 AX 写（4.7s/项超时的来源，实测 13 项 = 61s）")
+                      "Unattempted background L1 counts as skipped, not failed")
+        XCTAssertTrue(geometry.calls.isEmpty, "Avoid AX writes for background windows")
     }
 
-    /// poller 并发冲突导致 SLS 清单首读失败 → 重试一次即成功，L2 不再整轮 skip（11-03 实测）
+    /// Retry one failed SLS Space-list read instead of skipping all L2 work.
     func testSpaceListFirstReadFailureRetriesOnceAndRestoresL2() throws {
         let snapshot = Snapshot(
             capturedAt: Date(),
@@ -1082,7 +1070,7 @@ extension RestorePipelineTests {
         let bridge = FakeBridge(
             entries: [World.entry("A-uuid", index: 1, id: 5), World.entry("B-uuid", index: 1, id: 6)],
             byWindow: [201: 6])
-        bridge.managedSpacesFailures = 2  // undo 快照读 + 管线首读都失败，重试即成功
+        bridge.managedSpacesFailures = 2  // Fail Undo capture's read and the pipeline's first read; retry succeeds.
         let log = LogSpy()
         let engine = RestoreEngine(
             store: PresetStore(directory: try makeTempDir()),
@@ -1093,19 +1081,18 @@ extension RestorePipelineTests {
         let report = try engine.restore(snapshot: snapshot)
 
         XCTAssertTrue(log.all.contains { $0.contains("action=space-list") && $0.contains("result=retry") },
-                      "首读失败落观测日志; lines=\(log.all.joined(separator: " | "))")
+                      "Log the first failed read; lines=\(log.all.joined(separator: " | "))")
         XCTAssertFalse(log.all.contains { $0.contains("result=failed detail=L2-will-skip") },
-                       "重试成功不应落终局失败日志")
+                       "Successful retry must not log final failure")
         let bridgeLine = log.all.first { $0.contains("wid=201") && $0.contains("move-to-space") }
-        XCTAssertNotNil(bridgeLine, "重试成功后 L2 正常执行")
-        XCTAssertFalse(bridgeLine?.contains("result=skip") ?? true, "L2 不再整轮 skip")
+        XCTAssertNotNil(bridgeLine, "L2 resumes after a successful retry")
+        XCTAssertFalse(bridgeLine?.contains("result=skip") ?? true, "Do not skip all L2 work")
         _ = report
     }
 }
 
 extension RestorePipelineTests {
-    /// 窗在后台 Space（不在任一屏活跃 Space）→ 不打 AX 写（4.7s/项），直接 pending 计 skip；
-    /// 活跃窗照常 L1（精准口径优于 CG isOnscreen——后者对跨 Space 窗恒 true）
+    /// Windows outside active Spaces defer geometry without attempting AX; active windows still receive L1 writes.
     func testWindowOnInactiveSpaceSkipsAXWriteToPending() throws {
         let snapshot = Snapshot(
             capturedAt: Date(),
@@ -1129,7 +1116,7 @@ extension RestorePipelineTests {
         let bridge = FakeBridge(
             entries: [World.entry("A-uuid", index: 1, id: 5), World.entry("B-uuid", index: 1, id: 6)],
             byWindow: [301: 5, 302: 6])
-        bridge.activeSpaces = [6]  // A#1 非活跃（301 后台），B#1 活跃（302 可见）
+        bridge.activeSpaces = [6]  // A#1 is inactive (301 background), B#1 active (302 visible).
         let geometry = FakeGeometry()
         let log = LogSpy()
         let engine = RestoreEngine(
@@ -1139,17 +1126,17 @@ extension RestorePipelineTests {
             displaysProvider: { World.displays() },
             rotationProvider: World.rotationProvider([1: 0, 2: 0]), log: log)
 
-        XCTAssertEqual((try? bridge.activeSpaceIDs()) ?? [], [6], "fake 活跃集合注入验证")
+        XCTAssertEqual((try? bridge.activeSpaceIDs()) ?? [], [6], "Use the injected active Space set")
         _ = try engine.restore(snapshot: snapshot)
 
         let calls = geometry.calls.map(\.windowID)
-        XCTAssertFalse(calls.contains(301), "后台 Space 窗不打 AX 写; lines=\(log.all.joined(separator: " | "))")
-        XCTAssertTrue(calls.contains(302), "活跃 Space 窗照常 L1")
+        XCTAssertFalse(calls.contains(301), "Do not write AX on a background Space")
+        XCTAssertTrue(calls.contains(302), "Active Space windows still receive L1")
         XCTAssertTrue(log.all.contains { $0.contains("wid=301") && $0.contains("offscreen-deferred") },
-                      "后台窗落 pending 观测日志")
+                      "Log pending background geometry")
     }
 
-    /// AX 写限时：单窗写超过 1.5s → 转延迟几何计 skip（不再拖死整轮，通知秒级），消费轮询兜底补写
+    /// AX writes exceeding the timeout become deferred skips so notifications arrive promptly.
     func testSlowAXApplyTimesOutToPending() throws {
         let snapshot = Snapshot(
             capturedAt: Date(),
@@ -1169,9 +1156,9 @@ extension RestorePipelineTests {
         let bridge = FakeBridge(
             entries: [World.entry("A-uuid", index: 1, id: 5), World.entry("B-uuid", index: 1, id: 6)],
             byWindow: [401: 5])
-        bridge.activeSpaces = [5]  // 活跃窗（走 L1 AX 写路径）
+        bridge.activeSpaces = [5]  // Active window uses the L1 AX path.
         let geometry = FakeGeometry()
-        geometry.applyDelay = 2.5  // 超过 1.5s 限时
+        geometry.applyDelay = 2.5  // Exceeds the 1.5-second limit.
         let log = LogSpy()
         let engine = RestoreEngine(
             store: PresetStore(directory: try makeTempDir()),
@@ -1182,13 +1169,13 @@ extension RestorePipelineTests {
 
         let report = try engine.restore(snapshot: snapshot)
 
-        XCTAssertTrue(log.all.contains { $0.contains("ax-apply-timeout") }, "超时转延迟几何落日志")
-        XCTAssertEqual(report.skipCount, 1, "超时计 skip（未尝试 ≠ 失败）")
+        XCTAssertTrue(log.all.contains { $0.contains("ax-apply-timeout") }, "Log timed-out writes as deferred geometry")
+        XCTAssertEqual(report.skipCount, 1, "Timeout counts as skipped, not failed")
         XCTAssertTrue(log.all.contains { $0.contains("wid=401") && $0.contains("result=skip") },
-                      "L1 skip 行")
+                      "L1 skip record")
     }
 
-    /// Applier：命中 pending 补写一次（一次性消费，重复调用不二次写）
+    /// Consume a pending target once; repeated application makes no second write.
     func testDeferredGeometryApplierConsumesPendingOnce() throws {
         let dir = try makeTempDir()
         let store = DeferredGeometryStore(directory: dir)
@@ -1198,39 +1185,36 @@ extension RestorePipelineTests {
                                               displaysProvider: { World.displays() }, log: LogSpy(),
                                               frameReader: { _ in nil })
 
-        XCTAssertTrue(applier.applyIfPending(windowID: 7), "命中 pending")
+        XCTAssertTrue(applier.applyIfPending(windowID: 7), "Found pending work")
         XCTAssertEqual(geometry.calls.count, 1)
-        XCTAssertFalse(applier.applyIfPending(windowID: 7), "一次性消费，不重复应用")
-        XCTAssertTrue(store.load().isEmpty, "消费后清空")
+        XCTAssertFalse(applier.applyIfPending(windowID: 7), "Consume once without repeated application")
+        XCTAssertTrue(store.load().isEmpty, "Remove consumed work")
     }
 
-    /// 实测缺陷回归（11-03 第四轮 WeChat）：补写 AX 调用成功但实际高度仍缺 Dock 高度（写未生效/被
-    /// app 回弹），一次性消费后再无补救。期望：写后回读，与目标不符计失败重试，并记实际值。
+    /// Read geometry back after AX success. An unchanged or rebounding frame remains retryable and logs the actual result.
     func testDeferredGeometryApplierVerifiesWriteByReadBack() throws {
         let dir = try makeTempDir()
         let store = DeferredGeometryStore(directory: dir)
         store.save([PendingGeometryEntry(windowID: 7, displayUUID: "A-uuid", x: 0, y: 0.05, w: 1, h: 0.95)])
         let geometry = FakeGeometry()
         let log = LogSpy()
-        // A 屏 1000×1000：目标 (0,50,1000,950)；回读高度少 55（躲 Dock）
+        // On display A, target (0,50,1000,950); readback is 55 points too short near the Dock.
         let frame = Unchecked(CGRect(x: 0, y: 50, width: 1000, height: 895))
         let applier = DeferredGeometryApplier(store: store, writer: geometry,
                                               displaysProvider: { World.displays() }, log: log,
                                               frameReader: { _ in frame.value })
 
         XCTAssertTrue(applier.applyIfPending(windowID: 7))
-        XCTAssertEqual(store.load().first?.failedAttempts, 1, "回读不符：计失败保留重试")
+        XCTAssertEqual(store.load().first?.failedAttempts, 1, "Mismatched readback remains pending with a failure count")
         XCTAssertTrue(log.all.contains { $0.contains("readback-mismatch") && $0.contains("h=895") },
-                      "记录实际回读值（定位 Dock 躲让/回弹）")
+                      "Record actual readback to diagnose Dock avoidance or rebound")
 
         frame.value = CGRect(x: 0, y: 50, width: 1000, height: 950)
         XCTAssertTrue(applier.applyIfPending(windowID: 7))
-        XCTAssertTrue(store.load().isEmpty, "回读一致：消费")
+        XCTAssertTrue(store.load().isEmpty, "Matching readback consumes the entry")
     }
 
-    /// 实测缺陷回归（11-03 第二轮 WeCom 缺 Dock 高度）：补写读整表 → AX 写阻塞数秒 → 写回整表；
-    /// 阻塞期间新一轮恢复落盘的 pending 被旧表覆盖丢失（含 WeCom）。期望：只按 wid 原子删改，
-    /// 新一轮同 wid 的新目标不被旧条目的消费删掉。
+    /// Update pending work atomically per window/target so blocked old writes cannot remove a newer Restore's replacement target.
     func testDeferredGeometryApplierDoesNotClobberPendingWrittenDuringApply() throws {
         let dir = try makeTempDir()
         let store = DeferredGeometryStore(directory: dir)
@@ -1239,22 +1223,21 @@ extension RestorePipelineTests {
         let nextRound = [PendingGeometryEntry(windowID: 7, displayUUID: "A-uuid", x: 0.2, y: 0.2, w: 0.5, h: 0.5),
                          PendingGeometryEntry(windowID: 28801, displayUUID: "A-uuid", x: 0, y: 0.05, w: 1, h: 0.95)]
         let geometry = FakeGeometry()
-        geometry.onApply = { store.save(nextRound) }  // AX 写阻塞期间新一轮恢复整写替换
+        geometry.onApply = { store.save(nextRound) }  // New Restore replaces pending work while AX is blocked.
         let applier = DeferredGeometryApplier(store: store, writer: geometry,
                                               displaysProvider: { World.displays() }, log: LogSpy(),
                                               frameReader: { _ in nil })
 
         XCTAssertTrue(applier.applyIfPending(windowID: 7))
-        XCTAssertEqual(store.load(), nextRound, "新一轮 pending 原样保留（旧 wid=7 的消费不删新目标，旧表不回写）")
+        XCTAssertEqual(store.load(), nextRound, "Preserve the new round's pending targets")
 
         store.save([PendingGeometryEntry(windowID: 8, displayUUID: "A-uuid", x: 0.1, y: 0.1, w: 0.4, h: 0.4)])
         geometry.error = AXFacadeError.elementInvalid
         XCTAssertTrue(applier.applyIfPending(windowID: 8))
-        XCTAssertEqual(store.load(), nextRound, "失败重试计数也不得把旧条目写回新一轮")
+        XCTAssertEqual(store.load(), nextRound, "Failure accounting must not reinsert stale work")
     }
 
-    /// 实测缺陷回归（11-03 WeCom）：切到窗所在 Space 后首次补写 elementInvalid（AX 树滞后），
-    /// 一次性丢弃 → 窗停在缩过的高度且被 poller 固化。期望：失败保留重试，达上限才丢弃。
+    /// Retain elementInvalid failures after Space switching until the retry limit instead of dropping geometry permanently.
     func testDeferredGeometryApplierRetriesFailedWriteUpToLimit() throws {
         let dir = try makeTempDir()
         let store = DeferredGeometryStore(directory: dir)
@@ -1267,21 +1250,20 @@ extension RestorePipelineTests {
 
         for attempt in 1..<DeferredGeometryApplier.maxAttempts {
             XCTAssertTrue(applier.applyIfPending(windowID: 7))
-            XCTAssertEqual(store.load().map(\.windowID), [7], "第 \(attempt) 次失败后保留待重试")
+            XCTAssertEqual(store.load().map(\.windowID), [7], "Retain failed work after attempt \(attempt) until the retry limit")
         }
         geometry.error = nil
         XCTAssertTrue(applier.applyIfPending(windowID: 7))
-        XCTAssertEqual(geometry.calls.count, DeferredGeometryApplier.maxAttempts, "单窗入口不快速重试")
-        XCTAssertTrue(store.load().isEmpty, "成功即消费")
+        XCTAssertEqual(geometry.calls.count, DeferredGeometryApplier.maxAttempts, "Single-window application does not fast-retry")
+        XCTAssertTrue(store.load().isEmpty, "Consume on success")
 
         store.save([PendingGeometryEntry(windowID: 8, displayUUID: "A-uuid", x: 0.1, y: 0.1, w: 0.4, h: 0.4)])
         geometry.error = AXFacadeError.elementInvalid
         for _ in 0..<DeferredGeometryApplier.maxAttempts { applier.applyIfPending(windowID: 8) }
-        XCTAssertTrue(store.load().isEmpty, "达上限丢弃（不无限重试）")
+        XCTAssertTrue(store.load().isEmpty, "Discard at the bounded attempt limit")
     }
 
-    /// 提速（11-03 09:29 实测）：切到窗所在 Space 后动画期间窗尚未进 AX 树，首写 elementInvalid
-    /// 白耗一次失败额度并要等下一个 2s tick。期望：批量补写按轮重建索引快速重试，不消耗失败额度。
+    /// Fast batch retries rebuild AX indices during animations without consuming the failure budget or waiting for another poll.
     func testBatchApplyQuickRetriesAXMissingWindowsWithoutSpendingAttempt() throws {
         let dir = try makeTempDir()
         let store = DeferredGeometryStore(directory: dir)
@@ -1289,7 +1271,7 @@ extension RestorePipelineTests {
         let geometry = FakeGeometry()
         geometry.error = AXFacadeError.elementInvalid
         geometry.onApply = { [unowned geometry] in
-            if geometry.calls.count == 2 { geometry.error = nil }  // 第 3 轮时窗已进 AX 树
+            if geometry.calls.count == 2 { geometry.error = nil }  // The window appears in AX on the third round.
         }
         let log = LogSpy()
         let applier = DeferredGeometryApplier(store: store, writer: geometry,
@@ -1299,12 +1281,11 @@ extension RestorePipelineTests {
         applier.applyPending(windowIDs: [7], shouldYield: { false })
 
         XCTAssertEqual(geometry.calls.count, 3)
-        XCTAssertTrue(store.load().isEmpty, "快速重试内成功即消费")
-        XCTAssertFalse(log.all.contains { $0.contains("result=fail") }, "快速重试不计失败")
+        XCTAssertTrue(store.load().isEmpty, "Fast-retry success consumes the entry")
+        XCTAssertFalse(log.all.contains { $0.contains("result=fail") }, "Fast retries do not count individual failures")
     }
 
-    /// 实测回归（11-04 01:52）：Chrome 13 窗逐窗反查 + 每窗快速重试 ≈ 40 次 AX 枚举在 Chrome 主线程串行，
-    /// 整批 19s。期望：每轮只建一次索引（同 app 多窗共用），只重试仍缺的窗；有界，末轮才计一次失败。
+    /// Index once per batch round and retry only missing windows, avoiding repeated serialized AX enumerations for same-app windows.
     func testBatchApplyPreparesIndexOncePerRoundAndRetriesOnlyMissingWindows() throws {
         let dir = try makeTempDir()
         let store = DeferredGeometryStore(directory: dir)
@@ -1319,14 +1300,14 @@ extension RestorePipelineTests {
 
         let rounds = 1 + DeferredGeometryApplier.elementInvalidQuickRetries
         XCTAssertEqual(geometry.prepared, [[7, 8]] + Array(repeating: [8], count: rounds - 1),
-                       "每轮一次索引，只含仍缺的窗")
-        XCTAssertEqual(geometry.calls(for: 7), 1, "已写成的窗不再重试")
+                       "Index only missing windows once per round")
+        XCTAssertEqual(geometry.calls(for: 7), 1, "Do not retry successful windows")
         XCTAssertEqual(geometry.calls(for: 8), rounds)
         XCTAssertEqual(store.load().map(\.windowID), [8])
-        XCTAssertEqual(store.load().first?.failedAttempts, 1, "整批快速重试只计一次失败")
+        XCTAssertEqual(store.load().first?.failedAttempts, 1, "A batch's exhausted fast retries count one failure")
     }
 
-    /// 其他错误（如 -25200 kAXErrorFailure）不快速重试，直接计失败
+    /// Non-elementInvalid errors count failures immediately without fast retries.
     func testBatchApplyDoesNotQuickRetryOtherErrors() throws {
         let dir = try makeTempDir()
         let store = DeferredGeometryStore(directory: dir)
@@ -1342,8 +1323,7 @@ extension RestorePipelineTests {
         XCTAssertEqual(store.load().first?.failedAttempts, 1)
     }
 
-    /// 实测缺陷回归（11-03 第三轮 WeCom 缺底部）：串行补写时，排在前面的慢窗（Chrome 每条 ~4.7s）
-    /// 让 WeCom 等到用户下一次拔屏都没轮到。期望：一个慢窗不挡其他窗。
+    /// A slow window must not block other windows in the deferred batch.
     func testBatchApplySlowEntryDoesNotBlockOthers() throws {
         let dir = try makeTempDir()
         let store = DeferredGeometryStore(directory: dir)
@@ -1354,7 +1334,7 @@ extension RestorePipelineTests {
         let applier = DeferredGeometryApplier(store: store, writer: FakeGeometry(),
                                               displaysProvider: { World.displays() }, log: LogSpy(),
                                               frameReader: { wid in
-                                                  if wid == 1 { Thread.sleep(forTimeInterval: 0.6) }  // 慢窗
+                                                  if wid == 1 { Thread.sleep(forTimeInterval: 0.6) }  // Slow window.
                                                   lock.lock(); finished.value[wid] = Date(); lock.unlock()
                                                   return nil
                                               })
@@ -1362,11 +1342,11 @@ extension RestorePipelineTests {
 
         applier.applyPending(windowIDs: [1, 2], shouldYield: { false })
 
-        XCTAssertLessThan(finished.value[2]?.timeIntervalSince(start) ?? .infinity, 0.3, "慢窗 1 不得阻塞窗 2")
+        XCTAssertLessThan(finished.value[2]?.timeIntervalSince(start) ?? .infinity, 0.3, "A slow window must not block other windows")
         XCTAssertNotNil(finished.value[1])
     }
 
-    /// 审查 #1：重试轮的等待期间恢复管线开工 → 不再建 AX 索引（与恢复管线争 AX）
+    /// If Restore starts during a retry delay, do not rebuild an AX index or compete with the pipeline.
     func testBatchApplyRechecksYieldAfterRetrySleep() throws {
         let dir = try makeTempDir()
         let store = DeferredGeometryStore(directory: dir)
@@ -1376,10 +1356,10 @@ extension RestorePipelineTests {
                                               displaysProvider: { World.displays() }, log: LogSpy(),
                                               frameReader: { _ in nil })
         var yieldChecks = 0
-        // 第 1 轮：循环入口 + 开工各查一次；第 2 轮入口仍放行，等待后（第 4 次）恢复已开工
+        // The first round checks entry/start; the second passes entry but yields after its delay.
         applier.applyPending(windowIDs: [8], shouldYield: { yieldChecks += 1; return yieldChecks >= 4 })
 
-        XCTAssertEqual(geometry.prepared.count, 1, "等待后先查让出，再建索引")
+        XCTAssertEqual(geometry.prepared.count, 1, "Check yielding after waiting before rebuilding the index")
     }
 
     func testBatchApplyYieldsWhenRestoreStarts() throws {
@@ -1393,11 +1373,11 @@ extension RestorePipelineTests {
 
         applier.applyPending(windowIDs: [1], shouldYield: { true })
 
-        XCTAssertTrue(geometry.calls.isEmpty, "恢复管线已开始：让出，不补写")
+        XCTAssertTrue(geometry.calls.isEmpty, "Yield to the active Restore pipeline")
     }
 }
 
-/// 按窗注入失败的几何写桩（批量补写轮次断言：每轮 prepare 的窗集合 + 每窗写次数）
+/// Per-window geometry failures record each batch's prepared set and write attempts.
 private final class WindowFailingGeometry: WindowGeometryWriting, @unchecked Sendable {
     private let lock = NSLock()
     private let failing: [UInt32: Error]
@@ -1420,10 +1400,10 @@ private final class Unchecked<T>: @unchecked Sendable {
     init(_ value: T) { self.value = value }
 }
 
-// MARK: - 协作式取消（display-presets 票 04：恢复中拓扑变化 → 中止本轮，已移动窗口不回滚）
+// MARK: - Cooperative cancellation preserves completed moves
 
 extension RestorePipelineTests {
-    /// 首个桥接移动期间被取消 → 剩余条目不再移动、不写几何，报告标记 cancelled；回滚快照照常保留
+    /// Cancellation during the first bridge move skips remaining moves/geometry, marks the report cancelled, and retains Undo.
     func testCancellationStopsRemainingItemsAndKeepsUndoSnapshot() throws {
         let snapshot = Snapshot(
             capturedAt: Date(),
@@ -1448,7 +1428,7 @@ extension RestorePipelineTests {
             entries: [World.entry("A-uuid", index: 1, id: 5), World.entry("B-uuid", index: 1, id: 6)],
             byWindow: [101: 6, 202: 6])
         let cancellation = RestoreCancellation()
-        bridge.moveHook = { cancellation.cancel() }  // 第一个窗口移动期间拓扑变了
+        bridge.moveHook = { cancellation.cancel() }  // Topology changes during the first window move.
         let geometry = FakeGeometry()
         let log = LogSpy()
         let store = PresetStore(directory: try makeTempDir())
@@ -1460,16 +1440,16 @@ extension RestorePipelineTests {
 
         let report = try engine.restore(snapshot: snapshot, preserveUndo: false, cancellation: cancellation)
 
-        XCTAssertTrue(report.cancelled, "报告标记本轮被中止")
-        XCTAssertEqual(bridge.moves.count, 1, "取消后剩余条目不再桥接移动（已移动的不回滚）")
-        XCTAssertTrue(geometry.calls.isEmpty, "取消后不再写几何")
-        XCTAssertTrue(log.all.contains { $0.contains("[restore] action=cancelled") }, "中止落日志")
+        XCTAssertTrue(report.cancelled, "Mark the report cancelled")
+        XCTAssertEqual(bridge.moves.count, 1, "Stop subsequent moves without undoing completed moves")
+        XCTAssertTrue(geometry.calls.isEmpty, "Stop geometry writes after cancellation")
+        XCTAssertTrue(log.all.contains { $0.contains("[restore] action=cancelled") }, "Log cancellation")
         let key = Displays.topologyIdentity(of: World.displays(), rotation: { _ in 0 }).key
         XCTAssertTrue(FileManager.default.fileExists(atPath: store.undoURL(topologyKey: key).path),
-                      "回滚快照照常保留（可撤销）")
+                      "Retain the usable Undo Snapshot")
     }
 
-    /// 未取消的令牌不改变管线行为
+    /// An uncancelled token does not alter pipeline behavior.
     func testUncancelledTokenRunsFullPipeline() throws {
         let world = makeWorld()
         let engine = makeEngine(world)
@@ -1480,10 +1460,10 @@ extension RestorePipelineTests {
     }
 }
 
-// MARK: L4 批量直移（display-presets 票 16：逐窗串行 1.2s × 12 窗 ≈ 13s → 同目标 Space 一次桥接）
+// MARK: - L4 batch direct movement by target Space
 
 extension RestorePipelineTests {
-    /// 快照：101/102/103 最小化在 B#2(id7)，104 最小化在 B#1(id6)；实况四窗均最小化在 A#1(id5)
+    /// Saved minimized windows 101–103 target B#2, 104 targets B#1; all are currently on A#1.
     func makeMultiMinimizedWorld() -> (snapshot: Snapshot, bridge: FakeBridge, mini: FakeMinimize,
                                        log: LogSpy, engine: RestoreEngine) {
         let apps: [(UInt32, String, Int)] = [(101, "com.t.a", 2), (102, "com.t.b", 2), (103, "com.t.c", 2),
@@ -1530,19 +1510,19 @@ extension RestorePipelineTests {
         let report = try world.engine.restore(snapshot: world.snapshot)
 
         let batches = world.bridge.directMinimizedBatches
-        XCTAssertEqual(batches.count, 2, "按目标 Space 分组：B#2 一次、B#1 一次")
+        XCTAssertEqual(batches.count, 2, "Group direct movement by target Space")
         XCTAssertEqual(batches.first { $0.spaceID == 7 }.map { Set($0.wids) }, [101, 102, 103])
         XCTAssertEqual(batches.first { $0.spaceID == 6 }.map(\.wids), [104])
 
-        // 组内未迁移的 102 逐窗走 §6.5 回退；其余不碰 AXMinimized
+        // Only unmoved window 102 falls back individually; other windows avoid AXMinimized writes.
         XCTAssertEqual(world.mini.calls.map(\.windowID), [102, 102])
         XCTAssertEqual(world.mini.calls.map(\.value), [false, true])
         XCTAssertEqual(world.bridge.moves.map(\.wids), [[102]])
         XCTAssertEqual(world.bridge.moves.map(\.spaceID), [7])
 
-        // 逐窗 restoreLine 口径与计数不变
+        // Per-window diagnostic and count semantics remain unchanged.
         let l4 = world.log.all.filter { $0.contains("[restore] L4") && $0.contains("action=minimize") }
-        XCTAssertEqual(l4.count, 4, "实际：\(l4)")
+        XCTAssertEqual(l4.count, 4, "Expected successful L4 record for window 101")
         for wid in [101, 102, 103, 104] {
             XCTAssertTrue(l4.contains { $0.contains("wid=\(wid)") && $0.contains("result=ok") }, "wid=\(wid)：\(l4)")
         }

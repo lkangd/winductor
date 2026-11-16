@@ -1,61 +1,44 @@
+import Localization
 import Core
 import Foundation
 
-// TriggerChain.swift — 触发链状态机（票 17 起步；display-presets 票 04 改为按预设判定，spec §5.1）。
-// 链路：屏幕参数变化事件 → 防抖静默期 1.5s（新事件重置计时）→ Space 列表连续两轮（间隔 500ms）不变
-// → 计算当前拓扑（TopologyIdentity：UUID 集合 + 邻接排列 + 旋转）→ 判定表：
-//   未就绪 / 镜像中 → 零动作；拓扑无预设 → 零动作（并要求收起恢复提示）；
-//   有自动预设 → 直接恢复（RestoreEngine 一次性管线）→ 记录最近恢复 → 自动恢复告知；
-//   有预设无自动 → 请求恢复提示。判定结果经 onOutcome 接缝交给菜单栏 UI（display-presets 票 05）。
-// 拓扑变化事件一到（防抖之前）先经 onOutcome 发 topologyChanging，旧提示即刻收起（§6.2「拓扑再变」）；
-// Space 稳定判据采样到上限仍未稳定也照样判定（§5.1「任何拓扑变化都判定」）。
-// 不区分集合变大/变小（拔到单屏也判定）；拓扑未变的事件（睡眠唤醒/锁屏/分辨率调整）零动作；应用启动不判定。
-// 恢复进行中拓扑变了：经 RestoreCancellation 协作式中止本轮（已移动窗口不回滚），恢复结束后按新拓扑重判。
-// 余震重放（自动恢复后 10s 内拓扑不变的事件）保留：macOS 插屏后 2–6s 二次发事件并重排窗口与触发口径无关，
-// 新链路照样会被覆盖；重放绑定同一预设快照、保留回滚快照、不重复告知。
-// 可注入接缝（全部可 fake 测试）：时钟、调度器、拓扑源（topologyProvider）、就绪门（readiness）、
-// Space 列表（SpaceListProviding）、恢复管线（SnapshotRestoring）、预设存储（PresetStore）、日志 sink。
-// 结构化日志（[trigger] step=… at=…）：时间戳链证明 event → debounce-settle → space-stable ×2
-// → topology-match → restore-start → restore-done → outcome。
+// TriggerChain evaluates presets after screen events: debounce 1.5 seconds, sample stable Spaces at 500 ms intervals, compute topology, then restore an Auto Preset or request a Restore Prompt. Not Ready, mirroring, and absent presets produce no Restore; invalid prompts dismiss immediately. Startup and unchanged topologies do nothing. Changed topology cancels a running round and triggers reevaluation afterward. Bounded aftershock replays reuse the original preset and Undo Snapshot without repeat notices. Clock, scheduler, topology, readiness, Spaces, restorer, store, and log seams are injectable; structured timestamps expose the decision path.
 
-/// 触发链硬编码常量（spec §10.3）
+/// TriggerChain timing constants (spec §10.3).
 public enum TriggerChainConstants {
-    /// 触发防抖静默期 1.5s（新事件重置计时，03 #4）
+    /// Debounce for 1.5 seconds of silence; new events restart the timer.
     public static let debounceQuietPeriod: TimeInterval = 1.5
-    /// Space 稳定判据：两轮间隔 500ms（03 #4）
+    /// Interval between two stable Space samples: 500 ms.
     public static let spaceStableInterval: TimeInterval = 0.5
-    /// Space 稳定性采样总轮次上限（含不可用/变化重采）：SLS 长期不可用或 Space 持续抖动时停止采样、
-    /// 按当前拓扑照样判定，防无限采样空转（恢复本身仍是一次性，不构成重试循环）
+    /// Bound total stability samples, including unavailable/changing results. On exhaustion, evaluate the current topology instead of polling forever; Restore remains one-shot.
     public static let spaceStableMaxSamples = 6
-    /// 余震窗（秒）：自动恢复结束后此窗内的「拓扑不变」settle 视为插屏余震，用同一预设快照重放恢复。
-    /// 实测 macOS 插回末屏后 2–6s 还会再发一次屏幕事件并重排窗口（11-03），提速后恢复先于余震结束
+    /// Aftershock window after Auto Restore completion. macOS can emit another unchanged-topology event and rearrange windows 2–6 seconds after reconnection.
     public static let aftershockWindow: TimeInterval = 10
-    /// 单次自动恢复的余震重放上限（不构成重试循环）
+    /// Maximum aftershock replays per Auto Restore; prevents an unbounded retry loop.
     public static let aftershockMaxReapplies = 2
-    /// 余震重放的防抖静默期（秒）：事件到达时即可预判为余震（窗内、拓扑 == 上次自动恢复拓扑、无拔插痕迹），
-    /// 不必等普通插拔的 1.5s——实测 09:28 余震打乱窗口到重放纠正 2.7s 中 1.5s 是防抖
+    /// Use a shorter debounce for predicted aftershocks: same topology, inside the window, and no disconnect trace. Ordinary events retain the full delay.
     public static let aftershockDebounceQuietPeriod: TimeInterval = 0.5
 }
 
-/// 触发链时钟接缝（日志 at= 时间戳来源；测试注入虚拟时钟，生产 = 系统时钟）
+/// Injectable clock supplies diagnostic at= timestamps; tests use virtual time.
 public protocol TriggerClockProviding: Sendable {
     func now() -> Date
 }
 
-/// 时钟生产实现
+/// Production system clock.
 public struct SystemTriggerClock: TriggerClockProviding {
     public init() {}
     public func now() -> Date { Date() }
 }
 
-/// 触发链调度接缝（防抖计时 / Space 稳定轮次定时；测试注入虚拟调度器逐点触发）
+/// Scheduler for debounce and Space stability checks; tests advance callbacks explicitly.
 public protocol TriggerChainScheduling: Sendable {
     func schedule(after: TimeInterval, _ fire: @escaping @Sendable () -> Void)
-    /// 取消全部挂起回调（防抖「新事件重置计时」即取消后重排）
+    /// Cancel all pending callbacks before rescheduling a debounce timer.
     func cancelScheduled()
 }
 
-/// 调度生产实现：串行队列 asyncAfter + DispatchWorkItem 取消
+/// Production serial-queue scheduler using asyncAfter and cancellable DispatchWorkItems.
 public final class DispatchTriggerScheduler: TriggerChainScheduling {
     private let queue: DispatchQueue
     private let lock = NSLock()
@@ -81,13 +64,13 @@ public final class DispatchTriggerScheduler: TriggerChainScheduling {
     }
 }
 
-/// Space 列表信息源接缝（Space 稳定判据的对比来源；spec §6.2「经 SpaceProviding/快照对比」，此处走 SpaceProviding）
+/// Space signature source for stability checks (spec §6.2).
 public protocol SpaceListProviding: Sendable {
-    /// 规范形 Space 列表（每项 "displayUUID#index#kind"，排序后整体比较）；nil = 本轮不可用
+    /// Canonical sorted displayUUID#index#kind entries; nil means the sample is unavailable.
     func spaceList() -> [String]?
 }
 
-/// Space 列表生产实现：包装 SpaceProviding（SpaceAdapter 的 SLSCopyManagedDisplaySpaces 展开）
+/// Production Space list wrapper around SpaceProviding's expanded managed display Spaces.
 public struct ManagedSpaceListProvider: SpaceListProviding {
     private let provider: SpaceProviding
 
@@ -99,45 +82,42 @@ public struct ManagedSpaceListProvider: SpaceListProviding {
     }
 }
 
-/// 恢复管线接缝：触发链只调一次性恢复入口（spec §6.3），测试注入 fake、生产 = RestoreEngine
+/// Restore pipeline boundary: invoke one-shot Restore, with fake implementations in tests.
 public protocol SnapshotRestoring: Sendable {
     @discardableResult
     func restore(snapshot: Snapshot) throws -> RestoreReport
-    /// preserveUndo = true：不重写回滚快照（余震重放用——此刻实况是被余震打乱的恢复结果，
-    /// 覆盖会让「撤销」回到乱序态而非恢复前）。协议 requirement：existential 动态分派到实现
+    /// preserveUndo retains the pre-Restore snapshot for aftershock replay. Keep it a protocol requirement for existential dynamic dispatch.
     @discardableResult
     func restore(snapshot: Snapshot, preserveUndo: Bool) throws -> RestoreReport
-    /// cancellation = 协作式取消令牌（触发链在恢复中拓扑变化时 cancel；display-presets 票 04）。协议 requirement：
-    /// 装饰器（菜单栏图标）须转发，否则令牌在 existential 默认实现处丢失
+    /// Cooperative cancellation token. Decorators must forward this protocol requirement or existential default dispatch would discard it.
     @discardableResult
     func restore(snapshot: Snapshot, preserveUndo: Bool, cancellation: RestoreCancellation?) throws -> RestoreReport
 }
 
 public extension SnapshotRestoring {
-    /// 默认：不支持保留回滚快照的实现按普通恢复处理
+    /// Implementations without Undo Snapshot preservation fall back to ordinary Restore.
     @discardableResult
     func restore(snapshot: Snapshot, preserveUndo: Bool) throws -> RestoreReport {
         try restore(snapshot: snapshot)
     }
 
-    /// 默认：不支持取消的实现忽略令牌（整轮跑完）
+    /// Implementations without cancellation ignore the token and finish the round.
     @discardableResult
     func restore(snapshot: Snapshot, preserveUndo: Bool, cancellation: RestoreCancellation?) throws -> RestoreReport {
         try restore(snapshot: snapshot, preserveUndo: preserveUndo)
     }
 }
 
-/// 生产接线：触发链直接驱动恢复引擎（restore(snapshot:) 即 §6.8 单轮管线）
+/// Production TriggerChain invokes RestoreEngine's one-round pipeline directly.
 extension RestoreEngine: SnapshotRestoring {}
 
-/// 触发链状态机（app 观察 didChangeScreenParametersNotification 后调 screenParametersChanged()；
-/// 判定结果经 onOutcome、手动恢复完成通知经 onNotice 交给 Menubar）。
+/// Screen-parameter notifications drive this state machine. onOutcome delivers decisions; onNotice delivers manual completion notifications.
 public final class TriggerChain: @unchecked Sendable {
     private enum Phase: Equatable {
         case idle, debouncing, stabilizing, restoring
     }
 
-    /// 「拓扑是否变了」的比较单位：身份键 + 镜像标记（分辨率/偏移/主屏不参与，spec §3.1）
+    /// Topology comparison uses identity key and mirroring. Resolution, offset, and primary display do not participate (spec §3.1).
     private struct TopologyState: Equatable {
         let key: String
         let isMirrored: Bool
@@ -150,70 +130,71 @@ public final class TriggerChain: @unchecked Sendable {
         }
     }
 
-    /// 最近一次自动恢复（余震重放来源：绑定同一预设快照；拓扑变化、手动恢复、中止即作废）
+    /// Latest Auto Restore pins the snapshot for aftershock replay; topology changes, manual Restore, and cancellation invalidate it.
     private struct AutoRestoreRecord {
         let presetID: String
         let key: String
         let snapshot: Snapshot
         let doneAt: Date
         var reapplies: Int
-        /// 开火时的稳定签名（Space 列表 + 各屏几何）：余震后首轮采样与之一致即视为已稳定
+        /// The triggering Space/display-geometry signature lets an identical first aftershock sample count as stable.
         let stableSignature: [String]?
     }
 
-    /// 稳定判据通过后的判定动作（stateLock 内算出，锁外执行）
+    /// Compute the settled action under stateLock and execute it outside the lock.
     private enum Decision {
         case outcome(TriggerOutcome)
         case autoRestore(preset: Preset, topology: PresetTopology, cancellation: RestoreCancellation)
     }
 
+    private let localization: Localization
     private let presets: PresetStore
     private let restorer: SnapshotRestoring
-    /// nil = 无 Space 列表源（稳定判据采样不可用，走放弃上限）
+    /// A nil Space source yields unavailable samples until the bounded fallback.
     private let spaces: SpaceListProviding?
     private let topologyProvider: () -> ObservedTopology
-    /// 未就绪门（授权未齐 = 零动作；生产 = PermissionMonitor.status.isReady）
+    /// Not Ready means no action; production reads PermissionMonitor.status.isReady.
     private let readiness: () -> Bool
     private let clock: TriggerClockProviding
     private let scheduler: TriggerChainScheduling
     private let log: LogWriting?
-    /// 与 RestoreEngine/SpaceAdapter 共用的 [degrade] 收集 sink（同一个实例传给引擎）
+    /// Share this degradation collector with RestoreEngine and SpaceAdapter.
     private let degradeCollector: DegradeCollectingLog?
-    /// 手动异步入口的管线执行器（默认后台串行队列；菜单/提示路径不阻塞主线程）
+    /// Manual Restore runs through a background serial executor so menu and prompt actions do not block the main thread.
     private let restoreEnqueue: (@escaping @Sendable () -> Void) -> Void
-    /// 手动恢复完成通知（系统通知投递；自动恢复的告知走 onOutcome）
+    /// Manual completion notifications; Auto Restore notices use onOutcome.
     private let onNotice: @Sendable (RestoreNotice) -> Void
-    /// 判定结果接缝（display-presets 票 05 恢复提示 / 自动恢复告知 popover 挂这里）
+    /// Decision boundary for Restore Prompt and Auto Restore notice presentation.
     private let onOutcome: @Sendable (TriggerOutcome) -> Void
 
-    // stateLock 保护以下状态；恢复引擎调用在锁外执行（见 runRestore）
+    // stateLock protects the following state. Invoke RestoreEngine outside the lock (runRestore).
     private let stateLock = NSLock()
     private var phase: Phase = .idle
-    /// 最近一次判定（或链建立时）的拓扑基线
+    /// Topology baseline from the last decision or initial construction.
     private var settled: TopologyState
-    /// 防抖静默期内是否见过非基线拓扑（快速拔→插回的痕迹；settle 消费即清零）
+    /// Remember any non-baseline topology during debounce, including a quick disconnect/reconnect; clear on settle.
     private var sawDivergenceDuringDebounce = false
-    /// 恢复进行中到来过屏幕事件：恢复结束后重走防抖 → 判定
+    /// A screen event arrived during Restore; reevaluate after completion.
     private var eventDuringRestore = false
-    /// 进行中恢复的取消令牌与拓扑键（恢复中拓扑变化即 cancel）
+    /// Running Restore's topology key and cancellation token.
     private var activeRestore: (cancellation: RestoreCancellation, key: String)?
-    /// Space 稳定判据进行中（防抖被新事件重置后，拓扑未变则回到采样）
+    /// Space stability sampling is in progress; resume if a resetting event leaves topology unchanged.
     private var stabilizationPending = false
-    /// 本轮稳定判据通过后执行余震重放（nil = 正常判定）
+    /// A pending aftershock replay; nil means ordinary topology evaluation.
     private var pendingReapply: AutoRestoreRecord?
-    /// 连续一致采样轮次（变化后重计）
+    /// Consecutive matching samples; reset when a sample changes.
     private var consecutiveSamples = 0
-    /// 采样总轮次（放弃上限用）
+    /// Total sample count for the fallback bound.
     private var totalSamples = 0
-    /// 上一轮稳定签名
+    /// Previous stability signature.
     private var lastSpaceSignature: [String]?
     private var lastAutoRestore: AutoRestoreRecord?
-    /// 本次防抖按余震预判走了短静默期（settle 时预判落空则补足普通静默期）
+    /// Predicted aftershock uses a short debounce; extend it if the prediction is false at settle.
     private var debouncedAsAftershock = false
-    /// 本轮拓扑变化已发过 topologyChanging（判定后清零：每轮只发一次）
+    /// Emit topologyChanging once per change round, resetting after evaluation.
     private var promptInvalidated = false
 
-    /// [trigger] 行自带 at= 时间戳（ISO8601 带小数秒），时间戳链不依赖外层 sink 是否加戳
+    /// Each trigger record carries an ISO8601 timestamp with fractional seconds, independent of outer sink formatting.
     private static let stampFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -233,7 +214,9 @@ public final class TriggerChain: @unchecked Sendable {
                     DispatchQueue(label: "winductor.restore", qos: .userInitiated).async(execute: work)
                 },
                 onNotice: @escaping @Sendable (RestoreNotice) -> Void = { _ in },
-                onOutcome: @escaping @Sendable (TriggerOutcome) -> Void = { _ in }) {
+                onOutcome: @escaping @Sendable (TriggerOutcome) -> Void = { _ in },
+                localization: Localization = L10n.current) {
+        self.localization = localization
         self.presets = presets
         self.restorer = restorer
         self.spaces = spaces
@@ -246,30 +229,29 @@ public final class TriggerChain: @unchecked Sendable {
         self.restoreEnqueue = restoreEnqueue
         self.onNotice = onNotice
         self.onOutcome = onOutcome
-        // 基线：链建立时的拓扑（应用启动不判定，spec §5.1；此后第一次拓扑变化才判定）
+        // Capture startup topology without evaluating it; the first later change triggers evaluation (spec §5.1).
         settled = TopologyState(topologyProvider())
         log?.write(chainLine(step: "baseline", detail: "displays=\(settled.displayCount) key=\(settled.key)"))
     }
 
-    /// 取消全部挂起回调（app 退出 / 测试清理）
+    /// Cancel pending callbacks on app exit or test cleanup.
     public func stop() {
         scheduler.cancelScheduled()
     }
 
-    // MARK: - 事件入口
+    // MARK: - Screen event entry point
 
-    /// 屏幕参数变化事件（生产：NSApplication.didChangeScreenParametersNotification 观察方）。
-    /// 睡眠唤醒/锁屏解锁/分辨率调整同样只经此入口——拓扑不变时零动作。
+    /// Handle screen changes, including wake, unlock, and resolution events. Unchanged topology yields no action.
     public func screenParametersChanged() {
         stateLock.lock()
         let current = TopologyState(topologyProvider())
-        // 拓扑再变（§6.2）：事件一到就作废开着的旧提示，不等防抖与稳定判据
+        // Invalidate the open prompt immediately on topology change, before debounce or stability sampling.
         let invalidate = current != settled && claimPromptInvalidationLocked()
         defer { if invalidate { emit(.topologyChanging) } }
         if phase == .restoring {
             eventDuringRestore = true
             if let active = activeRestore, current.key != active.key || current.isMirrored {
-                // 恢复进行中拓扑变了：协作式中止本轮（已移动窗口不回滚），恢复结束后按新拓扑重判
+                // Cancel a running Restore when topology changes; preserve completed moves and evaluate the new topology after it stops.
                 active.cancellation.cancel()
                 log?.write(chainLine(step: "restore-cancel", result: "topology-changed",
                                      detail: "from=\(active.key) to=\(current.key) recheck-after"))
@@ -279,16 +261,16 @@ public final class TriggerChain: @unchecked Sendable {
             stateLock.unlock()
             return
         }
-        // 防抖：新事件取消挂起回调、重排 1.5s 计时（新事件重置）
+        // New events cancel pending work and restart the debounce timer.
         scheduler.cancelScheduled()
         phase = .debouncing
-        // 快速拔插痕迹：静默期内见过非基线拓扑。settle 时即使已回到基线也按「拓扑变过」判定
+        // Remember transient disconnects so returning to the baseline before settle still counts as a topology change.
         if current != settled { sawDivergenceDuringDebounce = true }
-        // 事件到达即按 settle 的余震判据预判（判据不成立的事件仍走普通 1.5s 防抖）
+        // Predict aftershocks at event arrival; all other events retain the ordinary 1.5-second delay.
         let asAftershock = !sawDivergenceDuringDebounce && aftershockCandidate(current: current) != nil
         debouncedAsAftershock = asAftershock
         log?.write(chainLine(step: "event", detail: "didChangeScreenParameters"))
-        // 锁内排程：并发事件入口不得让被取消的旧短防抖在新事件的取消之后才排上
+        // Schedule under lock so an old short debounce cannot be queued after a newer event cancels it.
         scheduler.schedule(after: asAftershock
                                ? TriggerChainConstants.aftershockDebounceQuietPeriod
                                : TriggerChainConstants.debounceQuietPeriod) { [weak self] in
@@ -297,14 +279,14 @@ public final class TriggerChain: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    /// 本轮变化是否轮到发 topologyChanging（调用方持 stateLock；每轮只发一次，判定后清零）
+    /// With stateLock held, determine whether to emit this round's single topologyChanging outcome.
     private func claimPromptInvalidationLocked() -> Bool {
         guard !promptInvalidated else { return false }
         promptInvalidated = true
         return true
     }
 
-    /// 余震判据（调用方持 stateLock）：自动恢复刚结束（窗内）、拓扑未变、重放额度未用尽
+    /// With stateLock held, check recent Auto Restore, unchanged topology, and remaining replay allowance.
     private func aftershockCandidate(current: TopologyState) -> AutoRestoreRecord? {
         guard let last = lastAutoRestore, last.key == current.key, !current.isMirrored,
               clock.now().timeIntervalSince(last.doneAt) <= TriggerChainConstants.aftershockWindow,
@@ -312,7 +294,7 @@ public final class TriggerChain: @unchecked Sendable {
         return last
     }
 
-    // MARK: - 防抖静默期结束：拓扑是否变了
+    // MARK: - Debounce completion and topology comparison
 
     private func settleTopology() {
         stateLock.lock()
@@ -324,7 +306,7 @@ public final class TriggerChain: @unchecked Sendable {
         if debouncedAsAftershock {
             debouncedAsAftershock = false
             if current != settled || sawDivergenceDuringDebounce || aftershockCandidate(current: current) == nil {
-                // 余震预判落空（事件时拓扑源尚未反映变化）：补足普通静默期再判定，普通拔插时序不变
+                // If topology lag invalidates the aftershock prediction, wait the remaining ordinary debounce interval before evaluation.
                 log?.write(chainLine(step: "debounce-extend", detail: "aftershock-prediction-missed"))
                 scheduler.schedule(after: TriggerChainConstants.debounceQuietPeriod
                                        - TriggerChainConstants.aftershockDebounceQuietPeriod) { [weak self] in
@@ -336,12 +318,12 @@ public final class TriggerChain: @unchecked Sendable {
         }
         let changed = current != settled || sawDivergenceDuringDebounce
         sawDivergenceDuringDebounce = false
-        // resume=stability：稳定判据进行中来了拓扑不变的新事件（插拔二段事件常见），回到采样继续
+        // Resume stability sampling when an unchanged event interrupts it, as often happens during multi-stage reconnection.
         let resuming = !changed && stabilizationPending
         log?.write(chainLine(step: "debounce-settle", result: changed ? "changed" : "unchanged",
                              detail: "displays=\(current.displayCount) key=\(current.key)"
                                  + (resuming ? " resume=stability" : "")))
-        // 事件时拓扑源尚未反映变化（落在 settle 才判出「变了」）：此刻补发作废旧提示
+        // If the topology source reflects a change only at settle, invalidate the old prompt now.
         let invalidate = changed && claimPromptInvalidationLocked()
         if changed {
             settled = current
@@ -350,7 +332,7 @@ public final class TriggerChain: @unchecked Sendable {
         } else if resuming {
             phase = .stabilizing
         } else if var last = aftershockCandidate(current: current) {
-            // 插屏余震：自动恢复刚结束，macOS 又发拓扑不变的屏幕事件并重排窗口 → 同一预设快照重放
+            // Replay the pinned preset when macOS rearranges windows after an unchanged-topology aftershock.
             last.reapplies += 1
             lastAutoRestore = last
             log?.write(chainLine(step: "aftershock-reapply", result: "scheduled",
@@ -358,7 +340,7 @@ public final class TriggerChain: @unchecked Sendable {
                                      + "reapply=\(last.reapplies)/\(TriggerChainConstants.aftershockMaxReapplies)"))
             beginStabilization(reapply: last)
         } else {
-            // 拓扑未变（睡眠唤醒/锁屏解锁/分辨率调整）→ 零动作
+            // Unchanged wake, unlock, or resolution events do nothing.
             phase = .idle
             stateLock.unlock()
             return
@@ -368,8 +350,7 @@ public final class TriggerChain: @unchecked Sendable {
         sampleSpaceStability()
     }
 
-    /// 进入 Space 稳定判据（调用方持 stateLock）。余震重放以上次开火签名为第 1 轮：
-    /// 首轮采样仍一致即开火（余震没改 Space/屏幕排列），不一致按「变化」重计
+    /// Begin stability sampling under stateLock. Seed replays with the previous trigger signature; one matching sample is enough, while differences restart the count.
     private func beginStabilization(reapply: AutoRestoreRecord?) {
         phase = .stabilizing
         stabilizationPending = true
@@ -379,7 +360,7 @@ public final class TriggerChain: @unchecked Sendable {
         consecutiveSamples = lastSpaceSignature == nil ? 0 : 1
     }
 
-    // MARK: - Space 稳定判据（连续两轮不变，间隔 500ms）
+    // MARK: - Space stability (two matching samples 500 ms apart)
 
     private func sampleSpaceStability() {
         stateLock.lock()
@@ -392,7 +373,7 @@ public final class TriggerChain: @unchecked Sendable {
         let atCap = totalSamples >= TriggerChainConstants.spaceStableMaxSamples
         guard let signature = spaces?.spaceList() else {
             if atCap {
-                // Space 列表长期不可用：停止采样（防采样空转；不构成恢复重试），本次拓扑变化照样判定
+                // Stop sampling unavailable Space data at the bound and still evaluate this topology change.
                 log?.write(chainLine(step: "space-stable", result: "give-up", round: round,
                                      detail: "space-list-unavailable"))
                 giveUpStabilizationLocked(stableSignature: nil)
@@ -404,7 +385,7 @@ public final class TriggerChain: @unchecked Sendable {
             scheduleNextSpaceSample()
             return
         }
-        // 显示器几何纳入稳定判据（实测缺陷：插线后全局排列仍在重排，L1 按中间态 bounds 写坐标 → 集体偏移）
+        // Include display geometry in stability checks so L1 never uses intermediate bounds during display rearrangement.
         let displaySignature = topologyProvider().displays
             .map { "\($0.uuid)#\(Int($0.frame.x)),\(Int($0.frame.y)),\(Int($0.frame.w))x\(Int($0.frame.h))" }
             .sorted()
@@ -426,7 +407,7 @@ public final class TriggerChain: @unchecked Sendable {
             if let reapply {
                 let cancellation = claimRestoreLocked(key: reapply.key)
                 stateLock.unlock()
-                // 重放：保留回滚快照（undo 仍指向首轮恢复前），不重复告知、不重复记录最近恢复
+                // Replay without overwriting Undo, repeating notifications, or recording another last-restored event.
                 _ = runRestore(trigger: .auto, snapshot: reapply.snapshot, key: reapply.key,
                                presetID: reapply.presetID, cancellation: cancellation,
                                reapply: true, stableSignature: stableSignature)
@@ -438,7 +419,7 @@ public final class TriggerChain: @unchecked Sendable {
             return
         }
         if atCap {
-            // Space 持续抖动超上限：停止采样，本次拓扑变化照样判定
+            // When Spaces keep changing past the bound, stop sampling and evaluate the topology anyway.
             log?.write(chainLine(step: "space-stable", result: "give-up", round: roundNow,
                                  detail: "signature=\(signatureText) churning"))
             giveUpStabilizationLocked(stableSignature: stableSignature)
@@ -451,9 +432,7 @@ public final class TriggerChain: @unchecked Sendable {
         scheduleNextSpaceSample()
     }
 
-    /// 稳定判据放弃采样（调用方持 stateLock，本函数内解锁）。拓扑变化轮：settle 时已推进基线，
-    /// 不判定就再也不会判定（旧提示也一直开着），故照样判定（spec §5.1「任何拓扑变化都判定」）；
-    /// 余震重放轮：拓扑未变、首轮已判定过，直接回 idle
+    /// Bounded stability fallback unlocks stateLock. A changed-topology round must still evaluate because its baseline already advanced; an unchanged replay round simply returns idle.
     private func giveUpStabilizationLocked(stableSignature: [String]?) {
         stabilizationPending = false
         guard pendingReapply == nil else {
@@ -473,9 +452,9 @@ public final class TriggerChain: @unchecked Sendable {
         }
     }
 
-    // MARK: - 判定表（spec §5.1）
+    // MARK: - Decision table (spec §5.1)
 
-    /// 稳定后计算当前拓扑并查预设（调用方持 stateLock；有自动预设时在锁内占住恢复相位）
+    /// Under stateLock, compute settled topology, query presets, and claim the restoring phase if an Auto Preset exists.
     private func decideLocked() -> Decision {
         let observed = topologyProvider()
         let current = TopologyState(observed)
@@ -514,16 +493,16 @@ public final class TriggerChain: @unchecked Sendable {
             guard let notice = runRestore(trigger: .auto, snapshot: preset.snapshot, key: topology.key,
                                           presetID: preset.id, cancellation: cancellation,
                                           reapply: false, stableSignature: stableSignature),
-                  case .completed(let completion) = notice else { return }  // nil = 本轮中止，重判会给新结果
+                  case .completed(let completion) = notice else { return }  // Nil means cancelled; reevaluation supplies the next outcome.
             emit(.autoRestored(AutoRestoredOutcome(
                 topologyKey: topology.key, presetID: preset.id, presetName: preset.name,
                 notice: completion, hasOtherPresets: topology.presets.count > 1)))
         }
     }
 
-    // MARK: - 一次性恢复（spec §6.3 单轮 best-effort）
+    // MARK: - One-shot best-effort Restore (spec §6.3)
 
-    /// 占住恢复相位并发放取消令牌（调用方持 stateLock 且已确认不在恢复中）
+    /// Claim the restoring phase and create its cancellation token while holding stateLock and after checking exclusivity.
     private func claimRestoreLocked(key: String) -> RestoreCancellation {
         phase = .restoring
         stabilizationPending = false
@@ -533,16 +512,14 @@ public final class TriggerChain: @unchecked Sendable {
         return cancellation
     }
 
-    /// 调恢复引擎单轮管线（调用方已 claimRestoreLocked）；结束产出完成通知（计数 + [degrade] 附注）。
-    /// 返回 nil = 本轮被中止（恢复中拓扑变化）：不记录最近恢复、不产出通知，重判给新结果。
-    /// reapply = 余震重放：保留回滚快照、不记录最近恢复（调用方不告知）
+    /// Run one claimed Restore round and return counts plus degradation notes. Cancelled rounds return nil without recording or notifying. Replays preserve Undo and do not record another restoration.
     private func runRestore(trigger: RestoreTriggerKind, snapshot: Snapshot, key: String, presetID: String,
                             cancellation: RestoreCancellation, reapply: Bool,
                             stableSignature: [String]?) -> RestoreNotice? {
         log?.write(chainLine(step: "restore-start",
                              detail: "trigger=\(trigger.rawValue) key=\(key) preset=\(presetID)"
                                  + (reapply ? " reapply" : "")))
-        // 引擎调用在锁外：恢复可持续数秒，期间事件入口可判拓扑变化并取消
+        // Invoke the engine outside stateLock so screen events can detect changes and cancel a long-running Restore.
         var report: RestoreReport?
         var failure: Error?
         do {
@@ -552,7 +529,7 @@ public final class TriggerChain: @unchecked Sendable {
 
         stateLock.lock()
         if trigger == .auto, report != nil, !cancelled {
-            // 余震窗起点 = 最近一次（含重放）完成时刻；重放计数沿用，上限兜底不成循环
+            // Start the aftershock window at the latest completion, including replays, while retaining the bounded replay count.
             let reapplies = reapply ? (lastAutoRestore?.reapplies ?? TriggerChainConstants.aftershockMaxReapplies) : 0
             lastAutoRestore = AutoRestoreRecord(presetID: presetID, key: key, snapshot: snapshot,
                                                 doneAt: clock.now(), reapplies: reapplies,
@@ -562,7 +539,7 @@ public final class TriggerChain: @unchecked Sendable {
         }
         var degradedNames: [String] = []
         if let collector = degradeCollector {
-            degradedNames = collector.drainDegradeLayers().map { RestoreNoticeLayers.name(forDegradeLayer: $0) }
+            degradedNames = collector.drainDegradeLayers().map { RestoreNoticeLayers.name(forDegradeLayer: $0, localization: localization) }
         }
         phase = .idle
         activeRestore = nil
@@ -571,7 +548,7 @@ public final class TriggerChain: @unchecked Sendable {
         stateLock.unlock()
 
         defer {
-            // 恢复期间来过屏幕事件：按一次新事件重走防抖 → 判定（基线仍是本轮恢复的拓扑）
+            // A screen event during Restore reenters debounce and evaluation using this round's existing baseline.
             if recheck { screenParametersChanged() }
         }
         if let report, cancelled {
@@ -595,25 +572,25 @@ public final class TriggerChain: @unchecked Sendable {
                 failCount: report.failCount, degradedLayerNames: degradedNames, failureDetail: nil,
                 fullscreenOnOtherDisplayCount: report.fullscreenOnOtherDisplayCount))
         }
-        let why = String(describing: failure ?? RestoreEngineError.noActiveDisplay)
-        log?.write(chainLine(step: "restore-failed", detail: "trigger=\(trigger.rawValue) error=\(why)"))
+        let error = failure ?? RestoreEngineError.noActiveDisplay
+        let diagnostic = String(describing: error)
+        let why = (error as? RestoreEngineError)?.message(localization: localization) ?? diagnostic
+        log?.write(chainLine(step: "restore-failed", detail: "trigger=\(trigger.rawValue) error=\(diagnostic)"))
         return .completed(RestoreCompletionNotice(
             trigger: trigger, okCount: 0, skipCount: 0, failCount: 0,
             degradedLayerNames: degradedNames, failureDetail: why))
     }
 
-    // MARK: - 手动恢复（恢复提示「恢复」/ 恢复预设子菜单 / 主窗口；与自动恢复同一管线）
+    // MARK: - Manual Restore from prompt, menu, or Main Window
 
-    /// 恢复当前拓扑下的指定预设（spec §5.2：仅当前拓扑）。topologyKey 与当前拓扑不符、
-    /// 未就绪、镜像中、预设不存在、恢复进行中 → 不恢复返回 nil。成功后记录最近恢复；完成通知经 onNotice 投递。
+    /// Restore a preset only on the current topology. Reject Not Ready, changed topology, mirroring, missing presets, or a busy pipeline. Record successful restoration and deliver completion through onNotice.
     @discardableResult
     public func restorePreset(id: String, topologyKey: String) -> RestoreNotice? {
         guard case .success(let claim) = claimManual(presetID: id, topologyKey: topologyKey) else { return nil }
         return runManual(claim)
     }
 
-    /// restorePreset 的异步形态：选择与占位在调用线程，管线经 restoreEnqueue 离开调用线程（主线程不阻塞）。
-    /// 返回 nil = 已受理；被拒返回原因（调用方据此告知用户，提示「恢复」的选择不静默丢失，spec §6.2）
+    /// Async manual Restore validates and claims on the caller's thread, then uses restoreEnqueue. Nil means accepted; return a rejection reason for the caller to present.
     @discardableResult
     public func restorePresetAsync(id: String, topologyKey: String) -> ManualRestoreRejection? {
         switch claimManual(presetID: id, topologyKey: topologyKey) {
@@ -631,7 +608,7 @@ public final class TriggerChain: @unchecked Sendable {
         let cancellation: RestoreCancellation
     }
 
-    /// 手动形态共用：就绪门 + 校验当前拓扑 + 取预设 + 忙守卫（含 [trigger] 日志行）；成功即占住恢复相位
+    /// Shared manual admission: readiness, current topology, preset lookup, and busy guard with diagnostics. Success claims the restoring phase.
     private func claimManual(presetID: String, topologyKey expected: String) -> Result<ManualClaim, ManualRestoreRejection> {
         guard readiness() else {
             log?.write(chainLine(step: "topology-match", result: "not-ready", detail: "trigger=manual"))
@@ -655,7 +632,7 @@ public final class TriggerChain: @unchecked Sendable {
         }
         log?.write(chainLine(step: "topology-match", result: "manual",
                              detail: "key=\(current.key) preset=\(preset.id) trigger=manual"))
-        // 防抖/稳定判据进行中被手动恢复抢占：恢复结束后重判（挂起的 settle/采样回调会因相位不符而作废）
+        // Manual Restore preempts debounce/stability sampling; reevaluate afterward. Old scheduled callbacks become invalid because their phase no longer matches.
         if phase == .debouncing || phase == .stabilizing { eventDuringRestore = true }
         return .success(ManualClaim(preset: preset, key: current.key,
                                     cancellation: claimRestoreLocked(key: current.key)))
@@ -669,21 +646,21 @@ public final class TriggerChain: @unchecked Sendable {
         return notice
     }
 
-    // MARK: - 结果投递与日志
+    // MARK: - Outcome delivery and diagnostics
 
-    /// 手动恢复完成通知（系统通知投递）；每条通知都落 notify 日志行
+    /// Deliver a manual completion notification and record a notify diagnostic.
     private func deliver(_ notice: RestoreNotice) {
-        log?.write(chainLine(step: "notify", kind: notice.kind, detail: notice.title))
+        log?.write(chainLine(step: "notify", kind: notice.kind, detail: notice.title(localization: Localization(language: .english))))
         onNotice(notice)
     }
 
-    /// 判定结果投递（display-presets 票 05 UI 接缝）；每条都落 outcome 日志行，链路到此收束
+    /// Deliver a decision through the UI seam and record the final outcome diagnostic.
     private func emit(_ outcome: TriggerOutcome) {
         log?.write(chainLine(step: "outcome", result: outcome.kind))
         onOutcome(outcome)
     }
 
-    /// [trigger] 结构化日志行（at= 由注入时钟提供，时间戳链可证明）
+    /// Structured trigger record with at= supplied by the injected clock.
     private func chainLine(step: String, result: String? = nil, round: Int? = nil,
                            kind: String? = nil, detail: String? = nil) -> String {
         var line = "[trigger] step=\(step) at=\(Self.stampFormatter.string(from: clock.now()))"

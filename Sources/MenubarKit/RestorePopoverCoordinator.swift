@@ -1,23 +1,23 @@
+import Localization
 import Core
 import Foundation
 import RestoreEngine
 
-// RestorePopoverCoordinator.swift — 触发链判定结果（TriggerChain.onOutcome）→ 恢复提示 / 自动恢复告知 popover
-// （display-presets spec §6.2/§6.3）。判定结果在调用线程转成内容（含实时 Space 读取），状态机与渲染在主线程。
-// 规则在 RestorePopoverState；本类只接线：渲染器、触发链手动恢复、撤销管线、告知到期调度。
+// Convert TriggerChain outcomes to prompt/notice content on the calling thread, including live Space reads. Run RestorePopoverState and rendering on the main thread; this coordinator wires actions, Undo, and expiry scheduling.
 
-/// popover 渲染接缝（生产：StatusItemPopoverPresenter 锚定状态项按钮；测试：假件记录呈现）
+/// Popover rendering boundary; production anchors to the status item, tests record presentations.
 public protocol RestorePopoverRendering: AnyObject {
-    /// 用户操作回传（渲染器在主线程调用）
+    /// Renderer reports user actions on the main thread.
     var onEvent: ((RestorePopoverEvent) -> Void)? { get set }
-    /// 主线程调用；.hidden = 收起
+    /// Render on the main thread; hidden dismisses the popover.
     func render(_ presentation: RestorePopoverPresentation)
 }
 
 public final class RestorePopoverCoordinator {
-    /// 告知显示时长（§6.3「数秒后自动消失」）
+    /// Auto Restore notice display duration before expiry (spec §6.3).
     public static let noticeDuration: TimeInterval = 6
 
+    private let localization: Localization
     private let renderer: RestorePopoverRendering?
     private let presets: PresetStore
     private let currentSpaces: () -> [SpaceEntry]?
@@ -27,11 +27,7 @@ public final class RestorePopoverCoordinator {
     private let log: LogWriting?
     private var state = RestorePopoverState()
 
-    /// - Parameters:
-    ///   - currentSpaces: 实时受管 Space 清单（Space 不足提示用；nil = 读不到，不提示）
-    ///   - restorePreset: 提示「恢复」→ 触发链 restorePresetAsync（经菜单协调器：被拒时告知用户）；返回 nil = 已受理
-    ///   - undo: 告知「撤销」→ 菜单同款撤销管线（离主线程、两段式通知）
-    ///   - scheduleAfter: 告知到期调度（回调须在主线程）
+    /// currentSpaces supplies shortage data; nil suppresses guidance. restorePreset uses shared admission and returns nil when accepted. undo uses the shared background/two-stage flow. scheduleAfter must invoke expiry callbacks on the main thread.
     public init(renderer: RestorePopoverRendering?,
                 presets: PresetStore,
                 currentSpaces: @escaping () -> [SpaceEntry]?,
@@ -40,7 +36,8 @@ public final class RestorePopoverCoordinator {
                 scheduleAfter: @escaping (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
                 },
-                log: LogWriting? = nil) {
+                log: LogWriting? = nil, localization: Localization = L10n.current) {
+        self.localization = localization
         self.renderer = renderer
         self.presets = presets
         self.currentSpaces = currentSpaces
@@ -51,22 +48,22 @@ public final class RestorePopoverCoordinator {
         renderer?.onEvent = { [weak self] event in self?.send(event) }
     }
 
-    /// 判定结果入口（任意线程：触发链调度队列 / 恢复队列）
+    /// Handle outcomes from any TriggerChain or Restore queue.
     public func handle(outcome: TriggerOutcome) {
         let event: RestorePopoverEvent
         switch outcome {
         case .promptNeeded(let topology):
             event = promptEvent(for: topology)
         case .autoRestored(let restored):
-            event = .autoRestored(AutoRestoreNoticeContent.make(restored))
+            event = .autoRestored(AutoRestoreNoticeContent.make(restored, localization: localization))
         case .dismissPrompt, .topologyChanging:
-            // 拓扑再变（§6.2）：事件一到即收起旧拓扑的提示/告知，新判定结果到达后再替换
+            // Immediately dismiss old topology content; a later evaluated outcome replaces it.
             event = .dismiss
         }
         Self.runOnMain { [weak self] in self?.send(event) }
     }
 
-    /// 状态机推进 + 渲染 + 执行副作用（主线程）
+    /// Advance state, render, and execute effects on the main thread.
     func send(_ event: RestorePopoverEvent) {
         let before = state.presentation
         let effects = state.apply(event)
@@ -77,15 +74,14 @@ public final class RestorePopoverCoordinator {
         effects.forEach { perform($0, after: before) }
     }
 
-    /// - after: 产出该副作用之前的呈现（「恢复」被拒时据此弹回原提示）
+    /// after is the prior presentation, restored if admission rejects an otherwise valid prompt.
     private func perform(_ effect: RestorePopoverEffect, after previous: RestorePopoverPresentation) {
         switch effect {
         case .restore(let presetID, let topologyKey):
             log?.write("[popover] action=restore preset=\(presetID) topology=\(topologyKey)")
             guard let rejection = restorePreset(presetID, topologyKey) else { return }
             log?.write("[popover] action=restore result=rejected detail=\(rejection)")
-            // 恢复进行中被拒：选择仍有效，弹回同一提示（含所选预设）供稍后再点（§6.2 选择不丢失）；
-            // 拓扑已变 / 镜像中 / 预设已删：提示已过期，不弹回（告知由注入方投递）
+            // If busy, reopen the same prompt and selection so the user can retry. Changed topology, mirroring, or deletion invalidates it; the injected caller supplies the rejection notice.
             if rejection == .restoreInProgress, case .prompt(let content) = previous {
                 send(.promptNeeded(content))
             }
@@ -100,9 +96,9 @@ public final class RestorePopoverCoordinator {
         }
     }
 
-    /// 拓扑 → 提示内容；无预设（判定后被删光）→ 收起
+    /// Build prompt content from a topology; dismiss if all presets were removed after evaluation.
     private func promptEvent(for topology: PresetTopology) -> RestorePopoverEvent {
-        guard let content = RestorePromptContent.make(topology: topology, currentSpaces: currentSpaces()) else {
+        guard let content = RestorePromptContent.make(topology: topology, currentSpaces: currentSpaces(), localization: localization) else {
             return .dismiss
         }
         return .promptNeeded(content)

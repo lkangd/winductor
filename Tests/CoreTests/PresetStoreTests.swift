@@ -1,10 +1,20 @@
+import Localization
 import CoreGraphics
 import XCTest
 @testable import Core
 
-// PresetStoreTests — 预设存储验收（spec §3.2/§4.1/§4.2/§4.4）。
-// 接缝：PresetStore 公开 API（真实临时目录落盘；损坏用例直接改写文件作故障注入）。
+// PresetStore public API acceptance (spec §3.2/§4.1/§4.2/§4.4), using real temporary files. Corruption tests
+// directly alter files for fault injection.
 final class PresetStoreTests: XCTestCase {
+    func testStoreErrorPresentationPreservesUserNameAndDiagnosticIdentity() {
+        let error = PresetStoreError.duplicateName("工作 / User")
+        XCTAssertEqual(error.message(localization: Localization(language: .english)),
+                       "A preset named “工作 / User” already exists. Choose another name.")
+        XCTAssertEqual(error.message(localization: Localization(language: .traditionalChinese)),
+                       "已有名為「工作 / User」的預設組合，請使用其他名稱。")
+        XCTAssertEqual(String(describing: error), "duplicateName(\"工作 / User\")")
+    }
+
     private var root: URL!
     private var store: PresetStore!
     private var clock: Date!
@@ -83,12 +93,12 @@ final class PresetStoreTests: XCTestCase {
                        pixelWidth: 2000, pixelHeight: 1600, rotation: 0, isMirrored: mirrored)
     }
 
-    /// 两屏并排（内置在左）
+    /// Two adjacent displays, built-in on the left.
     private func dual() -> ObservedTopology {
         ObservedTopology(screens: [screen(laptop, -1000, name: "内置"), screen(main, 0, name: "DELL")])
     }
 
-    /// 单屏
+    /// One display.
     private func single() -> ObservedTopology {
         ObservedTopology(screens: [screen(laptop, 0, name: "内置")])
     }
@@ -101,9 +111,9 @@ final class PresetStoreTests: XCTestCase {
                                           x: 0, y: 0, w: 0.5, h: 0.5, minimized: false)])
     }
 
-    // MARK: §4.2 自动标记
+    // MARK: Auto status (§4.2)
 
-    /// 拓扑下无任何预设时新建的第一个预设默认自动
+    /// The first preset in a topology becomes Auto.
     func testFirstPresetInEmptyTopologyIsAuto() throws {
         let preset = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         XCTAssertTrue(preset.isAuto)
@@ -116,7 +126,7 @@ final class PresetStoreTests: XCTestCase {
         XCTAssertEqual(listed[0].presets[0].snapshot, snap("a"))
     }
 
-    /// 已有预设时新建的不自动；用户关掉自动后，之后新建的也不会自动成为自动
+    /// Later presets do not become Auto, even after the user clears Auto status.
     func testAfterTurningAutoOffNewPresetsStayNonAuto() throws {
         let first = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         let second = try store.addPreset(name: "演示", snapshot: snap("b"), topology: dual())
@@ -125,10 +135,10 @@ final class PresetStoreTests: XCTestCase {
         try store.setAuto(false, presetID: first.id, topologyKey: dual().identity.key)
         let third = try store.addPreset(name: "阅读", snapshot: snap("c"), topology: dual())
         XCTAssertFalse(third.isAuto)
-        XCTAssertNil(store.topology(key: dual().identity.key)?.autoPreset, "关掉自动后拓扑为「无自动」")
+        XCTAssertNil(store.topology(key: dual().identity.key)?.autoPreset, "Clearing Auto leaves no Auto Preset")
     }
 
-    /// 每拓扑至多一个自动：设某预设为自动 = 同拓扑其他预设自动清除；其他拓扑不受影响
+    /// At most one Auto Preset per topology; setting one clears others without affecting other topologies.
     func testSettingAutoClearsOtherAutoInSameTopologyOnly() throws {
         let work = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         let demo = try store.addPreset(name: "演示", snapshot: snap("b"), topology: dual())
@@ -142,7 +152,7 @@ final class PresetStoreTests: XCTestCase {
         XCTAssertEqual(store.topology(key: single().identity.key)?.autoPreset?.id, solo.id)
     }
 
-    /// 删除自动预设：不转移标记，拓扑变为「无自动」
+    /// Deleting Auto does not transfer the flag.
     func testDeletingAutoPresetDoesNotTransferAuto() throws {
         let work = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         let demo = try store.addPreset(name: "演示", snapshot: snap("b"), topology: dual())
@@ -154,10 +164,10 @@ final class PresetStoreTests: XCTestCase {
         XCTAssertNil(topology.autoPreset)
     }
 
-    /// 覆盖预设：保留自动标记与名称，更新快照与保存时间；展示数据随之刷新
+    /// Overwrite preserves name and Auto status while refreshing snapshot, timestamp and display metadata.
     func testOverwriteKeepsAutoAndNameUpdatesSnapshotSavedAtAndDisplays() throws {
         let work = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
-        // 同一拓扑（只改了分辨率与屏名）：展示数据刷新、身份不变
+        // Resolution/name changes preserve topology identity while refreshing display metadata.
         let renamedScreens = ObservedTopology(screens: [
             TopologyScreen(uuid: laptop, name: "内置 Retina", frame: CGRect(x: -1000, y: 0, width: 1000, height: 800),
                            pixelWidth: 3000, pixelHeight: 2400, rotation: 0, isMirrored: false),
@@ -176,9 +186,9 @@ final class PresetStoreTests: XCTestCase {
         XCTAssertEqual(topology.displays[0].pixelWidth, 3000)
     }
 
-    // MARK: §4.1 名称唯一
+    // MARK: Unique names (§4.1)
 
-    /// 同拓扑重名拒绝（新建与改名），跨拓扑重名允许
+    /// Reject duplicate names within a topology on creation/rename; allow duplicates across topologies.
     func testDuplicateNameRejectedWithinTopologyAllowedAcross() throws {
         let work = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         let demo = try store.addPreset(name: "演示", snapshot: snap("b"), topology: dual())
@@ -191,15 +201,15 @@ final class PresetStoreTests: XCTestCase {
         }
         XCTAssertNoThrow(try store.addPreset(name: "工作", snapshot: snap("d"), topology: single()))
         XCTAssertNoThrow(try store.renamePreset(id: work.id, topologyKey: dual().identity.key, to: "工作"),
-                         "改成自己现有的名字不算撞名")
+                         "Renaming to the current name is not a duplicate")
 
         try store.renamePreset(id: demo.id, topologyKey: dual().identity.key, to: "开会")
         let names = store.topology(key: dual().identity.key)?.presets.map(\.name)
         XCTAssertEqual(names, ["工作", "开会"])
-        XCTAssertEqual(store.topology(key: dual().identity.key)?.autoPreset?.id, work.id, "改名不动自动标记")
+        XCTAssertEqual(store.topology(key: dual().identity.key)?.autoPreset?.id, work.id, "Renaming preserves Auto status")
     }
 
-    /// 名称首尾空白不计；空名拒绝
+    /// Trim surrounding whitespace and reject empty names.
     func testNameIsTrimmedAndEmptyRejected() throws {
         let work = try store.addPreset(name: "  工作 ", snapshot: snap("a"), topology: dual())
         XCTAssertEqual(work.name, "工作")
@@ -209,9 +219,9 @@ final class PresetStoreTests: XCTestCase {
         }
     }
 
-    // MARK: §3.2 别名 / §4.4 最近恢复 / §3.3 镜像
+    // MARK: Alias (§3.2), last restored (§4.4), mirroring (§3.3)
 
-    /// 别名可设可清（空白 = 清除，回到默认屏名组合）；新实例读回一致（落盘）
+    /// Set/clear aliases, treating whitespace as clear; a new store instance reads the persisted result.
     func testAliasSetAndClearedPersisted() throws {
         try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         let key = dual().identity.key
@@ -220,10 +230,10 @@ final class PresetStoreTests: XCTestCase {
         XCTAssertEqual(PresetStore(directory: root).topology(key: key)?.alias, "家里")
         try store.setAlias("   ", topologyKey: key)
         XCTAssertNil(PresetStore(directory: root).topology(key: key)?.alias)
-        XCTAssertThrowsError(try store.setAlias("x", topologyKey: single().identity.key), "未知拓扑拒绝")
+        XCTAssertThrowsError(try store.setAlias("x", topologyKey: single().identity.key), "Reject unknown topology")
     }
 
-    /// 最近恢复预设 id 按拓扑记录；删除该预设后记录清除
+    /// Track last-restored ID per topology and clear it when that preset is deleted.
     func testRecordRestoredPerTopologyClearedOnDelete() throws {
         let work = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         let demo = try store.addPreset(name: "演示", snapshot: snap("b"), topology: dual())
@@ -240,7 +250,7 @@ final class PresetStoreTests: XCTestCase {
         XCTAssertEqual(store.topology(key: dual().identity.key)?.autoPreset?.id, work.id)
     }
 
-    /// 镜像中禁止保存（spec §3.3）
+    /// Mirroring prevents saving (§3.3).
     func testSavingWhileMirroredIsRejected() {
         let mirrored = ObservedTopology(screens: [screen(laptop, 0, mirrored: true), screen(main, 0, mirrored: true)])
         XCTAssertThrowsError(try store.addPreset(name: "工作", snapshot: snap("a"), topology: mirrored)) {
@@ -253,13 +263,13 @@ final class PresetStoreTests: XCTestCase {
         }
     }
 
-    // MARK: 损坏隔离 / 版本拒用 / 旧文件不读
+    // MARK: Corruption, unsupported versions and legacy files
 
     private func files(in key: String) throws -> [String] {
         try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(key).path).sorted()
     }
 
-    /// 单个预设文件损坏：隔离改名 .corrupt-<时间戳>，同拓扑其他预设与其他拓扑照常
+    /// Quarantine one corrupt preset as .corrupt-<timestamp>, preserving others in the same and other topologies.
     func testCorruptPresetIsQuarantinedOthersUnaffected() throws {
         let work = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         let demo = try store.addPreset(name: "演示", snapshot: snap("b"), topology: dual())
@@ -270,15 +280,16 @@ final class PresetStoreTests: XCTestCase {
 
         let topology = try XCTUnwrap(store.topology(key: key))
         XCTAssertEqual(topology.presets.map(\.id), [demo.id])
-        XCTAssertNil(topology.autoPreset, "自动预设已不可用：不转移")
+        XCTAssertNil(topology.autoPreset, "Do not transfer an unavailable Auto Preset")
         XCTAssertTrue(try files(in: key).contains { $0.hasPrefix("preset-\(work.id).json.corrupt-") })
         XCTAssertFalse(try files(in: key).contains("preset-\(work.id).json"))
         XCTAssertEqual(store.topology(key: single().identity.key)?.presets.map(\.id), [solo.id])
         XCTAssertNoThrow(try store.addPreset(name: "工作", snapshot: snap("d"), topology: dual()),
-                         "损坏预设不再占用名称")
+                         "Corrupt presets do not reserve names")
     }
 
-    /// 拓扑元数据损坏：隔离；预设照常列出（别名/自动/最近恢复丢失），下次保存重建元数据
+    /// Quarantine corrupt metadata but retain presets without alias/Auto/last-restored values; saving
+    /// rebuilds metadata.
     func testCorruptTopologyMetaIsQuarantinedPresetsSurvive() throws {
         let work = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         try store.setAlias("家里", topologyKey: dual().identity.key)
@@ -296,7 +307,7 @@ final class PresetStoreTests: XCTestCase {
         XCTAssertEqual(rebuilt.canonicalDescription, dual().identity.canonicalDescription)
     }
 
-    /// 未知更高版本：拒用不迁移，原位保留不隔离
+    /// Reject unsupported future versions without migration, movement or quarantine.
     func testFutureVersionPresetIsSkippedNotQuarantined() throws {
         let work = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         let key = dual().identity.key
@@ -306,10 +317,10 @@ final class PresetStoreTests: XCTestCase {
         try bumped.write(to: url, atomically: true, encoding: .utf8)
 
         XCTAssertEqual(store.topology(key: key)?.presets, [])
-        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "版本拒用原位保留")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "Leave unsupported versions untouched")
     }
 
-    /// 旧布局 live-*/history-*/undo-* 不读取、不动
+    /// Do not read or modify legacy live-*, history-* or undo-* files.
     func testLegacySnapshotFilesAreIgnored() throws {
         let legacy = ["live-A-B.json", "history-1-A-B.json", "undo-A-B.json"]
         for name in legacy {
@@ -319,16 +330,16 @@ final class PresetStoreTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(), legacy.sorted())
     }
 
-    // MARK: 跨进程写串行
+    // MARK: Cross-process write serialization
 
-    /// 读-改-写跨进程互斥：另一进程（DebugCLI / app）持有存储目录的写锁文件期间，本进程写入等待，释放后完成
+    /// A writer waits while another app/CLI holds the root lock file, then completes after release.
     func testWritesWaitForWriteLockHeldByAnotherProcess() throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        // 另开一个文件描述（flock 按打开的文件描述互斥，同进程内亦可模拟另一进程持锁）
+        // Use a separate open file description to simulate another process holding flock.
         let fd = open(store.writeLockURL.path, O_RDWR | O_CREAT, 0o644)
         XCTAssertGreaterThanOrEqual(fd, 0)
         XCTAssertEqual(flock(fd, LOCK_EX), 0)
-        let done = expectation(description: "写入在锁释放后完成")
+        let done = expectation(description: "Write completes after lock release")
         let store = self.store!, topology = dual(), snapshot = snap("a")
         DispatchQueue.global().async {
             _ = try? store.addPreset(name: "工作", snapshot: snapshot, topology: topology)
@@ -336,23 +347,23 @@ final class PresetStoreTests: XCTestCase {
         }
 
         Thread.sleep(forTimeInterval: 0.3)
-        XCTAssertNil(store.topology(key: topology.identity.key), "持锁期间写入不得落盘")
+        XCTAssertNil(store.topology(key: topology.identity.key), "Do not write while another writer holds the lock")
         flock(fd, LOCK_UN)
         close(fd)
         wait(for: [done], timeout: 5)
         XCTAssertEqual(store.topology(key: topology.identity.key)?.presets.map(\.name), ["工作"])
     }
 
-    /// 写锁文件在存储根目录，不被当作拓扑列出
+    /// The root lock file never appears as a topology.
     func testWriteLockFileIsNotListedAsTopology() throws {
         try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
         XCTAssertEqual(store.writeLockURL.deletingLastPathComponent().standardizedFileURL, root.standardizedFileURL)
         XCTAssertEqual(store.topologies().count, 1)
     }
 
-    // MARK: 回滚快照位置
+    // MARK: Undo snapshot location
 
-    /// 回滚快照每拓扑一份、落在拓扑目录内；只有回滚快照的目录不算已存拓扑
+    /// One undo file per topology directory; undo-only directories do not count as saved topologies.
     func testUndoSnapshotLivesPerTopologyAndDoesNotCreateListedTopology() throws {
         let dualURL = store.undoURL(topologyKey: dual().identity.key)
         let singleURL = store.undoURL(topologyKey: single().identity.key)
@@ -362,6 +373,6 @@ final class PresetStoreTests: XCTestCase {
         try SnapshotStore.atomicWrite(try snap("u").encoded(), to: dualURL)
         XCTAssertEqual(store.topologies(), [])
         try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
-        XCTAssertEqual(store.topologies().map(\.presets.count), [1], "回滚快照不被当作预设")
+        XCTAssertEqual(store.topologies().map(\.presets.count), [1], "Undo snapshots are not presets")
     }
 }

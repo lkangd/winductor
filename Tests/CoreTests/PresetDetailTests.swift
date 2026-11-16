@@ -1,9 +1,23 @@
 import XCTest
+import Localization
 @testable import Core
 
-// PresetDetailTests — 预设详情三层树推导（display-presets spec §6.4「预设详情」）。
-// 接缝：PresetDetail.make（输入快照 + 展示数据 + 屏筛选 + 应用名解析）。
+// PresetDetail.make behavior: snapshot/display metadata, filtering and app-name lookup produce the
+// three-level detail tree (display-presets §6.4).
 final class PresetDetailTests: XCTestCase {
+    func testDetailKeepsExternalNamesAcrossLanguages() {
+        let snap = snapshot(spaces: [space(left, 1)], windows: [window("app", on: left, minimized: true)])
+        for (language, title, text) in [(Language.english, "Desktop 1", "外部 App (1 window, 1 minimized)"),
+                                        (.simplifiedChinese, "桌面 1", "外部 App（1 个窗口，其中 1 个最小化）"),
+                                        (.traditionalChinese, "桌面 1", "外部 App（1 個視窗，其中 1 個已最小化）")] {
+            let detail = PresetDetail.make(snapshot: snap, displays: displays, displayFilter: left,
+                                          appName: { _ in "外部 App" }, localization: Localization(language: language))
+            XCTAssertEqual(detail.displays.first?.name, "内置")
+            XCTAssertEqual(detail.displays.first?.spaces.first?.title, title)
+            XCTAssertEqual(detail.displays.first?.spaces.first?.apps.first?.text, text)
+        }
+    }
+
     private let left = "L-UUID"
     private let right = "R-UUID"
 
@@ -27,7 +41,7 @@ final class PresetDetailTests: XCTestCase {
                       fullscreenAppBundleID: fullscreen)
     }
 
-    /// 快照（topology 故意按右、左顺序给出：详情须按屏幕自左而右排）
+    /// Supply topology in right/left order to verify left-to-right output.
     private func snapshot(spaces: [SnapshotSpace], windows: [SnapshotWindow]) -> Snapshot {
         Snapshot(capturedAt: Date(timeIntervalSince1970: 0),
                  topology: [
@@ -44,10 +58,10 @@ final class PresetDetailTests: XCTestCase {
     }
 
     private func detail(_ snap: Snapshot, filter: String? = nil) -> PresetDetail {
-        PresetDetail.make(snapshot: snap, displays: displays, displayFilter: filter, appName: names)
+        PresetDetail.make(snapshot: snap, displays: displays, displayFilter: filter, appName: names, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
     }
 
-    /// 人读化整棵树：屏 / 　Space / 　　应用行，便于对照 spec 文案整体断言
+    /// Flatten the tree into display/Space/app lines for whole-outline assertions.
     private func outline(_ detail: PresetDetail) -> [String] {
         detail.displays.flatMap { display in
             [display.name] + display.spaces.flatMap { space in
@@ -56,9 +70,10 @@ final class PresetDetailTests: XCTestCase {
         }
     }
 
-    // MARK: 三层树
+    // MARK: Detail tree
 
-    /// 多屏多 Space：屏自左而右、Space 按 index、Space 下按应用聚合窗口数
+    /// Multiple displays and Spaces: order displays left to right and Spaces by index; aggregate app
+    /// windows within each Space.
     func testTreeGroupsWindowsByDisplayThenSpaceThenApp() {
         let snap = snapshot(
             spaces: [space(right, 1), space(left, 2), space(left, 1)],
@@ -81,7 +96,8 @@ final class PresetDetailTests: XCTestCase {
         ])
     }
 
-    /// 最小化窗口计入窗口数并注明；同应用跨 Space 各自计数，不合并
+    /// Include minimized windows in totals and explain them separately. Counts for the same app on
+    /// different Spaces remain separate.
     func testMinimizedCountAndSameAppAcrossSpacesCountedPerSpace() {
         let snap = snapshot(
             spaces: [space(left, 1), space(left, 2)],
@@ -102,8 +118,8 @@ final class PresetDetailTests: XCTestCase {
         ])
     }
 
-    /// 全屏 Space 小标题「全屏」、不占桌面序号，其应用作为一行（计 1 个窗口，ui-refactor 票 04 应用行带图标）；
-    /// 应用名解析不到回退 bundleID；缺 bundleID 的全屏 Space 只有小标题
+    /// Fullscreen headings do not consume desktop ordinals. A fullscreen app contributes one
+    /// row/window; unresolved names preserve bundle IDs, and missing IDs leave only a heading.
     func testFullscreenSpaceListsItsAppAsRowAndSkipsDesktopNumbering() {
         let snap = snapshot(
             spaces: [space(left, 1), space(left, 2, fullscreen: "com.apple.Safari"), space(left, 3),
@@ -114,19 +130,20 @@ final class PresetDetailTests: XCTestCase {
         XCTAssertEqual(outline(detail(snap)), [
             "内置",
             "  桌面 1",
-            "  全屏",
+            "  全屏应用",
             "    Safari（1 个窗口）",
             "  桌面 2",
             "    备忘录（1 个窗口）",
             "DELL",
-            "  全屏",
+            "  全屏应用",
             "    com.example.Unknown（1 个窗口）",
-            "  全屏",
+            "  全屏应用",
         ])
         XCTAssertEqual(detail(snap).displays.first?.spaces.map(\.isFullscreen), [false, true, false])
     }
 
-    /// 详情卡片的行内短文案：应用「×N」（N>1）与「N 个最小化」；无应用的用户桌面「空桌面」，全屏 Space 无此说明
+    /// Compact row counts omit ×1 and zero minimized windows. Empty user desktops show a placeholder;
+    /// fullscreen Spaces do not.
     func testCardShortTexts() {
         let snap = snapshot(
             spaces: [space(left, 1), space(left, 2), space(right, 1, fullscreen: "com.example.Unknown"),
@@ -142,24 +159,24 @@ final class PresetDetailTests: XCTestCase {
         XCTAssertEqual(desktop1.apps.map(\.minimizedText), ["1 个最小化", nil])
         XCTAssertNil(desktop1.emptyText)
         XCTAssertEqual(made.displays[0].spaces[1].emptyText, "空桌面")
-        XCTAssertEqual(made.displays[1].spaces.map(\.emptyText), [nil, nil], "全屏 Space 不显示「空桌面」")
+        XCTAssertEqual(made.displays[1].spaces.map(\.emptyText), [nil, nil], "Fullscreen Spaces omit the empty-desktop placeholder")
     }
 
-    /// 卡片头的屏图标：展示数据标了内置屏的用笔记本图标；旧数据（nil）按外接屏
+    /// Built-in metadata selects the laptop icon; missing legacy values default to external.
     func testDisplayCarriesBuiltinFlagFromDisplayData() {
         var flagged = displays
         flagged[0].isBuiltin = true
         let snap = snapshot(spaces: [space(left, 1), space(right, 1)], windows: [])
 
-        let made = PresetDetail.make(snapshot: snap, displays: flagged, displayFilter: nil, appName: names)
+        let made = PresetDetail.make(snapshot: snap, displays: flagged, displayFilter: nil, appName: names, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
 
         XCTAssertEqual(made.displays.map(\.isBuiltin), [true, false])
         XCTAssertEqual(detail(snap).displays.map(\.isBuiltin), [false, false])
     }
 
-    // MARK: 排列图点屏筛选
+    // MARK: Display filtering
 
-    /// 点选某屏：只列该屏
+    /// Selecting a display includes only that display.
     func testDisplayFilterKeepsOnlySelectedDisplay() {
         let snap = snapshot(
             spaces: [space(left, 1), space(left, 2), space(right, 1), space(right, 2)],

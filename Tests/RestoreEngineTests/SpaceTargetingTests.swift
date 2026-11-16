@@ -3,15 +3,14 @@ import RestoreEngine
 import SpaceAdapter
 import XCTest
 
-// display-presets 票 12：Space 落位按同屏用户桌面序号、实况全屏窗不桥接、桥接 no-op 失效标记限本轮。
-// 场景来自功能验收4（单屏期间重排 Space 后回三屏，WeChat/cmux 落到错的 Space）。
+// Target Spaces by per-display desktop ordinal, avoid bridging fullscreen windows, and reset no-op degradation each round. Covers desktop rearrangement during disconnected-display use.
 
 extension RestorePipelineTests {
     static func fullscreenSpace(_ displayUUID: String, index: Int, app: String) -> SnapshotSpace {
         SnapshotSpace(displayUUID: displayUUID, index: index, kind: .fullscreen, fullscreenAppBundleID: app)
     }
 
-    /// 单屏 A：快照 [u,u,FS,FS]、实况 [u,FS,FS,u]（用户在单屏期间把全屏 Space 挪到前面）
+    /// One-display fixture: saved user/user/fullscreen/fullscreen becomes live user/fullscreen/fullscreen/user.
     func reorderedFullscreenWorld() -> (snapshot: Snapshot, bridge: FakeBridge) {
         let snapshot = Snapshot(
             capturedAt: Date(),
@@ -40,13 +39,13 @@ extension RestorePipelineTests {
 
         try engine.restore(snapshot: world.snapshot)
 
-        // 快照 #2 = 第 2 个用户桌面 → 实况第 2 个用户桌面 #4（id14），而非同 index 的全屏 Space #2
+        // Saved second desktop targets the live second desktop at index four, not the fullscreen Space at index two.
         XCTAssertEqual(world.bridge.moves.map(\.spaceID), [14])
-        XCTAssertFalse(log.all.contains { $0.contains("space-merge") }, "用户桌面数相同，不属合并")
+        XCTAssertFalse(log.all.contains { $0.contains("space-merge") }, "Equal desktop counts do not constitute a merge")
     }
 
     func testUserDesktopShortageMergesIntoLastLiveUserDesktopNeverFullscreen() throws {
-        // 快照 [u,u,u] 窗在 #3；实况 [u,FS]：只剩 1 个用户桌面 → 并入 #1 并记合并，全屏 #2 不作目标
+        // Excess saved desktops merge into the only live desktop; never target a fullscreen Space.
         let snapshot = Snapshot(
             capturedAt: Date(),
             topology: [World.topologyEntry(uuid: "A-uuid", name: "A", orientation: 0, x: 0, y: 0, w: 1000, h: 1000)],
@@ -68,11 +67,11 @@ extension RestorePipelineTests {
 
         XCTAssertEqual(bridge.moves.map(\.spaceID), [11])
         XCTAssertTrue(log.all.contains { $0.contains("space-merge") && $0.contains("snapshotIndex=3 mergedTo=1") },
-                      "应记 space-merge 行，实际：\(log.all)")
+                      "Expected space-merge record, actual: \(log.all)")
     }
 
     func testLiveWindowInFullscreenSpaceIsSkippedWithoutBridgeOrGeometry() throws {
-        // 快照记普通窗（A#1），实况窗却在全屏 Space：桥接对它 no-op、几何写无效 → 整项 skip
+        // A saved ordinary window currently in fullscreen is wholly skipped because bridge/geometry writes cannot move it.
         let snapshot = Snapshot(
             capturedAt: Date(),
             topology: [World.topologyEntry(uuid: "A-uuid", name: "A", orientation: 0, x: 0, y: 0, w: 1000, h: 1000)],
@@ -92,17 +91,17 @@ extension RestorePipelineTests {
 
         let report = try engine.restore(snapshot: snapshot)
 
-        XCTAssertTrue(bridge.moves.isEmpty, "实况全屏窗不得桥接")
-        XCTAssertTrue(geometry.calls.isEmpty, "实况全屏窗不得写几何")
+        XCTAssertTrue(bridge.moves.isEmpty, "Do not bridge live fullscreen windows")
+        XCTAssertTrue(geometry.calls.isEmpty, "Do not position live fullscreen windows")
         XCTAssertEqual(report.skipCount, 1)
         XCTAssertEqual(report.okCount, 0)
         XCTAssertEqual(report.failCount, 0)
         XCTAssertTrue(log.all.contains { $0.contains("wid=101") && $0.contains("reason=live-fullscreen") },
-                      "应记 skip 行 reason=live-fullscreen，实际：\(log.all)")
+                      "Expected live-fullscreen skip, actual: \(log.all)")
     }
 
     func testBridgeNoOpSkipsRestOfRoundButNextRoundBridgesAgain() throws {
-        // 两窗都在 B#1、快照在 A#1：第 1 次桥接 no-op → 本轮第 2 窗不再碰桥；下一轮桥接重新可用
+        // A first-move no-op skips later L2 work in this round; the next round retries bridging.
         let snapshot = Snapshot(
             capturedAt: Date(),
             topology: [
@@ -133,15 +132,15 @@ extension RestorePipelineTests {
             rotationProvider: World.rotationProvider([1: 0, 2: 0]), log: LogSpy())
 
         try engine.restore(snapshot: snapshot)
-        XCTAssertEqual(bridge.moves.count, 1, "本轮 no-op 后余项快速跳过")
+        XCTAssertEqual(bridge.moves.count, 1, "Skip remaining bridging after this round's no-op")
 
         bridge.moveReturnsFalse = false
         try engine.restore(snapshot: snapshot)
-        XCTAssertEqual(bridge.moves.count, 3, "新一轮两窗都重新桥接")
+        XCTAssertEqual(bridge.moves.count, 3, "Retry both windows in a new round")
     }
 
     func testFullscreenPreMoveLandsOnUserDesktopNotAnotherAppsFullscreenSpace() throws {
-        // L3 预移位：B 屏实况 [其他应用全屏 #1, 桌面 #2] → 落位桌面 #2（id7），不落到别人的全屏 Space
+        // L3 prepositioning chooses B's desktop, not another app's fullscreen Space.
         let world = makeFullscreenWorld()
         world.bridge.entries = [World.entry("A-uuid", index: 1, id: 5),
                                 World.entry("B-uuid", index: 1, id: 6, kind: SpaceKind.fullscreen),
