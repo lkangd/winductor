@@ -2,7 +2,7 @@ ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 APP := $(ROOT)/build/Winductor.app
 BIN := $(APP)/Contents/MacOS/Winductor
 LOG := $(HOME)/Library/Application Support/Winductor/logs/app.log
-# 实测常用的 app.log 关键行（make log FILTER=... 覆盖）
+# Common app.log events observed in practice (override with make log FILTER=...)
 FILTER ?= aftershock|debounce-extend|deferred-consume|deferred wid|give-up|topology-changed-while|perf|done ok
 N ?= 50
 
@@ -12,23 +12,23 @@ help:
 	@echo "Targets:"
 	@echo "  make build          swift build"
 	@echo "  make test           swift test"
-	@echo "  make test-tsan      swift test --sanitize=thread（并发改动必跑）"
-	@echo "  make check          Scripts/check.sh（pre-commit 同款门禁，不代表 UI 验收）"
-	@echo "  make check-ui       单测 + 真 SDK/1x/2x UI 分层报告；先准备 app，不启动产品"
-	@echo "  make test-tooling   通用验收/审查脚本回归（Python 3.12+）"
-	@echo "  make test-pi-guardrails  Pi agent 专用扩展回归（先 npm ci --prefix .pi/extensions/codemode-guardrails）"
-	@echo "  make app            Scripts/make-app.sh（release 构建 + 组装 + 签名：Developer ID，没有则用自签 Winductor Dev）"
-	@echo "  make dmg            通用二进制 .app + 未公证 DMG（本地分发，对方首次打开需手动放行）"
-	@echo "  make release        Scripts/release.sh（通用二进制 + 公证 + DMG + tag + GitHub Release；先改 VERSION 并提交）"
-	@echo "  make setup-dist     Scripts/setup-distribution.sh（一次性：证书、公证凭据、GitHub 仓库、重新授权）"
-	@echo "  make relaunch       test + app，结束旧实例并打开新 app，核对启动晚于构建"
-	@echo "  make displays       当前显示器数（DebugCLI list-spaces）"
-	@echo "  make spaces         DebugCLI list-spaces 全量输出"
-	@echo "  make debug ARGS=... DebugCLI 透传（list-presets / snapshot-now / restore / simulate-restore / undo / probe ...；ARGS=help 列用法）"
-	@echo "  make log            app.log 关键行 tail -$(N)（FILTER=正则 N=行数 覆盖）"
-	@echo "  make log-follow     tail -f app.log 并按 FILTER 过滤"
-	@echo "  make hooks          启用 .githooks（core.hooksPath）"
-	@echo "  make issue NN=12 STATUS=claimed  改票 Status 行（Scripts/issue-status）"
+	@echo "  make test-tsan      swift test --sanitize=thread (required for concurrency changes)"
+	@echo "  make check          Scripts/check.sh (same gate as pre-commit; not UI acceptance)"
+	@echo "  make check-ui       Unit + real SDK/1x/2x UI reports; prepare app first; does not launch product"
+	@echo "  make test-tooling   Agent-neutral acceptance/review regressions (Python 3.12+)"
+	@echo "  make test-pi-guardrails  Pi-only extension regressions (first: npm ci --prefix .pi/extensions/codemode-guardrails)"
+	@echo "  make app            Scripts/make-app.sh (release build + bundle + sign: Developer ID, or self-signed Winductor Dev)"
+	@echo "  make dmg            Universal .app + unnotarized DMG (local distribution; recipient must allow first launch)"
+	@echo "  make release        Scripts/release.sh (universal build + notarize + DMG + tag + GitHub Release; update VERSION and commit first)"
+	@echo "  make setup-dist     Scripts/setup-distribution.sh (one-time: certificate, notary credentials, GitHub repo, reauthorize)"
+	@echo "  make relaunch       test + app, stop old instance, open new app, verify launch follows build"
+	@echo "  make displays       Current display count (DebugCLI list-spaces)"
+	@echo "  make spaces         Full DebugCLI list-spaces output"
+	@echo "  make debug ARGS=... Pass through to DebugCLI (list-presets / snapshot-now / restore / simulate-restore / undo / probe ...; ARGS=help for usage)"
+	@echo "  make log            Key app.log events, tail -$(N) (override FILTER=regex N=line-count)"
+	@echo "  make log-follow     tail -f app.log, filtered by FILTER"
+	@echo "  make hooks          Enable .githooks (core.hooksPath)"
+	@echo "  make issue NN=12 STATUS=claimed  Update ticket Status line (Scripts/issue-status)"
 
 build:
 	swift build --package-path "$(ROOT)"
@@ -72,8 +72,8 @@ relaunch: test
 	sleep 2
 	open "$(APP)"
 	@sleep 2
-	@echo "构建：$$(stat -f %Sm "$(BIN)")"
-	@echo "启动：$$(ps -o lstart= -p $$(pgrep -x Winductor))"
+	@echo "Built: $$(stat -f %Sm "$(BIN)")"
+	@echo "Started: $$(ps -o lstart= -p $$(pgrep -x Winductor))"
 
 displays:
 	@cd "$(ROOT)" && swift run -q DebugCLI list-spaces 2>/dev/null | grep -c '^display'
@@ -94,5 +94,5 @@ hooks:
 	git -C "$(ROOT)" config core.hooksPath .githooks
 
 issue:
-	@test -n "$(NN)" -a -n "$(STATUS)" || { echo "需要 NN=<票号或路径> STATUS=<状态>"; exit 1; }
+	@test -n "$(NN)" -a -n "$(STATUS)" || { echo "Requires NN=<ticket-number-or-path> STATUS=<status>"; exit 1; }
 	cd "$(ROOT)" && bash Scripts/issue-status "$(NN)" "$(STATUS)"
