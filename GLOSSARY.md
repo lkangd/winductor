@@ -1,83 +1,91 @@
 # Winductor
 
-Winductor 是一个纯自用的 macOS 菜单栏工具：为任意数量、任意排列的屏幕组合手动保存窗口布局预设，屏幕组合变化时按预设把每个桌面上的应用窗口恢复到原位。
+Winductor is a macOS menu bar tool for personal use: manually save window layout presets for any number and arrangement of displays, then restore application windows on each desktop when the display arrangement changes.
 
 ## Language
 
-**屏幕（Display）**：
-一块物理显示器，以其稳定 UUID 识别。
-_Avoid_: 监视器
+English terms below are canonical domain terms. The Simplified Chinese and Traditional Chinese equivalents constrain UI translations; Traditional Chinese uses Taiwanese software terminology. “Space” appears as “Desktop” in the UI, and “Topology” as “Display Arrangement”.
 
-**桌面（Space）**：
-macOS 虚拟桌面；每块屏幕持有自己的一组 Space，其中含全屏应用专属 Space。
-_Avoid_: 工作区、虚拟桌面（混用时）
+**Display** (Simplified Chinese: 屏幕; Traditional Chinese: 螢幕):
+A physical display identified by its stable UUID.
+_Avoid_: Monitor (监视器 / 監視器).
 
-**全屏应用（Fullscreen App）**：
-以全屏模式独占某块屏幕上一个专属 Space 的应用。
+**Space** (Simplified Chinese: 桌面; Traditional Chinese: 桌面):
+A macOS virtual desktop; each display has its own set of Spaces, including dedicated Spaces for fullscreen apps.
+_Avoid_: Workspace; using “virtual desktop” interchangeably with other concepts.
 
-**布局（Layout）**：
-某一时刻的完整安排：每块屏幕上有哪些 Space、每个 Space 上有哪些应用窗口及其几何（位置+尺寸）、哪些应用处于全屏。
+**Fullscreen App** (Simplified Chinese: 全屏应用; Traditional Chinese: 全螢幕 App):
+An application that occupies a dedicated Space on a display in fullscreen mode.
 
-**快照（Snapshot）**：
-布局在某一时刻的持久化记录。
+**Layout** (Simplified Chinese: 布局; Traditional Chinese: 佈局):
+The complete arrangement at a moment in time: the Spaces on each display, the application windows and their geometry (position and size) in each Space, and which applications are fullscreen.
 
-**拓扑（Topology）**：
-一组屏幕的身份：屏幕 UUID 集合 + 各屏相对排列 + 旋转方向；不含分辨率。任一要素不同即为另一拓扑。界面上称「屏幕排列」。
-_Avoid_: 基底、屏幕配置（易与按分辨率组合识别配置的同类工具混淆）
+**Snapshot** (Simplified Chinese: 快照; Traditional Chinese: 快照):
+A persistent record of a layout at a particular moment.
 
-**预设（Preset）**：
-用户手动保存、挂在某个拓扑下的具名快照；一个拓扑可有多个预设，只能用于与其拓扑完全相同的时刻。
-_Avoid_: 现势快照、自动快照、方案
+**Topology** (Simplified Chinese: 拓扑; Traditional Chinese: 拓撲):
+The identity of a display group: its set of display UUIDs, relative arrangement, and each display's rotation, excluding resolution; changing any identity element produces a different topology.
+_UI label_: Display Arrangement / 屏幕排列 / 螢幕排列.
+_Avoid_: Base; display configuration (which can be confused with tools that identify configurations by combinations of resolutions).
 
-**自动预设（Auto Preset）**：
-被标为自动的预设，每个拓扑至多一个；拓扑变化后命中它即直接恢复，不经确认。界面上即勾选了「自动恢复」的预设。
-_Avoid_: 默认预设
+**Preset** (Simplified Chinese: 预设; Traditional Chinese: 預設組合):
+A named snapshot manually saved by the user under a topology; a topology can have multiple presets, usable only when the current topology matches exactly.
+_Avoid_: Current snapshot, automatic snapshot, scheme.
 
-**恢复提示（Restore Prompt）**：
-拓扑变化后命中预设但无自动预设时，从菜单栏图标弹出、待用户选定预设并确认的提示。
-_Avoid_: 恢复通知、弹窗
+**Auto Preset** (Simplified Chinese: 自动预设; Traditional Chinese: 自動預設組合):
+A preset marked for automatic restoration, with at most one per topology; matching it after a topology change restores it without confirmation.
+_UI label_: A preset with Auto Restore / 自动恢复 / 自動還原 enabled.
+_Avoid_: Default preset.
 
-**主窗口（Main Window）**：
-查看与管理预设、设置应用的统一窗口，由菜单「管理预设…」与「设置」进入，分别定位当前排列与通用页；侧栏列出「当前排列」（当前拓扑）与「其他排列」，每个拓扑一页，另有「通用」「关于」两页。
-_Avoid_: 管理窗口、预设管理窗口、设置窗口
+**Restore Prompt** (Simplified Chinese: 恢复提示; Traditional Chinese: 還原提示):
+A prompt anchored to the menu bar icon when a topology change matches presets but no auto preset, awaiting the user's preset selection and confirmation.
+_Avoid_: Restore notification, popup.
 
-**屏归属（Display Ownership）**：
-窗口所在屏幕的判定：以窗口所属 Space 的屏幕为准；无 Space 归属时取 frame 交集最大的屏幕，完全在屏外时取中心最近者。快照、恢复、验证器共用这一口径。
-_Avoid_: 中心点归属、frame 归属
+**Main Window** (Simplified Chinese: 主窗口; Traditional Chinese: 主視窗):
+The unified window for viewing and managing presets and application settings; Manage Presets… opens the current arrangement, while Settings opens General.
+Its sidebar contains Current Arrangement (the current topology), Other Arrangements, one page per topology, and the General and About pages.
+_UI labels_: Manage Presets… / 管理预设… / 管理預設組合…; Settings / 设置 / 設定; Current Arrangement / 当前排列 / 目前排列; Other Arrangements / 其他排列 / 其他排列; General / 通用 / 一般; About / 关于 / 關於.
+_Avoid_: Management window, preset management window, settings window.
 
-**恢复（Restore）**：
-依据快照，把窗口与全屏应用放回它们原本的屏幕、桌面与几何。
+**Display Ownership** (Simplified Chinese: 屏归属; Traditional Chinese: 螢幕歸屬):
+The display to which a window belongs: the display of its Space, or, without Space membership, the display with the largest overlap with its frame; a wholly offscreen window belongs to the display whose center is closest.
+Snapshots, restoration, and the verifier share this definition.
+_Avoid_: Center-point ownership, frame ownership.
 
-**降级阶梯（Degradation Ladder）**：
-恢复能力的四层：窗口几何与屏幕归属 → Space 归属 → 全屏状态 → 最小化窗口的 Space 归属。某层不可用只降该层，其余层照常恢复。
+**Restore** (Simplified Chinese: 恢复; Traditional Chinese: 還原):
+Returning windows and fullscreen apps to their original displays, Spaces, and geometry according to a snapshot.
 
-**保守匹配（Conservative Match）**：
-恢复只作用于能与快照条目匹配上的窗口；匹配不上、应用未运行或快照之外的窗口一律不动，不猜、不启动。
+**Degradation Ladder** (Simplified Chinese: 降级阶梯; Traditional Chinese: 降級階梯):
+The four levels of restoration capability: window geometry and display ownership → Space membership → fullscreen state → Space membership of minimized windows.
+An unavailable level degrades only that level; all other levels restore normally.
 
-**兄弟序（Sibling Order）**：
-同一应用内同标题多窗口的确定性排序序号（先按纵向、后按横向位置），快照与存活窗口凭它对位。
-_Avoid_: 窗口序号、Z 序
+**Conservative Match** (Simplified Chinese: 保守匹配; Traditional Chinese: 保守比對):
+Restoration affects only windows that match snapshot entries; unmatched windows, applications that are not running, and windows outside the snapshot remain untouched, without guessing or launching applications.
 
-**几何兜底（Geometry Fallback）**：
-标题失配后的二级匹配：仅在同应用内、目标窗口未被占用时，按比例几何最近邻配对。
-_Avoid_: 模糊匹配、猜测匹配
+**Sibling Order** (Simplified Chinese: 兄弟序; Traditional Chinese: 同級順序):
+The deterministic order of same-title windows within one application, sorted first by vertical and then horizontal position, used to pair snapshot windows with live windows.
+_Avoid_: Window index, Z-order.
 
-**回滚快照（Undo Snapshot）**：
-动手恢复前对当下状态所拍的快照，用于单层撤销上次恢复。
-_Avoid_: 撤销点、备份
+**Geometry Fallback** (Simplified Chinese: 几何兜底; Traditional Chinese: 幾何後備比對):
+Secondary matching after a title mismatch: pair windows by nearest proportional geometry, only within the same application and only when the target window has not already been matched.
+_Avoid_: Fuzzy matching, guessed matching.
 
-**两段式撤销（Two-stage Undo）**：
-撤销含全屏应用的恢复时分两段：第一段跳过全屏应用并提示，用户在对应屏幕手动退出全屏后，再次撤销补完几何回滚。
-_Avoid_: 单段撤销、强制引导
+**Undo Snapshot** (Simplified Chinese: 回滚快照; Traditional Chinese: 復原快照):
+A snapshot of the current state taken immediately before restoration, supporting one level of undo for the last restore.
+_Avoid_: Undo point, backup.
 
-**一次性恢复（One-shot Restore）**：
-恢复是单轮写入：放完即停，此后不再触碰任何窗口，直到下一次触发。
-_Avoid_: 持续纠偏
+**Two-stage Undo** (Simplified Chinese: 两段式撤销; Traditional Chinese: 兩階段復原):
+Undoing a restore involving fullscreen apps in two stages: first skip fullscreen apps and prompt the user, then complete the geometry rollback on a second undo after the user manually exits fullscreen on the affected displays.
+_Avoid_: Single-stage undo, forced guidance.
 
-**未就绪（Not Ready）**：
-辅助功能与屏幕录制授权未齐备时应用的静默状态：只做轮询、不落盘快照、不触发恢复，菜单栏图标以「!」徽记明示该状态。
-_Avoid_: 未授权、降级模式
+**One-shot Restore** (Simplified Chinese: 一次性恢复; Traditional Chinese: 單次還原):
+A single round of restoration that stops once windows are placed and leaves every window untouched until the next trigger.
+_Avoid_: Continuous correction.
 
-**验证器（Verifier）**：
-独立于应用运行的检查工具：以最近一次恢复所用的预设（或指定预设）为基准，对照实时窗口/Space 状态，逐条输出验收判定（通过/失败/预期跳过）。
-_Avoid_: 测试脚本、自动核验
+**Not Ready** (Simplified Chinese: 未就绪; Traditional Chinese: 尚未就緒):
+The application's quiet state while Accessibility and Screen Recording permissions are incomplete: it only polls, saves no snapshots, triggers no restores, and displays an “!” badge on the menu bar icon.
+_Avoid_: Unauthorized, degraded mode.
+
+**Verifier** (Simplified Chinese: 验证器; Traditional Chinese: 驗證器):
+An inspection tool that runs independently of the application and compares live window/Space state with the preset used for the latest restore (or a specified preset), reporting an acceptance verdict for each entry: pass, fail, or expected skip.
+_Avoid_: Test script, automatic verification.
