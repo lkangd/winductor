@@ -505,6 +505,53 @@ extension RestorePipelineTests {
 // MARK: L3 全屏最后（票 15，A17）— 快照 fullscreen Space（kind=fullscreen 携带 bundleID）恢复
 
 extension RestorePipelineTests {
+    func testFullscreenWriteAcceptedWithoutFullscreenSpaceMustNotReportSuccess() throws {
+        // Notion 插回外屏：AX 写成功，但实际仍是普通桌面窗口。
+        // 只接受写入，不创建全屏 Space，复现这次日志里的假成功。
+        let world = makeFullscreenWorld()
+        world.fs.createsSpace = false
+        let report = try world.engine.restore(snapshot: world.snapshot)
+
+        XCTAssertEqual(report.failCount, 1, "没有进入目标屏的全屏 Space 必须报告失败")
+        XCTAssertFalse(world.log.all.contains {
+            $0.contains("app=com.t.fs") && $0.contains("action=fullscreen") && $0.contains("result=ok")
+        })
+    }
+
+    func testFullscreenStagesWindowFrameOnTargetBeforeEnteringFullscreen() throws {
+        let world = makeFullscreenWorld()
+        world.fs.onSet = {
+            let placement = world.geometry.calls.first { $0.windowID == 202 }
+            XCTAssertNotNil(placement, "桥接只改变 Space；进入全屏前还须把坐标移到目标屏")
+            if let placement {
+                XCTAssertTrue(World.displays()[1].bounds.contains(CGRect(origin: placement.position, size: placement.size)))
+            }
+        }
+        let report = try world.engine.restore(snapshot: world.snapshot)
+        XCTAssertEqual(report.failCount, 0)
+        XCTAssertEqual(world.geometry.calls.filter { $0.windowID == 202 }.count, 1, "全屏后不再写几何")
+    }
+
+    func testFullscreenOnWrongDisplayAfterWriteIsFailure() throws {
+        let world = makeFullscreenWorld()
+        world.fs.onSet = { world.bridge.byWindow[202] = 5 }
+        let report = try world.engine.restore(snapshot: world.snapshot)
+        XCTAssertEqual(report.failCount, 1)
+        XCTAssertTrue(world.log.all.contains {
+            $0.contains("reason=fullscreen-readback-mismatch") && $0.contains("disp=A-uuid")
+        })
+    }
+
+    func testFullscreenPlacementFailureDoesNotEnterFullscreen() throws {
+        let world = makeFullscreenWorld()
+        world.geometry.error = AXFacadeError.elementInvalid
+        _ = try world.engine.restore(snapshot: world.snapshot)
+        XCTAssertTrue(world.fs.calls.isEmpty, "未完成坐标落位时不得在错误屏上请求全屏")
+        XCTAssertTrue(world.log.all.contains {
+            $0.contains("app=com.t.fs") && $0.contains("action=fullscreen") && $0.contains("result=fail")
+        })
+    }
+
     /// A17 场景：双屏。快照 = A#1 user + B#1 user + B#2 fullscreen(com.t.fs)；
     /// 实况 = 101(com.t.a Doc，被折腾到 B#1) + 202(com.t.fs Full，全屏应用窗现落在 A 整屏)。
     /// 全屏应用不进 snapshot.windows（schema §7.3），由 fullscreen Space 携带 bundleID 表示。
@@ -544,7 +591,7 @@ extension RestorePipelineTests {
             entries: [World.entry("A-uuid", index: 1, id: 5), World.entry("B-uuid", index: 1, id: 6)],
             byWindow: byWindow)
         let geometry = FakeGeometry()
-        let fs = FakeFullScreen()
+        let fs = FakeFullScreen(bridge: bridge)
         let log = LogSpy()
         let engine = RestoreEngine(
             store: PresetStore(directory: try! makeTempDir()),
@@ -556,7 +603,7 @@ extension RestorePipelineTests {
         return (snapshot, bridge, geometry, fs, log, engine)
     }
 
-    func testFullscreenAppRestoredLastOntoSnapshotDisplayAndGeometryUntouched() throws {
+    func testFullscreenAppRestoredLastOntoSnapshotDisplayAndGeometryOnlyBeforeFullscreen() throws {
         // A17：全屏应用恢复至快照屏 type=4 Space，且发生在该屏其余落位之后；全屏窗几何不再触碰
         let world = makeFullscreenWorld()
         let report = try world.engine.restore(snapshot: world.snapshot)
@@ -565,8 +612,8 @@ extension RestorePipelineTests {
         XCTAssertEqual(world.bridge.moves.map(\.wids), [[101], [202]], "L2 常规窗在前，L3 预移位在后")
         XCTAssertEqual(world.bridge.moves.map(\.spaceID), [5, 6])
 
-        // 全屏窗几何不触碰（票面验收：全屏恢复后窗口几何不再被触碰）
-        XCTAssertEqual(world.geometry.calls.map(\.windowID), [101], "几何只动常规窗")
+        // 202 还是普通窗时落位；进入全屏后几何不再触碰。
+        XCTAssertEqual(world.geometry.calls.map(\.windowID), [101, 202])
 
         // AXFullScreen=true 恰一次、对 202（进入后台可完成，§5.2/§8.6）
         XCTAssertEqual(world.fs.calls.map(\.windowID), [202])
@@ -593,6 +640,7 @@ extension RestorePipelineTests {
         _ = try world.engine.restore(snapshot: world.snapshot)
 
         XCTAssertEqual(world.bridge.moves.map(\.wids), [[101]], "202 已在目标屏，不得预移位")
+        XCTAssertTrue(world.geometry.calls.contains { $0.windowID == 202 }, "Space 已到目标屏但 frame 仍在原屏也须落位")
         XCTAssertEqual(world.fs.calls.map(\.windowID), [202])
     }
 }
@@ -810,7 +858,7 @@ extension RestorePipelineTests {
             World.entry("B-uuid", index: 2, id: 8),
         ], byWindow: [101: 6, 202: 5, 301: 5])
         let geometry = FakeGeometry()
-        let fs = FakeFullScreen()
+        let fs = FakeFullScreen(bridge: bridge)
         let mini = FakeMinimize()
         let log = LogSpy()
         let engine = RestoreEngine(
@@ -841,7 +889,7 @@ extension RestorePipelineTests {
 
         // 其余层照常：101 L2+L1、202 L3 全屏
         XCTAssertEqual(world.bridge.moves.map(\.wids), [[101], [202]])
-        XCTAssertEqual(world.geometry.calls.map(\.windowID), [101])
+        XCTAssertEqual(world.geometry.calls.map(\.windowID), [101, 202])
         XCTAssertEqual(world.fs.calls.map(\.windowID), [202])
 
         XCTAssertEqual(report.okCount, 2, "101 常规 + L3 全屏")

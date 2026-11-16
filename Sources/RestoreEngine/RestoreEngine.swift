@@ -10,7 +10,7 @@ import SpaceAdapter
 // 管线（§6.8 顺序铁律）：保守匹配 → 回滚快照（动手前）→ 逐窗口桥接 Space 移动（L2，屏+Space 一步到位）
 //   → AX 几何摆位（L1，比例坐标 × 所属屏 CGDisplayBounds，旋转变化按轴向互换 best-effort）
 //   → 全屏最后（L3：目标屏就位 → AXFullScreen=true → 等动画 §10.3）→ 最小化窗口恢复（L4，§6.5）。
-// 全屏应用不进 windows 条目（schema §7.3），由快照 fullscreen Space 携带 bundleID 表示；全屏窗几何不触碰。
+// 全屏应用不进 windows 条目（schema §7.3），由快照 fullscreen Space 携带 bundleID 表示；进入全屏后不再写几何。
 // 降级阶梯（§6.1）：L3/L4 各自经 SpaceLayer 探针逐层判定，某层不可用只降该层，其余照常。
 // 保守匹配（spec §6.4）：Core.ConservativeMatcher（verify 共用同一份，08 #1）；
 //   未运行应用不启动、快照外窗口/应用不动、粘性窗与无归属辅助窗不入恢复集合（spec §5.3）。
@@ -119,6 +119,8 @@ public struct LiveRestoreWindow: Equatable, Sendable {
     public let spaceID: Int64
     /// 所属屏归一比例坐标（spec §7.2）
     public let x: Double, y: Double, w: Double, h: Double
+    /// 原始全局坐标；Space 移屏后可能仍在原屏，不能用已裁剪的归一比例反推。
+    public let bounds: CGRect
     public let minimized: Bool
     /// 是否在可见 Space（后台窗 AX 不可见，几何写会 elementInvalid → 走延迟几何）
     public let isOnscreen: Bool
@@ -775,7 +777,7 @@ public final class RestoreEngine: @unchecked Sendable {
 
     // MARK: - Pass L3：全屏最后（票 15，spec §6.8 后半 + §5.1 指定屏全屏 + §5.2 进入后台可完成）
 
-    /// 快照 fullscreen Space 逐条恢复：找该应用实况窗 → 目标屏就位（桥接预移位）→ AXFullScreen=true → 等动画。
+    /// 快照 fullscreen Space 逐条恢复：找实况窗 → 桥接 + 坐标落位 → AXFullScreen=true → 等动画并回读 Space。
     /// 全屏 Space(type=4) 由 AXFullScreen 在目标屏后台新建（验收 A17）；进入后台即可完成，不要求该 Space 可见
     /// （§5.2/§8.6：程序化不可达的「后台退出全屏」只咬撤销，票 16 两段式）。
     private func restoreFullscreenSpaces(snapshot: Snapshot, live: [LiveRestoreWindow],
@@ -794,7 +796,7 @@ public final class RestoreEngine: @unchecked Sendable {
                 skipped += 1
                 continue
             }
-            guard displays.contains(where: { $0.uuid == space.displayUUID }) else {
+            guard let targetDisplay = displays.first(where: { $0.uuid == space.displayUUID }) else {
                 log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.fullscreen, wid: 0, app: appID,
                     action: .fullscreen, target: target, before: "-", after: "-", result: .skip,
                     reason: "target-display-absent"))
@@ -873,10 +875,24 @@ public final class RestoreEngine: @unchecked Sendable {
             }
 
             do {
+                // 桥接只保证 Space 归属，跨屏后 AX frame 可能仍在原屏（Notion 实测）。
+                // 此时直接全屏会回弹原屏且 AX 写仍返回成功；只在进入全屏前补坐标落位。
+                try placeBeforeFullscreen(lw, targetDisplay: targetDisplay)
                 try fullscreen.setFullScreen(windowID: wid, true)
                 if fullscreenSettleSeconds > 0 { Thread.sleep(forTimeInterval: fullscreenSettleSeconds) }
+                let byWindow = try spaces.spaceIDsByWindowID()
+                let actual = try spaces.managedSpaces().first { $0.spaceID == byWindow[wid] }
+                let after = "fullscreen=\(actual?.kind == SpaceKind.fullscreen) "
+                    + "disp=\(actual?.displayUUID ?? "?") space=\(byWindow[wid].map(String.init) ?? "?")"
+                guard actual?.kind == SpaceKind.fullscreen, actual?.displayUUID == space.displayUUID else {
+                    log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.fullscreen, wid: wid, app: appID,
+                        action: .fullscreen, target: target, before: before, after: after, result: .fail,
+                        reason: "fullscreen-readback-mismatch"))
+                    failed += 1
+                    continue
+                }
                 log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.fullscreen, wid: wid, app: appID,
-                    action: .fullscreen, target: target, before: before, after: "fullscreen=true", result: .ok))
+                    action: .fullscreen, target: target, before: before, after: after, result: .ok))
                 ok += 1
             } catch {
                 failed += 1
@@ -885,6 +901,21 @@ public final class RestoreEngine: @unchecked Sendable {
                 logDetail(wid: wid, app: appID, action: .fullscreen, error: error)
             }
         }
+    }
+
+    /// 全屏前的临时普通窗口必须完全落在目标屏；不写入快照，也不加入延迟几何队列。
+    /// 使用实况尺寸，过大则缩至目标屏的 80%，居中以适应竖屏、负坐标和不同尺寸的屏。
+    private func placeBeforeFullscreen(_ window: LiveRestoreWindow, targetDisplay: Displays.Info) throws {
+        let frame = window.bounds
+        let bounds = targetDisplay.bounds
+        guard !bounds.contains(frame) else { return }
+        let size = CGSize(width: min(frame.width, bounds.width * 0.8),
+                          height: min(frame.height, bounds.height * 0.8))
+        let position = CGPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2)
+        // 同步完成后才能进入全屏；不能把可能晚到的几何写留在后台。
+        try geometry.apply(windowID: window.cgWindowID, position: position, size: size)
+        // AX 写返回不等于应用已处理完移屏；立即全屏会被 Notion 忽略。
+        if postBridgeSettleSeconds > 0 { Thread.sleep(forTimeInterval: postBridgeSettleSeconds) }
     }
 
     /// L3 目标屏桥接预移位；返回 false = 该条目已处理完（skip/fail 已记）
@@ -1097,6 +1128,7 @@ public final class RestoreEngine: @unchecked Sendable {
                 cgWindowID: sample.windowID, bundleID: sample.bundleID, title: sample.title ?? "",
                 displayUUID: lw.display.uuid ?? "", spaceID: spaceID,
                 x: lw.x, y: lw.y, w: lw.w, h: lw.h,
+                bounds: sample.bounds,
                 minimized: member.minimized,
                 isOnscreen: sample.isOnscreen)
         }

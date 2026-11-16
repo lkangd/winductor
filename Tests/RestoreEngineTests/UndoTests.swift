@@ -82,7 +82,8 @@ final class UndoPipelineTests: XCTestCase {
     }
 
     func makeEngine(_ world: UndoWorld, samples: [CGWindowSample]? = nil) -> RestoreEngine {
-        RestoreEngine(
+        world.fullscreen.bridge = world.bridge
+        return RestoreEngine(
             store: world.store,
             spaces: world.bridge,
             enumerator: MutableEnumerator(samples ?? world.initialSamples),
@@ -396,7 +397,7 @@ final class UndoPipelineTests: XCTestCase {
         let bridge = FakeBridge(
             entries: [World.entry("A-uuid", index: 1, id: 5), World.entry("B-uuid", index: 1, id: 6)],
             byWindow: [401: 5, 202: 5])
-        let geometry = FakeGeometry(), fullscreen = FakeFullScreen(), log = LogSpy()
+        let geometry = FakeGeometry(), fullscreen = FakeFullScreen(bridge: bridge), log = LogSpy()
         let store = PresetStore(directory: try! makeTempDir())
         func make(samples: [CGWindowSample]) -> RestoreEngine {
             RestoreEngine(store: store, spaces: bridge, enumerator: MutableEnumerator(samples),
@@ -485,9 +486,11 @@ final class UndoPipelineTests: XCTestCase {
         XCTAssertEqual(secondMoves.flatMap(\.wids), [101, 202, 301],
                        "第二段补完：常规窗幂等回滚 + 301 预移位回 A 屏")
         XCTAssertEqual(secondMoves.last?.spaceID, 5, "301 预移位落点 = U 目标屏既有 Space A#1")
-        XCTAssertEqual(world.bridge.byWindow[301], 5, "预移位已生效")
+        let restoredSpace = world.bridge.entries.first { $0.spaceID == world.bridge.byWindow[301] }
+        XCTAssertEqual(restoredSpace?.displayUUID, "A-uuid")
+        XCTAssertEqual(restoredSpace?.kind, SpaceKind.fullscreen, "预移位后已创建目标屏全屏 Space")
 
-        // 无待办、无失败、不出两段式文案；全屏窗几何仍不触碰（全屏条目不走几何）
+        // 无待办、无失败、不出两段式文案；进入全屏后不再写几何
         XCTAssertEqual(second.fullscreenPendingCount, 0)
         XCTAssertNil(second.twoStageNotificationText)
         XCTAssertFalse(second.isTwoStageFirstPass)

@@ -8,6 +8,36 @@ import XCTest
 // 钉住三件事：fixture 解码默认值、三屏全匹配干跑走真实管线、部分拓扑按「目标屏缺失」计 skip。
 
 final class SimulationTests: XCTestCase {
+    func testFullscreenFromBuiltinToThirdPortraitDisplay() throws {
+        let fixture = SimulatedTopologyFixture(
+            displays: [
+                .init(uuid: "builtin", x: -1512, y: 0, w: 1512, h: 982),
+                .init(uuid: "middle", x: 0, y: 0, w: 1920, h: 1080),
+                .init(uuid: "portrait", x: 1920, y: -419, w: 1080, h: 1920, rotation: 90),
+            ],
+            spaces: [
+                .init(displayUUID: "builtin", spaceID: 110, index: 1, kind: 0),
+                .init(displayUUID: "middle", spaceID: 3, index: 1, kind: 0),
+                .init(displayUUID: "portrait", spaceID: 113, index: 1, kind: 0),
+            ],
+            windows: [.init(windowID: 134, pid: 100, bundleID: "notion.id", title: "Doc",
+                            x: -1416, y: 34, w: 1320, h: 860, onscreen: true, spaceID: 110)])
+        let snapshot = Snapshot(capturedAt: Date(), topology: [],
+                                spaces: [.init(displayUUID: "portrait", index: 2, kind: .fullscreen,
+                                               fullscreenAppBundleID: "notion.id")], windows: [])
+        let (report, actions) = try SimulatedRestore.run(snapshot: snapshot, fixture: fixture,
+                                                        log: nil, storeDirectory: makeTempDir())
+        XCTAssertEqual(report.okCount, 1)
+        XCTAssertEqual(report.failCount, 0)
+        XCTAssertEqual(actions.bridgeMoves.map(\.spaceID), [113])
+        let placement = try XCTUnwrap(actions.geometryWrites.first)
+        XCTAssertEqual(actions.geometryWrites.count, 1)
+        XCTAssertEqual(placement.windowID, 134)
+        XCTAssertTrue(CGRect(x: 1920, y: -419, width: 1080, height: 1920)
+            .contains(CGRect(origin: placement.position, size: placement.size)))
+        XCTAssertEqual(actions.fullscreenSets.map(\.windowID), [134])
+    }
+
     // MARK: - fixture 解码
 
     func testFixtureDecodeWithDefaults() throws {

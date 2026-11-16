@@ -166,11 +166,18 @@ final class SimulatedSeams: SpaceBridge, @unchecked Sendable {
     private let fixture: SimulatedTopologyFixture
     private let lock = NSLock()
     private(set) var actionLog = SimulatedActionLog()
+    private var spaceEntries: [SpaceEntry]
+    private var windowSpaces: [UInt32: Int64]
     /// 合成 displayID（fixture 下标 +1）→ frame/uuid/rotation，契约排序（先 x 后 y）只影响 Displays.Info 数组序
     private let displayByID: [CGDirectDisplayID: SimulatedTopologyFixture.Display]
 
     init(fixture: SimulatedTopologyFixture) {
         self.fixture = fixture
+        self.spaceEntries = fixture.spaces.map {
+            SpaceEntry(spaceID: $0.spaceID, displayUUID: $0.displayUUID, index: $0.index, kind: $0.kind)
+        }
+        self.windowSpaces = Dictionary(fixture.windows.map { ($0.windowID, $0.spaceID) },
+                                       uniquingKeysWith: { first, _ in first })
         var byID: [CGDirectDisplayID: SimulatedTopologyFixture.Display] = [:]
         for (i, d) in fixture.displays.enumerated() { byID[CGDirectDisplayID(i + 1)] = d }
         self.displayByID = byID
@@ -199,14 +206,13 @@ final class SimulatedSeams: SpaceBridge, @unchecked Sendable {
 
 extension SimulatedSeams: SpaceProviding {
     public func managedSpaces() throws -> [SpaceEntry] {
-        fixture.spaces.map { SpaceEntry(spaceID: $0.spaceID, displayUUID: $0.displayUUID,
-                                        index: $0.index, kind: $0.kind) }
+        lock.lock(); defer { lock.unlock() }
+        return spaceEntries
     }
 
     public func spaceIDsByWindowID() throws -> [UInt32: Int64] {
-        var out = [UInt32: Int64]()
-        for w in fixture.windows { out[w.windowID] = w.spaceID }
-        return out
+        lock.lock(); defer { lock.unlock() }
+        return windowSpaces
     }
 }
 
@@ -222,6 +228,8 @@ extension SimulatedSeams {
     @discardableResult
     public func moveWindowsToSpace(windowIDs wids: [UInt32], spaceID: Int64) throws -> Bool {
         append(\.bridgeMoves, [SimulatedBridgeMove(windowIDs: wids, spaceID: spaceID)])
+        lock.lock(); defer { lock.unlock() }
+        for wid in wids { windowSpaces[wid] = spaceID }
         return true
     }
 
@@ -263,6 +271,14 @@ extension SimulatedSeams: WindowGeometryWriting {
 extension SimulatedSeams: WindowFullScreenWriting {
     public func setFullScreen(windowID wid: UInt32, _ fullScreen: Bool) throws {
         append(\.fullscreenSets, [SimulatedToggleWrite(windowID: wid, value: fullScreen)])
+        lock.lock(); defer { lock.unlock() }
+        guard fullScreen,
+              let current = spaceEntries.first(where: { $0.spaceID == windowSpaces[wid] }) else { return }
+        let id = (spaceEntries.map(\.spaceID).max() ?? 0) + 1
+        let index = (spaceEntries.filter { $0.displayUUID == current.displayUUID }.map(\.index).max() ?? 0) + 1
+        spaceEntries.append(SpaceEntry(spaceID: id, displayUUID: current.displayUUID, index: index,
+                                       kind: SpaceKind.fullscreen))
+        windowSpaces[wid] = id
     }
 }
 

@@ -154,10 +154,23 @@ final class FakeEnumerator: WindowEnumerating, @unchecked Sendable {
 final class FakeFullScreen: WindowFullScreenWriting, @unchecked Sendable {
     private(set) var calls: [(windowID: UInt32, value: Bool)] = []
     var error: Error?
+    var bridge: FakeBridge?
+    var createsSpace = true
+    var onSet: (() -> Void)?
+
+    init(bridge: FakeBridge? = nil) { self.bridge = bridge }
 
     func setFullScreen(windowID wid: UInt32, _ fullScreen: Bool) throws {
         calls.append((wid, fullScreen))
         if let error { throw error }
+        onSet?()
+        if fullScreen, createsSpace, let bridge,
+           let current = bridge.entries.first(where: { $0.spaceID == bridge.byWindow[wid] }) {
+            let id = (bridge.entries.map(\.spaceID).max() ?? 0) + 1
+            let index = (bridge.entries.filter { $0.displayUUID == current.displayUUID }.map(\.index).max() ?? 0) + 1
+            bridge.entries.append(World.entry(current.displayUUID, index: index, id: id, kind: 4))
+            bridge.byWindow[wid] = id
+        }
     }
 }
 

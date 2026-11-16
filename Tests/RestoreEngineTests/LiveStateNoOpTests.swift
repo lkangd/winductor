@@ -25,6 +25,7 @@ extension RestorePipelineTests {
 
         XCTAssertTrue(world.fs.calls.isEmpty, "已在目标屏全屏：不写 AXFullScreen（后台窗 AX 不可见必 elementInvalid）")
         XCTAssertFalse(world.bridge.moves.flatMap(\.wids).contains(202), "不桥接全屏窗")
+        XCTAssertFalse(world.geometry.calls.contains { $0.windowID == 202 }, "已全屏的窗口不补几何")
         let l3 = try XCTUnwrap(world.log.all.first { $0.contains("[restore] L3") && $0.contains("wid=202") })
         XCTAssertTrue(l3.contains("result=ok") && l3.contains("before=fullscreen=true"), "实际：\(l3)")
         XCTAssertEqual(report.okCount, 2, "常规窗 101 + 全屏 Space 已就位")
