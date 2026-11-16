@@ -1,6 +1,8 @@
 """Agent-neutral tests; isolated Git fixtures never touch the user's index."""
 import importlib.util
 import json
+import os
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -19,6 +21,9 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.repo = Path(self.tmp.name) / "repo"
         self.repo.mkdir()
         self.out = Path(self.tmp.name) / "evidence"
+        # Hook-local repository/index variables must never escape into fixture Git.
+        self.git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
         self.git("init", "-q")
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "fixture@example.invalid")
@@ -32,7 +37,7 @@ class ReviewEvidenceTests(unittest.TestCase):
         (self.repo / "spec.md").write_text("Local spec\n")
 
     def git(self, *args):
-        return subprocess.check_output(["git", "-C", str(self.repo), *args], stderr=subprocess.PIPE).decode()
+        return subprocess.check_output(["git", "-C", str(self.repo), *args], env=self.git_env, stderr=subprocess.PIPE).decode()
 
     def test_fixed_range_and_local_context_are_distinct(self):
         (self.repo / "source.swift").write_text("uncommitted\n")
@@ -91,6 +96,40 @@ class ReviewEvidenceTests(unittest.TestCase):
         path.write_text(json.dumps(manifest))
         with self.assertRaisesRegex(ValueError, "escapes"):
             review.check(self.out)
+
+
+class HookEnvironmentTests(unittest.TestCase):
+    def test_fixture_suite_does_not_modify_the_invoking_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp) / "outer"
+            outer.mkdir()
+            clean = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            clean.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(outer), *args], env=clean, stderr=subprocess.PIPE)
+
+            git("init", "-q")
+            git("config", "user.name", "Outer Owner")
+            git("config", "user.email", "outer@example.invalid")
+            git("config", "core.hooksPath", os.devnull)
+            (outer / "outer.txt").write_text("outer repository\n")
+            git("add", ".")
+            git("commit", "-qm", "outer baseline")
+            protected = [outer / ".git" / name for name in ("HEAD", "index", "config")]
+            before = [path.read_bytes() for path in protected]
+            head = git("rev-parse", "HEAD")
+            hook = dict(clean, GIT_DIR=str(outer / ".git"), GIT_WORK_TREE=str(outer),
+                        GIT_INDEX_FILE=str(outer / ".git/index"))
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()),
+                 "ReviewEvidenceTests.test_fixed_range_and_local_context_are_distinct"],
+                cwd=outer, env=hook, capture_output=True, text=True,
+            )
+            self.assertEqual([path.read_bytes() for path in protected], before,
+                             "Fixture tests changed the invoking repository metadata")
+            self.assertEqual(git("rev-parse", "HEAD"), head)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -11,7 +12,14 @@ import tempfile
 
 
 def git(repo, *args):
-    return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE)
+    # Explicit --repo selects the repository, even when invoked from a Git hook.
+    # Ask Git for its repository-local variables so worktree/object/config overrides
+    # cannot redirect evidence to the hook's repository. Keep ordinary user config.
+    local_variables = subprocess.check_output(
+        ["git", "rev-parse", "--local-env-vars"], stderr=subprocess.PIPE,
+    ).decode().splitlines()
+    env = {key: value for key, value in os.environ.items() if key not in local_variables}
+    return subprocess.check_output(["git", "-C", str(repo), *args], env=env, stderr=subprocess.PIPE)
 
 
 def digest(path):
