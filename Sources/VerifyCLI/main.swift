@@ -1,9 +1,19 @@
+import Localization
 import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
 import Core
 import SpaceAdapter
+
+L10n.initialize()
+
+// This read-only probe also verifies resources in a relocated application bundle.
+if CommandLine.arguments.contains("--localization-check") {
+    print("\(L10n.current.language.rawValue): \(L10n.tr("title", table: "Language"))")
+    print(Localization.resources.bundleURL.path)
+    exit(0)
+}
 
 // VerifyCLI — 验证器（票 11 起步雏形，票 14 升级全量比对；基准口径见 display-presets spec §7）。
 // 用法：swift run VerifyCLI [--preset <名称> | --snapshot <file.json>]
@@ -153,6 +163,7 @@ private func loadSnapshotFile(_ path: String) -> Snapshot {
 func main() {
     let args = CommandLine.arguments.dropFirst()
     if args.contains("--help") || args.contains("-h") {
+        print(L10n.tr("verifyHelp", table: "Language"))
         print(usage)
         exit(0)
     }

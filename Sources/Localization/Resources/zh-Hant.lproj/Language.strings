@@ -1,0 +1,10 @@
+"title" = "語言";
+"system" = "跟隨系統";
+"en" = "英文";
+"zh-Hans" = "簡體中文";
+"zh-Hant" = "繁體中文";
+"restartHint" = "語言變更會在重新啟動 Winductor 後生效。";
+"restartRequired" = "請重新啟動 Winductor，以套用所選語言。";
+"accessibilityHint" = "選擇下次啟動 Winductor 時使用的語言。";
+"debugHelp" = "debug: 子命令";
+"verifyHelp" = "驗證器說明";
