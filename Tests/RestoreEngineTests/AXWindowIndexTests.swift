@@ -4,9 +4,7 @@ import Foundation
 @testable import RestoreEngine
 import XCTest
 
-// AXWindowIndexTests.swift — L1 AX 索引收窄（恢复提速）：
-// 只对目标窗的 CG owner pid 建索引（全量 app 遍历被无响应 helper 进程拖到 ~4.7s/轮，11-03 日志）；
-// 所属 app 已建索引却不在表内的窗 = 非 AX 窗口，L1 直接放弃（实测 L1 尾部 1.5s 全由它们构成）。
+// AX indexing regression: index only target owner PIDs. Known non-AX windows are skipped instead of spending the L1 timeout on impossible writes.
 final class AXWindowIndexTests: XCTestCase {
     private func cgInfo(_ wid: UInt32, pid: Int32) -> [String: Any] {
         [kCGWindowNumber as String: NSNumber(value: wid), kCGWindowOwnerPID as String: NSNumber(value: pid)]
@@ -27,7 +25,7 @@ final class AXWindowIndexTests: XCTestCase {
     }
 
     func testNotAXWindowsOnlyCountsWindowsOfSuccessfullyIndexedApps() {
-        // pid 100 已建索引：wid 11 不在表内 = 非 AX 窗；pid 200 AX 读失败（超时）：未知，不判定
+        // PID 100 was indexed, so absent window 11 is non-AX. PID 200 timed out, so its windows remain unknown.
         let missing = AXGeometryWriter.notAXWindows(
             owners: [10: 100, 11: 100, 20: 200], index: [10], indexedPIDs: [100])
         XCTAssertEqual(missing, [11])

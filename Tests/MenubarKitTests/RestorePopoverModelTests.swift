@@ -1,12 +1,39 @@
+import Localization
 import Core
 import RestoreEngine
 import XCTest
-@testable import Core  // 构造 PresetTopology / Preset（memberwise init 为 internal）
+@testable import Core  // Construct internal PresetTopology and Preset memberwise fixtures.
 @testable import MenubarKit
 
-// RestorePopoverModelTests — 恢复提示与自动恢复告知的视图模型（display-presets spec §6.2/§6.3）。
-// 接缝：RestorePromptContent.make / AutoRestoreNoticeContent.make（纯推导）与 RestorePopoverState（替换/收起规则）。
+// Pure prompt/notice content and presentation-state tests at make() and RestorePopoverState boundaries.
 final class RestorePopoverModelTests: XCTestCase {
+    func testPromptSummaryFollowsInjectedLanguageAndPreservesNames() throws {
+        let cases: [(Language, String)] = [(.english, "DELL: 2 apps · 2 windows"),
+            (.simplifiedChinese, "DELL：2 个应用 · 2 个窗口"), (.traditionalChinese, "DELL：2 個 App · 2 個視窗")]
+        for (language, summary) in cases {
+            let content = try XCTUnwrap(RestorePromptContent.make(
+                topology: topology([preset("p1", "工作 / Demo", windows: 2)], alias: "家 / Home"),
+                currentSpaces: nil, localization: Localization(language: language, region: Locale(identifier: "en_US"))))
+            XCTAssertEqual(content.title, "家 / Home")
+            XCTAssertEqual(content.selected?.name, "工作 / Demo")
+            XCTAssertEqual(content.selected?.summaryLines, [summary])
+        }
+    }
+
+    func testAutoRestoreHeadlineUsesSelectedLanguageAndPreservesPresetName() {
+        let cases: [(Language, String)] = [(.english, "Restored “工作 / Demo”"),
+            (.simplifiedChinese, "已按『工作 / Demo』恢复"), (.traditionalChinese, "已依「工作 / Demo」還原")]
+        let outcome = AutoRestoredOutcome(topologyKey: "key", presetID: "id", presetName: "工作 / Demo",
+            notice: RestoreCompletionNotice(trigger: .auto, okCount: 1, skipCount: 0, failCount: 0,
+                degradedLayerNames: [], failureDetail: nil), hasOtherPresets: true)
+        for (language, headline) in cases {
+            let content = AutoRestoreNoticeContent.make(outcome, localization: Localization(language: language))
+            XCTAssertEqual(content.headline, headline)
+            XCTAssertTrue(content.showsUndo)
+            XCTAssertTrue(content.showsSwitchPreset)
+        }
+    }
+
     private let screenA = "A-UUID"
 
     private func preset(_ id: String, _ name: String, userSpaces: Int = 1, windows: Int = 0,
@@ -34,46 +61,46 @@ final class RestorePopoverModelTests: XCTestCase {
                        alias: alias, presets: presets, lastRestoredPresetID: lastRestored)
     }
 
-    // MARK: 恢复提示内容（§6.2）
+    // MARK: - Restore Prompt content
 
-    /// 默认选中最近恢复过的；否则最近保存的（presets 按保存时间升序 → 末项）；最近恢复指向已删预设时同「否则」
+    /// Default to the last-restored existing preset, otherwise the latest saved preset, including deleted-selection fallback.
     func testPromptDefaultSelectionPrefersLastRestoredElseLatestSaved() throws {
         let presets = [preset("p1", "工作"), preset("p2", "演示"), preset("p3", "游戏")]
 
         XCTAssertEqual(RestorePromptContent.make(topology: topology(presets, lastRestored: "p1"),
-                                                 currentSpaces: nil)?.selectedPresetID, "p1")
-        XCTAssertEqual(RestorePromptContent.make(topology: topology(presets), currentSpaces: nil)?.selectedPresetID,
+                                                 currentSpaces: nil, localization: Localization(language: .simplifiedChinese))?.selectedPresetID, "p1")
+        XCTAssertEqual(RestorePromptContent.make(topology: topology(presets), currentSpaces: nil, localization: Localization(language: .simplifiedChinese))?.selectedPresetID,
                        "p3")
         XCTAssertEqual(RestorePromptContent.make(topology: topology(presets, lastRestored: "gone"),
-                                                 currentSpaces: nil)?.selectedPresetID, "p3")
+                                                 currentSpaces: nil, localization: Localization(language: .simplifiedChinese))?.selectedPresetID, "p3")
     }
 
-    /// 拓扑名别名优先；所选预设带摘要与 Space 不足提示（对比实时 Space）；仅一个预设不出单选
+    /// Prefer topology alias, include summary/live shortages, and omit the picker for a single preset.
     func testPromptCarriesTitleSummaryAndSpaceShortage() throws {
         let live = [SpaceEntry(spaceID: 1, displayUUID: screenA, index: 1, kind: SpaceKind.user)]
         let single = try XCTUnwrap(RestorePromptContent.make(
             topology: topology([preset("p1", "工作", userSpaces: 3, windows: 2)], alias: "家里"),
-            currentSpaces: live))
+            currentSpaces: live, localization: Localization(language: .simplifiedChinese)))
 
         XCTAssertEqual(single.title, "家里")
         XCTAssertFalse(single.showsPicker)
         XCTAssertEqual(single.selected?.name, "工作")
         XCTAssertEqual(single.selected?.summaryLines, ["DELL：2 个应用 · 2 个窗口"])
-        XCTAssertEqual(single.selected?.shortageLines, ["屏幕「DELL」当前 Space 比预设少 2 个，多出的窗口将合并"])
+        XCTAssertEqual(single.selected?.shortageLines, ["屏幕「DELL」当前比预设少 2 个桌面，多出的窗口将合并"])
 
         let multi = try XCTUnwrap(RestorePromptContent.make(
-            topology: topology([preset("p1", "工作"), preset("p2", "演示")]), currentSpaces: live))
-        XCTAssertEqual(multi.title, "DELL", "无别名 = 屏幕名组合")
+            topology: topology([preset("p1", "工作"), preset("p2", "演示")]), currentSpaces: live, localization: Localization(language: .simplifiedChinese)))
+        XCTAssertEqual(multi.title, "DELL", "Without an alias, use display names")
         XCTAssertTrue(multi.showsPicker)
         XCTAssertEqual(multi.selected?.shortageLines, [])
     }
 
-    /// 拓扑无预设：不构造提示
+    /// No presets produces no prompt.
     func testPromptNotBuiltForTopologyWithoutPresets() {
-        XCTAssertNil(RestorePromptContent.make(topology: topology([]), currentSpaces: nil))
+        XCTAssertNil(RestorePromptContent.make(topology: topology([]), currentSpaces: nil, localization: Localization(language: .simplifiedChinese)))
     }
 
-    // MARK: 自动恢复告知内容（§6.3）
+    // MARK: - Auto Restore notice content
 
     private func autoRestored(failure: String? = nil, degraded: [String] = [],
                               hasOtherPresets: Bool) -> AutoRestoredOutcome {
@@ -83,23 +110,23 @@ final class RestorePopoverModelTests: XCTestCase {
                             hasOtherPresets: hasOtherPresets)
     }
 
-    /// 「已按『X』恢复」+ 计数与降级附注（口径同完成通知）+ 撤销；有其他预设才附「改用其他预设…」
+    /// Completion presents preset name, counts, degradation, and Undo; alternate preset appears only when available.
     func testNoticeHeadlineCountsUndoAndSwitchEntry() {
-        let notice = AutoRestoreNoticeContent.make(autoRestored(degraded: ["Space 归属"], hasOtherPresets: true))
+        let notice = AutoRestoreNoticeContent.make(autoRestored(degraded: ["Space 归属"], hasOtherPresets: true), localization: Localization(language: .simplifiedChinese))
 
         XCTAssertEqual(notice.headline, "已按『工作』恢复")
-        // 计数与降级附注分两行呈现（票 14），合起来仍是完成通知的口径
+        // Counts and degradation use separate lines but the same completion semantics.
         XCTAssertEqual(notice.detail, "12 窗口归位、1 跳过、0 失败")
-        XCTAssertEqual(notice.degradeNote, "本次 Space 归属层失效（几何已恢复）")
+        XCTAssertEqual(notice.degradeNote, "本次无法使用的功能：Space 归属（已恢复位置和大小）")
         XCTAssertTrue(notice.showsUndo)
         XCTAssertTrue(notice.showsSwitchPreset)
 
-        let clean = AutoRestoreNoticeContent.make(autoRestored(hasOtherPresets: false))
+        let clean = AutoRestoreNoticeContent.make(autoRestored(hasOtherPresets: false), localization: Localization(language: .simplifiedChinese))
         XCTAssertFalse(clean.showsSwitchPreset)
         XCTAssertNil(clean.degradeNote)
     }
 
-    /// 票 17：全屏应用卡在其他屏 → 告知附注带可操作提示（无降级时单独成附注）
+    /// Fullscreen apps on other displays add actionable guidance even without degraded layers.
     func testNoticeCarriesFullscreenOnOtherDisplayHint() {
         let outcome = AutoRestoredOutcome(
             topologyKey: "topo-1", presetID: "p1", presetName: "工作",
@@ -107,15 +134,15 @@ final class RestorePopoverModelTests: XCTestCase {
                                             degradedLayerNames: [], failureDetail: nil,
                                             fullscreenOnOtherDisplayCount: 1),
             hasOtherPresets: false)
-        let notice = AutoRestoreNoticeContent.make(outcome)
+        let notice = AutoRestoreNoticeContent.make(outcome, localization: Localization(language: .simplifiedChinese))
 
         XCTAssertEqual(notice.detail, "12 窗口归位、1 跳过、0 失败")
         XCTAssertEqual(notice.degradeNote, "1 个全屏应用在其他屏幕上，退出全屏后可再次恢复")
     }
 
-    /// 管线中止（无显示器 / 回滚快照写失败）：报失败原因，不给撤销
+    /// Pipeline startup failure displays its explanation and hides Undo.
     func testNoticeForFailedAutoRestoreHasNoUndo() {
-        let notice = AutoRestoreNoticeContent.make(autoRestored(failure: "无活动显示器", hasOtherPresets: true))
+        let notice = AutoRestoreNoticeContent.make(autoRestored(failure: "无活动显示器", hasOtherPresets: true), localization: Localization(language: .simplifiedChinese))
 
         XCTAssertEqual(notice.headline, "按『工作』恢复失败")
         XCTAssertEqual(notice.detail, "无活动显示器")
@@ -124,16 +151,16 @@ final class RestorePopoverModelTests: XCTestCase {
         XCTAssertTrue(notice.showsSwitchPreset)
     }
 
-    // MARK: 呈现状态（替换 / 收起 / 自动消失）
+    // MARK: - Presentation replacement, dismissal, and expiry
 
     private func prompt(_ key: String = "topo-1", presets: [Preset]? = nil) -> RestorePromptContent {
         RestorePromptContent.make(topology: PresetTopology(
             key: key, canonicalDescription: "", displays: [], alias: nil,
             presets: presets ?? [preset("p1", "工作"), preset("p2", "演示")], lastRestoredPresetID: nil),
-                                  currentSpaces: nil)!
+                                  currentSpaces: nil, localization: Localization(language: .simplifiedChinese))!
     }
 
-    /// 拓扑再变：新提示替换旧提示（含正在显示的告知）；新拓扑无预设（dismiss）则收起
+    /// New prompts replace old prompts/notices; absent presets dismiss them.
     func testNewOutcomeReplacesAndDismissCollapses() {
         var state = RestorePopoverState()
         state.apply(.promptNeeded(prompt("topo-1")))
@@ -143,12 +170,12 @@ final class RestorePopoverModelTests: XCTestCase {
         state.apply(.dismiss)
         XCTAssertEqual(state.presentation, .hidden)
 
-        state.apply(.autoRestored(AutoRestoreNoticeContent.make(autoRestored(hasOtherPresets: true))))
+        state.apply(.autoRestored(AutoRestoreNoticeContent.make(autoRestored(hasOtherPresets: true), localization: Localization(language: .simplifiedChinese))))
         state.apply(.promptNeeded(prompt("topo-2")))
-        XCTAssertEqual(state.presentation, .prompt(prompt("topo-2")), "告知被新拓扑的提示取代")
+        XCTAssertEqual(state.presentation, .prompt(prompt("topo-2")), "New topology prompt replaces the notice")
     }
 
-    /// 「恢复」按当前单选执行并收起；「忽略」只收起；未知预设 id 的选择不生效
+    /// Restore uses the current selection and dismisses; Ignore only dismisses; unknown selection IDs do nothing.
     func testPromptRestoreUsesSelectionAndIgnoreJustCollapses() {
         var state = RestorePopoverState()
         state.apply(.promptNeeded(prompt()))
@@ -157,17 +184,17 @@ final class RestorePopoverModelTests: XCTestCase {
 
         XCTAssertEqual(state.apply(.restoreTapped), [.restore(presetID: "p1", topologyKey: "topo-1")])
         XCTAssertEqual(state.presentation, .hidden)
-        XCTAssertEqual(state.apply(.restoreTapped), [], "已收起后重复点击不再恢复")
+        XCTAssertEqual(state.apply(.restoreTapped), [], "Repeated clicks after dismissal do not restore")
 
         state.apply(.promptNeeded(prompt()))
         XCTAssertEqual(state.apply(.ignoreTapped), [])
         XCTAssertEqual(state.presentation, .hidden)
     }
 
-    /// 告知：弹出即排定到期；只收起同一代告知（被替换后的旧到期不误收新内容）
+    /// Schedule notice expiry by generation so an older expiry cannot hide newer content.
     func testNoticeExpiresOnlyForItsOwnGeneration() {
         var state = RestorePopoverState()
-        let notice = AutoRestoreNoticeContent.make(autoRestored(hasOtherPresets: true))
+        let notice = AutoRestoreNoticeContent.make(autoRestored(hasOtherPresets: true), localization: Localization(language: .simplifiedChinese))
         XCTAssertEqual(state.apply(.autoRestored(notice)), [.scheduleNoticeExpiry(generation: 1)])
         XCTAssertEqual(state.apply(.autoRestored(notice)), [.scheduleNoticeExpiry(generation: 2)])
 
@@ -178,22 +205,22 @@ final class RestorePopoverModelTests: XCTestCase {
 
         state.apply(.promptNeeded(prompt()))
         state.apply(.noticeExpired(generation: 2))
-        XCTAssertEqual(state.presentation, .prompt(prompt()), "到期不收起恢复提示（提示不自动消失）")
+        XCTAssertEqual(state.presentation, .prompt(prompt()), "Restore Prompts do not expire with notices")
     }
 
-    /// 告知「撤销」走撤销管线并收起；「改用其他预设…」请协调器按该拓扑打开恢复提示
+    /// Undo invokes its pipeline and dismisses; alternate preset asks the coordinator to open a prompt.
     func testNoticeUndoAndSwitchPresetEffects() {
         var state = RestorePopoverState()
-        state.apply(.autoRestored(AutoRestoreNoticeContent.make(autoRestored(hasOtherPresets: true))))
+        state.apply(.autoRestored(AutoRestoreNoticeContent.make(autoRestored(hasOtherPresets: true), localization: Localization(language: .simplifiedChinese))))
         XCTAssertEqual(state.apply(.switchPresetTapped), [.openPrompt(topologyKey: "topo-1")])
 
-        state.apply(.autoRestored(AutoRestoreNoticeContent.make(autoRestored(hasOtherPresets: true))))
+        state.apply(.autoRestored(AutoRestoreNoticeContent.make(autoRestored(hasOtherPresets: true), localization: Localization(language: .simplifiedChinese))))
         XCTAssertEqual(state.apply(.undoTapped), [.undo])
         XCTAssertEqual(state.presentation, .hidden)
-        XCTAssertEqual(state.apply(.undoTapped), [], "已收起后重复点击不再撤销")
+        XCTAssertEqual(state.apply(.undoTapped), [], "Repeated clicks after dismissal do not undo")
 
-        state.apply(.autoRestored(AutoRestoreNoticeContent.make(autoRestored(failure: "x", hasOtherPresets: false))))
-        XCTAssertEqual(state.apply(.undoTapped), [], "失败告知无撤销")
-        XCTAssertEqual(state.apply(.switchPresetTapped), [], "无其他预设时无入口")
+        state.apply(.autoRestored(AutoRestoreNoticeContent.make(autoRestored(failure: "x", hasOtherPresets: false), localization: Localization(language: .simplifiedChinese))))
+        XCTAssertEqual(state.apply(.undoTapped), [], "Failure notices offer no Undo")
+        XCTAssertEqual(state.apply(.switchPresetTapped), [], "No alternate preset means no switch action")
     }
 }

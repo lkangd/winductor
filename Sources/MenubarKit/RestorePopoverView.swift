@@ -1,18 +1,19 @@
+import Localization
 import AppKit
 
-// RestorePopoverView.swift — 恢复提示 / 自动恢复告知的 AppKit 呈现（display-presets spec §6.2/§6.3），只做排版与点击回传。
-// 规则全在 RestorePopoverState / RestorePopoverModel；这里不判断、不读状态。
-// 焦点：不激活本应用（不抢当前应用焦点）；按钮 acceptsFirstMouse，未激活时第一下点击即生效。
+// AppKit layout and click forwarding for Restore prompts/notices. RestorePopoverState owns behavior. Do not activate the app or steal focus; buttons accept the first click while inactive.
 
-/// 呈现器：锚定菜单栏状态项按钮的 NSPopover（多屏时随按钮出现在菜单栏所在屏）
+/// NSPopover presenter anchored to the menu bar status item on its current display.
 public final class StatusItemPopoverPresenter: NSObject, RestorePopoverRendering, NSPopoverDelegate {
     public var onEvent: ((RestorePopoverEvent) -> Void)?
+    private let localization: Localization
     private let anchor: () -> NSView?
     private var popover: NSPopover?
     private var promptView: RestorePromptView?
 
-    /// - Parameter anchor: 锚点视图（生产：StatusItemController.button）
-    public init(anchor: @escaping () -> NSView?) {
+    /// The anchor is the status item button in production.
+    public init(localization: Localization = L10n.current, anchor: @escaping () -> NSView?) {
+        self.localization = localization
         self.anchor = anchor
     }
 
@@ -21,28 +22,28 @@ public final class StatusItemPopoverPresenter: NSObject, RestorePopoverRendering
         case .hidden:
             close()
         case .prompt(let content):
-            // 同一提示内切换单选：原位更新，不重弹
+            // Update selection in place without reopening the same prompt.
             if let promptView, popover?.isShown == true, promptView.content.topologyKey == content.topologyKey,
                promptView.content.options == content.options {
                 promptView.update(content)
                 return
             }
-            let view = RestorePromptView(content: content) { [weak self] in self?.onEvent?($0) }
+            let view = RestorePromptView(content: content, localization: localization) { [weak self] in self?.onEvent?($0) }
             show(view)
             promptView = view
         case .notice(let content, _):
-            show(AutoRestoreNoticeView(content: content) { [weak self] in self?.onEvent?($0) })
+            show(AutoRestoreNoticeView(content: content, localization: localization) { [weak self] in self?.onEvent?($0) })
         }
     }
 
-    /// 每次新内容重新锚定（拓扑变化后状态项按钮可能换了屏）
+    /// Reanchor new content because the status item may move between displays after topology changes.
     private func show(_ view: NSView) {
         close()
         guard let anchor = anchor(), anchor.window != nil else { return }
         let controller = NSViewController()
         controller.view = view
         let popover = NSPopover()
-        popover.behavior = .applicationDefined  // 提示不自动消失；告知由到期调度收起
+        popover.behavior = .applicationDefined  // Prompts persist; notice expiry is scheduled separately.
         popover.animates = true
         popover.contentViewController = controller
         popover.delegate = self
@@ -57,7 +58,7 @@ public final class StatusItemPopoverPresenter: NSObject, RestorePopoverRendering
         current?.close()
     }
 
-    /// 系统替我们关掉（锚点消失等）：同步状态机为收起
+    /// When the system closes the popover, synchronize the state machine to hidden.
     public func popoverDidClose(_ notification: Notification) {
         guard let closed = notification.object as? NSPopover, closed === popover else { return }
         popover = nil
@@ -66,30 +67,29 @@ public final class StatusItemPopoverPresenter: NSObject, RestorePopoverRendering
     }
 }
 
-/// 未激活应用里第一下点击即生效（不先激活本应用再要第二下）
+/// Accept the first click while inactive without requiring app activation first.
 private final class FirstMouseButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-/// 两种 popover 共用的排版规格（display-presets 票 14：原生 popover 观感——统一左缘与内边距、固定宽度、
-/// 标题 / 正文 / 附注三级字号与颜色、按钮同宽靠右）
+/// Shared native popover layout: consistent leading edge/insets, fixed content width, text hierarchy, and equal-width trailing buttons.
 private enum PopoverLayout {
-    /// 内容列宽（固定；所有文本行撑满此宽，左缘一致）
+    /// Fixed content width shared by all text rows.
     static let contentWidth: CGFloat = 288
     static let insets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
-    /// 按钮最小宽（同一行按钮取同宽，至少此宽）
+    /// Minimum equal button width within a row.
     static let minButtonWidth: CGFloat = 72
 
     enum TextStyle {
-        /// 标题：13pt 半粗、主色
+        /// Title: 13-point semibold primary text.
         case title
-        /// 正文：13pt、主色（单预设名）
+        /// Body: 13-point primary text for a single preset name.
         case body
-        /// 说明：12pt、次要色（计数、摘要、单选引导语）
+        /// Secondary: 12-point counts, summaries, and picker guidance.
         case secondary
-        /// 附注：11pt、次要色（降级附注）
+        /// Note: 11-point secondary degradation text.
         case note
-        /// 警示：12pt、橙色（Space 不足）
+        /// Warning: 12-point orange desktop-shortage guidance.
         case warning
     }
 
@@ -129,17 +129,19 @@ private enum PopoverLayout {
         return stack
     }
 
-    /// 底部按钮行：撑满内容列宽、按钮靠右且同宽（最右为主操作）
+    /// Trailing equal-width action buttons; stack vertically when localized labels exceed the content width.
     static func buttonRow(_ buttons: [NSButton]) -> NSStackView {
         let row = NSStackView(views: buttons)
-        row.orientation = .horizontal
-        row.alignment = .centerY
+        let widest = buttons.map { max(minButtonWidth, $0.intrinsicContentSize.width) }.max() ?? 0
+        let vertical = widest * CGFloat(buttons.count) + CGFloat(max(0, buttons.count - 1)) * 8 > contentWidth
+        row.orientation = vertical ? .vertical : .horizontal
+        row.alignment = vertical ? .trailing : .centerY
         row.spacing = 8
         row.translatesAutoresizingMaskIntoConstraints = false
-        // 左侧弹性留白把按钮推到右缘（留白最易拉伸，按钮保持内容宽）
+        // Flexible leading space pushes horizontal buttons to the trailing edge while preserving their content widths.
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
-        row.insertView(spacer, at: 0, in: .leading)
+        if !vertical { row.insertView(spacer, at: 0, in: .leading) }
         var constraints = [row.widthAnchor.constraint(equalToConstant: contentWidth)]
         for button in buttons {
             button.setContentHuggingPriority(.defaultHigh, for: .horizontal)
@@ -152,7 +154,7 @@ private enum PopoverLayout {
         return row
     }
 
-    /// 根栈铺满宿主视图（宽度 = 内容列 + 左右内边距）
+    /// Fill the host with the root stack; total width includes horizontal insets.
     static func install(_ root: NSStackView, in host: NSView) {
         root.edgeInsets = insets
         root.translatesAutoresizingMaskIntoConstraints = false
@@ -167,7 +169,7 @@ private enum PopoverLayout {
     }
 }
 
-/// 恢复提示（§6.2）：拓扑名、预设单选（单预设直接显示名称）、所选预设摘要与 Space 不足提示、「忽略」/「恢复」
+/// Restore Prompt: topology name, preset selection/name, summary, shortages, Ignore, and Restore.
 final class RestorePromptView: NSView {
     private(set) var content: RestorePromptContent
     private let onEvent: (RestorePopoverEvent) -> Void
@@ -175,7 +177,7 @@ final class RestorePromptView: NSView {
     private var radios: [(presetID: String, button: NSButton)] = []
     private let detail = PopoverLayout.stack([], spacing: 3)
 
-    init(content: RestorePromptContent, onEvent: @escaping (RestorePopoverEvent) -> Void) {
+    init(content: RestorePromptContent, localization: Localization = L10n.current, onEvent: @escaping (RestorePopoverEvent) -> Void) {
         self.content = content
         self.onEvent = onEvent
         super.init(frame: .zero)
@@ -184,7 +186,7 @@ final class RestorePromptView: NSView {
         var rows: [NSView] = [title]
         var pickerTail: NSView = title
         if content.showsPicker {
-            let caption = PopoverLayout.label("选择要恢复的预设：", .secondary)
+            let caption = PopoverLayout.label(localization.text("prompt.choose", table: "Restore"), .secondary)
             rows.append(caption)
             let radioStack = PopoverLayout.stack([], spacing: 6)
             for option in content.options {
@@ -197,7 +199,7 @@ final class RestorePromptView: NSView {
             rows.append(radioStack)
             pickerTail = radioStack
         } else if let only = content.selected {
-            let name = PopoverLayout.label("预设：\(only.name)", .body)
+            let name = PopoverLayout.label(localization.format("prompt.preset", table: "Restore", only.name), .body)
             rows.append(name)
             pickerTail = name
         }
@@ -206,9 +208,9 @@ final class RestorePromptView: NSView {
         let ignore = ActionCarrier { [weak self] in self?.onEvent(.ignoreTapped) }
         let restore = ActionCarrier { [weak self] in self?.onEvent(.restoreTapped) }
         actions += [ignore, restore]
-        let restoreButton = PopoverLayout.button("恢复", restore)
+        let restoreButton = PopoverLayout.button(localization.text("action.restore", table: "Restore"), restore)
         restoreButton.keyEquivalent = "\r"
-        let buttonRow = PopoverLayout.buttonRow([PopoverLayout.button("忽略", ignore), restoreButton])
+        let buttonRow = PopoverLayout.buttonRow([PopoverLayout.button(localization.text("action.ignore", table: "Restore"), ignore), restoreButton])
         rows.append(buttonRow)
 
         let root = PopoverLayout.stack(rows, spacing: 8)
@@ -222,7 +224,7 @@ final class RestorePromptView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
 
-    /// 单选切换后原位刷新（选中态 + 摘要 + Space 不足）
+    /// Refresh selection, summary, and shortage guidance in place.
     func update(_ content: RestorePromptContent) {
         self.content = content
         for (presetID, radio) in radios {
@@ -238,11 +240,11 @@ final class RestorePromptView: NSView {
     }
 }
 
-/// 自动恢复告知（§6.3）：标题「已按『X』恢复」、计数、降级附注（次要小字）；底部「改用其他预设…」「撤销」同宽靠右
+/// Auto Restore notice: localized headline, counts, separate degradation note, alternate-preset action, and Undo.
 final class AutoRestoreNoticeView: NSView {
     private var actions: [ActionCarrier] = []
 
-    init(content: AutoRestoreNoticeContent, onEvent: @escaping (RestorePopoverEvent) -> Void) {
+    init(content: AutoRestoreNoticeContent, localization: Localization = L10n.current, onEvent: @escaping (RestorePopoverEvent) -> Void) {
         super.init(frame: .zero)
         let headline = PopoverLayout.label(content.headline, .title)
         let detail = PopoverLayout.label(content.detail, .secondary)
@@ -255,12 +257,12 @@ final class AutoRestoreNoticeView: NSView {
         if content.showsSwitchPreset {
             let switchPreset = ActionCarrier { onEvent(.switchPresetTapped) }
             actions.append(switchPreset)
-            buttons.append(PopoverLayout.button("改用其他预设…", switchPreset))
+            buttons.append(PopoverLayout.button(localization.text("action.switch", table: "Restore"), switchPreset))
         }
         if content.showsUndo {
             let undo = ActionCarrier { onEvent(.undoTapped) }
             actions.append(undo)
-            buttons.append(PopoverLayout.button("撤销", undo))
+            buttons.append(PopoverLayout.button(localization.text("action.undo", table: "Restore"), undo))
         }
         let textTail = rows.last!
         if !buttons.isEmpty { rows.append(PopoverLayout.buttonRow(buttons)) }

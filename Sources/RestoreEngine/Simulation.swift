@@ -4,19 +4,15 @@ import Foundation
 import SnapshotEngine
 import SpaceAdapter
 
-// Simulation.swift — simulate-restore 干跑接缝（retro 优化：多屏验收免硬件可验）。
-// 用 fixture JSON 描述「显示器 + Space + 存活窗」，注入恢复管线的全部接缝后跑真实
-// RestoreEngine.restore：保守匹配、L2 桥接、L1 摆位、降级阶梯判定全部走生产代码，
-// 只有「动手」被替换为记录。回滚快照照 §7.4 照写，但落指定临时目录，不碰真实快照库。
-// fixture 口径：窗口坐标为全局绝对点（同 CGWindowBounds）；比例归一由管线自己算。
+// Dry-run Restore using JSON fixtures for displays, Spaces, and live windows. Run production matching and all four layers, recording actions instead of AX/SLS writes. Save Undo Snapshots only in the supplied temporary store. Fixture bounds are absolute global points; the pipeline normalizes them.
 
-// MARK: - fixture 模型
+// MARK: - Fixture model
 
 public struct SimulatedTopologyFixture: Codable, Equatable, Sendable {
     public struct Display: Codable, Equatable, Sendable {
         public var uuid: String
         public var x: Double, y: Double, w: Double, h: Double
-        /// 捕获旋转角（0/90/180/270，spec §7.2）；缺省 0
+        /// Captured rotation (0/90/180/270, spec §7.2), defaulting to zero.
         public var rotation: Int
 
         public init(uuid: String, x: Double, y: Double, w: Double, h: Double, rotation: Int = 0) {
@@ -39,7 +35,7 @@ public struct SimulatedTopologyFixture: Codable, Equatable, Sendable {
         public var displayUUID: String
         public var spaceID: Int64
         public var index: Int
-        /// 0 = 用户桌面，4 = 全屏（spec §5.1）
+        /// Space kind: 0 is a user desktop, 4 is fullscreen (spec §5.1).
         public var kind: Int
 
         public init(displayUUID: String, spaceID: Int64, index: Int, kind: Int) {
@@ -52,17 +48,17 @@ public struct SimulatedTopologyFixture: Codable, Equatable, Sendable {
         public var windowID: UInt32
         public var pid: Int32
         public var bundleID: String
-        /// kCGWindowName 口径；nil = 屏幕录制权限缺失形态
+        /// kCGWindowName semantics; nil models missing Screen Recording permission.
         public var title: String?
-        /// 全局绝对点 bounds（同 kCGWindowBounds）
+        /// Absolute global bounds matching kCGWindowBounds.
         public var x: Double, y: Double, w: Double, h: Double
-        /// kCGWindowIsOnscreen；缺省 false（同 CG：该键只在窗真在屏上时出现，缺键 = 不在屏）
+        /// kCGWindowIsOnscreen, default false: CG omits this key for offscreen windows.
         public var onscreen: Bool
-        /// AX 最小化态（离屏窗探测用）；缺省 false
+        /// AX minimized state for offscreen detection, default false.
         public var minimized: Bool
-        /// AXFullScreen 态；缺省 false
+        /// AXFullScreen state, default false.
         public var fullScreen: Bool
-        /// 当前归属 Space（spaceIDsByWindowID 口径）
+        /// Current Space membership, matching spaceIDsByWindowID.
         public var spaceID: Int64
 
         public init(windowID: UInt32, pid: Int32, bundleID: String, title: String? = nil,
@@ -126,14 +122,14 @@ public struct SimulatedTopologyFixture: Codable, Equatable, Sendable {
         layers = try c.decodeIfPresent(Layers.self, forKey: .layers) ?? Layers()
     }
 
-    /// fixture 描述的拓扑身份（与干跑管线同一份合成显示器读数；simulate-restore 据此在预设库里查预设）
+    /// Fixture topology identity uses the same synthesized displays as the dry-run pipeline; simulate-restore uses it to find presets.
     public var topologyIdentity: TopologyIdentity {
         let seams = SimulatedSeams(fixture: self)
         return Displays.topologyIdentity(of: seams.displays(), rotation: { seams.rotation(for: $0) })
     }
 }
 
-// MARK: - 动作记录
+// MARK: - Action recording
 
 public struct SimulatedBridgeMove: Equatable, Sendable {
     public let windowIDs: [UInt32]
@@ -151,7 +147,7 @@ public struct SimulatedToggleWrite: Equatable, Sendable {
     public let value: Bool
 }
 
-/// 干跑记录：管线「本要做什么」的全部动作（真实恢复里这些会写 AX/SLS）
+/// Dry-run actions the real pipeline would perform through AX/SLS.
 public struct SimulatedActionLog: Equatable, Sendable {
     public var bridgeMoves: [SimulatedBridgeMove] = []
     public var minimizedDirectMoves: [SimulatedBridgeMove] = []
@@ -160,7 +156,7 @@ public struct SimulatedActionLog: Equatable, Sendable {
     public var minimizeSets: [SimulatedToggleWrite] = []
 }
 
-// MARK: - 注入桩（单类实现全部写接缝；记录替代动手）
+// MARK: - Injected adapters (record all writes in one implementation)
 
 final class SimulatedSeams: SpaceBridge, @unchecked Sendable {
     private let fixture: SimulatedTopologyFixture
@@ -168,7 +164,7 @@ final class SimulatedSeams: SpaceBridge, @unchecked Sendable {
     private(set) var actionLog = SimulatedActionLog()
     private var spaceEntries: [SpaceEntry]
     private var windowSpaces: [UInt32: Int64]
-    /// 合成 displayID（fixture 下标 +1）→ frame/uuid/rotation，契约排序（先 x 后 y）只影响 Displays.Info 数组序
+    /// Synthetic display IDs are fixture index + 1. Frame/UUID/rotation stay associated; contract sorting only changes Displays.Info array order.
     private let displayByID: [CGDirectDisplayID: SimulatedTopologyFixture.Display]
 
     init(fixture: SimulatedTopologyFixture) {
@@ -183,7 +179,7 @@ final class SimulatedSeams: SpaceBridge, @unchecked Sendable {
         self.displayByID = byID
     }
 
-    /// Displays.active 契约口径：按 origin.x（再 origin.y）排序
+    /// Match Displays.active ordering by origin.x, then origin.y.
     func displays() -> [Displays.Info] {
         fixture.displays.enumerated().map { i, d in
             Displays.Info(id: CGDirectDisplayID(i + 1),
@@ -197,7 +193,7 @@ final class SimulatedSeams: SpaceBridge, @unchecked Sendable {
         displayByID[id]?.rotation ?? 0
     }
 
-    /// 锁内追加（L1 并发 8 路调写接缝：锁外读 actionLog 再整体赋值会丢记录）
+    /// Append under lock: eight concurrent L1 lanes would lose records with unlocked read-and-replace.
     private func append<T>(_ keyPath: WritableKeyPath<SimulatedActionLog, [T]>, _ values: [T]) {
         lock.lock(); defer { lock.unlock() }
         actionLog[keyPath: keyPath] += values
@@ -239,7 +235,7 @@ extension SimulatedSeams {
         return Set(wids)
     }
     func activeSpaceIDs() throws -> Set<Int64> { [] }
-    /// 干跑无运行时 no-op 标记可清
+    /// Dry runs have no runtime no-op flags to clear.
     func beginRestoreRound() {}
 }
 
@@ -288,11 +284,10 @@ extension SimulatedSeams: WindowMinimizeWriting {
     }
 }
 
-// MARK: - 干跑入口
+// MARK: - Dry-run entry point
 
 public enum SimulatedRestore {
-    /// 用 fixture 顶替实况跑一轮真实恢复管线；回滚快照照写但落 storeDirectory（调用方给临时目录）。
-    /// 返回管线报告 + 「本要做什么」的动作记录。抛错口径与 restore 相同（无显示器/回滚快照写失败）。
+    /// Run one production Restore against fixture state, saving its Undo Snapshot in the supplied temporary directory. Return the report and recorded actions; startup errors match restore().
     public static func run(snapshot: Snapshot,
                            fixture: SimulatedTopologyFixture,
                            log: LogWriting?,

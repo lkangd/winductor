@@ -1,17 +1,16 @@
+import Localization
 @testable import Core
-@testable import RestoreEngine  // @testable：测试需构造 RestoreReport（memberwise init 为 internal）
+@testable import RestoreEngine  // Construct internal RestoreReport memberwise fixtures.
 import CoreGraphics
 import Foundation
 import SnapshotEngine
 import XCTest
 
-// TriggerChainTests — 触发链按预设判定（display-presets 票 04，spec §5.1；fake 注入单测）。
-// 断言口径：[trigger] 结构化日志的 step 序列 + at= 时间戳链、恢复器收到的快照、onOutcome 收到的判定结果、
-// PresetStore 公开读接口（最近恢复记录）。拓扑经注入的 ObservedTopology 源驱动，预设存于临时目录的真实 PresetStore。
+// TriggerChain tests observe public outcomes, restored snapshots, timestamped diagnostic steps, and persisted last-restored state using injected topology/scheduling and a real temporary PresetStore.
 
-// MARK: - fake 注入桩
+// MARK: - Injected test adapters
 
-/// 虚拟时钟：测试手动推进，触发链日志的 at= 时间戳可精确断言
+/// Virtual clock for deterministic trigger timestamps.
 final class FakeTriggerClock: TriggerClockProviding, @unchecked Sendable {
     private let lock = NSLock()
     private var _now: Date
@@ -24,7 +23,7 @@ final class FakeTriggerClock: TriggerClockProviding, @unchecked Sendable {
     func now() -> Date { current }
 }
 
-/// 虚拟调度器：记录挂起回调，测试按虚拟时间逐个触发（防抖重置/稳定性轮次全可控）
+/// Virtual scheduler controls debounce resets and stability samples.
 final class FakeTriggerScheduler: TriggerChainScheduling, @unchecked Sendable {
     final class Item {
         let fireAt: Date
@@ -54,7 +53,7 @@ final class FakeTriggerScheduler: TriggerChainScheduling, @unchecked Sendable {
         return items.count
     }
 
-    /// 推进虚拟时钟到下一个挂起点并触发；返回是否触发了回调
+    /// Advance to the next scheduled time and invoke it; report whether a callback ran.
     @discardableResult
     func step() -> Bool {
         lock.lock()
@@ -69,13 +68,13 @@ final class FakeTriggerScheduler: TriggerChainScheduling, @unchecked Sendable {
         return true
     }
 
-    /// 反复 step 直到无挂起回调（触发链走完；上限防死循环）
+    /// Step until idle with a bound against accidental infinite loops.
     func runUntilIdle(maxSteps: Int = 64) {
         for _ in 0..<maxSteps where !step() { break }
     }
 }
 
-/// Space 列表 fake：队列式弹出每轮采样（耗尽后重复最后一个）；nil 项模拟「本轮不可用」
+/// Queued Space samples repeat the last value when exhausted; nil models unavailable data.
 final class FakeSpaceLists: SpaceListProviding, @unchecked Sendable {
     private let lock = NSLock()
     private var queue: [[String]?]
@@ -89,14 +88,14 @@ final class FakeSpaceLists: SpaceListProviding, @unchecked Sendable {
     }
 }
 
-/// 恢复器 fake：记录 restore 调用，可注入返回报告、抛错与副作用；取消令牌原样暴露给测试
+/// Restorer fake records snapshots and exposes reports, errors, effects, and cancellation tokens.
 final class FakeSnapshotRestorer: SnapshotRestoring, @unchecked Sendable {
     private let lock = NSLock()
     private var _snapshots: [Snapshot] = []
     private var _preserveUndoFlags: [Bool] = []
     var report: RestoreReport
     var error: Error?
-    /// restore 执行中的副作用（参数 = 本轮取消令牌；模拟恢复中拓扑变化 / 降级日志）
+    /// Hook during Restore to simulate topology changes or degradation records.
     var onRestore: ((RestoreCancellation?) -> Void)?
     init(report: RestoreReport) { self.report = report }
     var snapshots: [Snapshot] { lock.lock(); defer { lock.unlock() }; return _snapshots }
@@ -114,13 +113,13 @@ final class FakeSnapshotRestorer: SnapshotRestoring, @unchecked Sendable {
         hook?(cancellation)
         if let error { throw error }
         var result = report
-        // 真实引擎口径：令牌已取消 → 报告 cancelled
+        // Match the engine: a cancelled token marks the returned report cancelled.
         if cancellation?.isCancelled == true { result.cancelled = true }
         return result
     }
 }
 
-/// 收集器（通知 / 判定结果）
+/// Thread-safe notification/outcome recorder.
 final class Recorder<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var _items: [T] = []
@@ -128,7 +127,7 @@ final class Recorder<T>: @unchecked Sendable {
     func append(_ item: T) { lock.lock(); _items.append(item); lock.unlock() }
 }
 
-/// 拓扑源 fake：测试中改屏幕组合模拟拔插 / 改排列 / 镜像
+/// Mutable topology source for connection, arrangement, and mirroring events.
 final class TopologyBox: @unchecked Sendable {
     private let lock = NSLock()
     private var _screens: [TopologyScreen]
@@ -140,7 +139,7 @@ final class TopologyBox: @unchecked Sendable {
     func set(_ screens: [TopologyScreen]) { lock.lock(); _screens = screens; lock.unlock() }
 }
 
-/// 可变布尔盒（就绪门注入）
+/// Mutable readiness flag.
 final class FlagBox: @unchecked Sendable {
     private let lock = NSLock()
     private var _value: Bool
@@ -151,9 +150,9 @@ final class FlagBox: @unchecked Sendable {
     }
 }
 
-// MARK: - 场景构造
+// MARK: - Scenario construction
 
-/// 屏 A 在左、B 在 A 右侧贴合、C 在 B 右侧贴合（邻接排列 = 拓扑身份）
+/// A, B, C are horizontally adjacent; adjacency determines topology identity.
 private func screen(_ uuid: String, x: CGFloat, width: CGFloat = 1000, pixelWidth: Int = 2000,
                     rotation: Int = 0, mirrored: Bool = false) -> TopologyScreen {
     TopologyScreen(uuid: uuid, name: uuid, frame: CGRect(x: x, y: 0, width: width, height: 1000),
@@ -177,14 +176,14 @@ private func report(ok: Int = 0, skip: Int = 0, fail: Int = 0) -> RestoreReport 
                   matchedCount: ok, untouchedLiveCount: 0, undoSnapshotURL: nil)
 }
 
-/// [trigger] 行的 step= 记号序列
+/// Extract trigger step= values.
 private func triggerSteps(_ lines: [String]) -> [String] {
     lines.filter { $0.contains("[trigger]") }.compactMap { line in
         line.split(separator: " ").first(where: { $0.hasPrefix("step=") }).map { String($0.dropFirst(5)) }
     }
 }
 
-/// [trigger] 行的 result= 记号序列
+/// Extract trigger result= values.
 private func triggerResults(_ lines: [String]) -> [String] {
     lines.filter { $0.contains("[trigger]") }.compactMap { line in
         line.split(separator: " ").first(where: { $0.hasPrefix("result=") }).map { String($0.dropFirst(7)) }
@@ -197,7 +196,7 @@ private let chainTimestampFormatter: ISO8601DateFormatter = {
     return f
 }()
 
-/// [trigger] 行的 at= 时间戳序列
+/// Extract trigger at= timestamps.
 private func triggerTimestamps(_ lines: [String]) -> [Date] {
     lines.filter { $0.contains("[trigger]") }.compactMap { line in
         line.split(separator: " ").first(where: { $0.hasPrefix("at=") })
@@ -205,7 +204,7 @@ private func triggerTimestamps(_ lines: [String]) -> [Date] {
     }
 }
 
-/// 测试台：真实 PresetStore（临时目录）+ 全 fake 接缝；链在 init 时以 start 拓扑为基线
+/// Fixture with a real temporary PresetStore and injected adapters. Construction captures the starting topology baseline.
 private final class Rig {
     let clock = FakeTriggerClock(start: Date(timeIntervalSince1970: 1_000_000))
     let scheduler: FakeTriggerScheduler
@@ -226,9 +225,10 @@ private final class Rig {
         self.spaces = spaces
     }
 
-    /// 建链（预设写好之后调；init 读基线拓扑）
+    /// Build the chain after saving presets so initialization sees the intended baseline.
     @discardableResult
-    func makeChain(restoreEnqueue: ((@escaping @Sendable () -> Void) -> Void)? = nil) -> TriggerChain {
+    func makeChain(restoreEnqueue: ((@escaping @Sendable () -> Void) -> Void)? = nil,
+                   localization: Localization = Localization(language: .simplifiedChinese)) -> TriggerChain {
         let topology = self.topology, ready = self.ready, notices = self.notices, outcomes = self.outcomes
         chain = TriggerChain(
             presets: store, restorer: restorer, spaces: spaces,
@@ -237,11 +237,11 @@ private final class Rig {
             clock: clock, scheduler: scheduler, log: spy, degradeCollector: nil,
             restoreEnqueue: restoreEnqueue ?? { $0() },
             onNotice: { notices.append($0) },
-            onOutcome: { outcomes.append($0) })
+            onOutcome: { outcomes.append($0) }, localization: localization)
         return chain
     }
 
-    /// 在给定屏幕组合下存一个预设（auto: nil = 沿用存储默认规则）
+    /// Save a preset for the supplied displays; nil auto uses the store's default policy.
     @discardableResult
     func addPreset(_ name: String, on screens: [TopologyScreen], auto: Bool? = nil) throws -> Preset {
         let observed = ObservedTopology(screens: screens)
@@ -251,7 +251,7 @@ private final class Rig {
         return preset
     }
 
-    /// 改屏幕组合并发一次屏幕参数事件，跑完调度
+    /// Change displays, emit one event, and drain scheduled work.
     func change(to screens: [TopologyScreen]) {
         topology.set(screens)
         chain.screenParametersChanged()
@@ -260,48 +260,48 @@ private final class Rig {
 
     func key(_ screens: [TopologyScreen]) -> String { ObservedTopology(screens: screens).identity.key }
 
-    /// 判定结果（去掉每轮变化先行的 topologyChanging）
+    /// Final decisions excluding each round's initial topologyChanging event.
     var judgements: [TriggerOutcome] { outcomes.items.filter { $0 != .topologyChanging } }
 }
 
-// MARK: - 判定表（spec §5.1 四行）
+// MARK: - Decision table (spec §5.1)
 
 final class TriggerChainTests: XCTestCase {
     private func rig(start: [TopologyScreen], spaces: FakeSpaceLists = FakeSpaceLists(queue: [["s"]])) throws -> Rig {
         Rig(start: start, dir: try makeTempDir(), spaces: spaces)
     }
 
-    /// 有自动预设：拓扑变化 → 防抖 1.5s → Space 稳定 500ms×2 → 直接恢复该预设 → 记录最近恢复 → 自动恢复告知
+    /// Auto Preset: topology change → debounce → stable Spaces → Restore → record last-restored → notice.
     func testAutoPresetRestoresDirectlyWithProvableTimestampChain() throws {
         let rig = try rig(start: [screenA])
-        let preset = try rig.addPreset("工作", on: [screenA, screenB])  // 首个预设默认自动
+        let preset = try rig.addPreset("工作", on: [screenA, screenB])  // The first preset defaults to automatic.
         rig.makeChain()
 
         rig.change(to: [screenA, screenB])
 
-        XCTAssertEqual(rig.restorer.snapshots.map { $0.windows.first?.bundleID }, ["工作"], "恢复的是该拓扑的自动预设")
+        XCTAssertEqual(rig.restorer.snapshots.map { $0.windows.first?.bundleID }, ["工作"], "Restore this topology's Auto Preset")
         XCTAssertEqual(rig.restorer.preserveUndoFlags, [false])
         let steps = triggerSteps(rig.spy.all)
-        // 事件后紧跟的 outcome = topologyChanging（作废旧提示），链末 outcome = 判定结果
+        // The first outcome invalidates the old prompt; the final outcome carries the decision.
         XCTAssertEqual(steps, ["baseline", "event", "outcome", "debounce-settle", "space-stable", "space-stable",
                                "topology-match", "restore-start", "restore-done", "outcome"])
         let stamps = triggerTimestamps(rig.spy.all)
         XCTAssertEqual(stamps.count, steps.count)
-        XCTAssertEqual(stamps[2].timeIntervalSince(stamps[1]), 0, accuracy: 0.001, "作废旧提示不等防抖")
-        XCTAssertEqual(stamps[3].timeIntervalSince(stamps[1]), 1.5, accuracy: 0.001, "防抖静默期 1.5s")
-        XCTAssertEqual(stamps[5].timeIntervalSince(stamps[4]), 0.5, accuracy: 0.001, "Space 稳定轮间隔 500ms")
+        XCTAssertEqual(stamps[2].timeIntervalSince(stamps[1]), 0, accuracy: 0.001, "Invalidate old prompts before debounce")
+        XCTAssertEqual(stamps[3].timeIntervalSince(stamps[1]), 1.5, accuracy: 0.001, "Debounce for 1.5 seconds")
+        XCTAssertEqual(stamps[5].timeIntervalSince(stamps[4]), 0.5, accuracy: 0.001, "Sample stable Spaces 500 ms apart")
         XCTAssertEqual(rig.store.topology(key: rig.key([screenA, screenB]))?.lastRestoredPresetID, preset.id,
-                       "恢复成功后记录最近恢复预设")
+                       "Record the successfully restored preset")
         XCTAssertEqual(rig.judgements, [.autoRestored(AutoRestoredOutcome(
             topologyKey: rig.key([screenA, screenB]), presetID: preset.id, presetName: "工作",
             notice: RestoreCompletionNotice(trigger: .auto, okCount: 2, skipCount: 1, failCount: 0,
                                             degradedLayerNames: [], failureDetail: nil),
             hasOtherPresets: false))])
-        XCTAssertTrue(rig.notices.items.isEmpty, "自动恢复不走系统通知接缝（告知归 onOutcome，票 05）")
+        XCTAssertTrue(rig.notices.items.isEmpty, "Auto Restore notices use onOutcome, not system notifications")
         XCTAssertEqual(rig.scheduler.pendingCount, 0)
     }
 
-    /// 有预设但无自动：不恢复，请求恢复提示（载荷 = 该拓扑与预设列表）
+    /// Presets without Auto Restore request a prompt without restoring.
     func testPresetsWithoutAutoRequestPrompt() throws {
         let rig = try rig(start: [screenA])
         let first = try rig.addPreset("工作", on: [screenA, screenB], auto: false)
@@ -310,17 +310,17 @@ final class TriggerChainTests: XCTestCase {
 
         rig.change(to: [screenA, screenB])
 
-        XCTAssertTrue(rig.restorer.snapshots.isEmpty, "无自动预设不恢复")
+        XCTAssertTrue(rig.restorer.snapshots.isEmpty, "No Auto Preset means no automatic Restore")
         let topology = try XCTUnwrap(rig.store.topology(key: rig.key([screenA, screenB])))
         XCTAssertEqual(rig.judgements, [.promptNeeded(topology)])
         XCTAssertEqual(topology.presets.map(\.id).first, first.id)
         XCTAssertEqual(triggerResults(rig.spy.all).suffix(2), ["prompt", "prompt"], "topology-match=prompt → outcome=prompt")
     }
 
-    /// 拓扑无预设：零动作，并要求收起恢复提示
+    /// No presets means no actions and dismissal of any existing prompt.
     func testNoPresetIsZeroActionAndDismissesPrompt() throws {
         let rig = try rig(start: [screenA])
-        try rig.addPreset("单屏", on: [screenA])  // 其他拓扑的预设不算
+        try rig.addPreset("单屏", on: [screenA])  // Presets belonging to other topologies do not count.
         rig.makeChain()
 
         rig.change(to: [screenA, screenB])
@@ -331,22 +331,22 @@ final class TriggerChainTests: XCTestCase {
         XCTAssertTrue(rig.spy.all.contains { $0.contains("step=topology-match") && $0.contains("result=no-preset") })
     }
 
-    /// 镜像中：即使有自动预设也零动作（不恢复、不弹提示）
+    /// Mirroring suppresses Restore and prompts even with an Auto Preset.
     func testMirroredTopologyIsZeroAction() throws {
         let rig = try rig(start: [screenA])
         let mirroredB = screen("B-uuid", x: 1000, mirrored: true)
-        // 镜像下禁止保存：预设存在非镜像同身份拓扑下（键相同）
+        // Save under the equivalent non-mirrored topology because mirroring disables saving.
         try rig.addPreset("工作", on: [screenA, screenB])
         rig.makeChain()
 
         rig.change(to: [screenA, mirroredB])
 
-        XCTAssertTrue(rig.restorer.snapshots.isEmpty, "镜像中不自动恢复")
-        XCTAssertEqual(rig.judgements, [.dismissPrompt], "镜像中不弹提示（开着的提示收起）")
+        XCTAssertTrue(rig.restorer.snapshots.isEmpty, "Mirroring suppresses Auto Restore")
+        XCTAssertEqual(rig.judgements, [.dismissPrompt], "Mirroring dismisses rather than opens prompts")
         XCTAssertTrue(rig.spy.all.contains { $0.contains("result=mirrored") })
     }
 
-    /// 未就绪（授权未齐）：即使有自动预设也零动作
+    /// Not Ready suppresses Auto Restore.
     func testNotReadyIsZeroAction() throws {
         let rig = try rig(start: [screenA])
         try rig.addPreset("工作", on: [screenA, screenB])
@@ -360,7 +360,7 @@ final class TriggerChainTests: XCTestCase {
         XCTAssertTrue(rig.spy.all.contains { $0.contains("result=not-ready") })
     }
 
-    /// 不再区分集合变大/变小：拔到单屏且单屏有自动预设 → 恢复
+    /// A reduced display set still evaluates and restores its Auto Preset.
     func testUnplugToSingleScreenWithAutoPresetRestores() throws {
         let rig = try rig(start: [screenA, screenB, screenC])
         try rig.addPreset("三屏", on: [screenA, screenB, screenC])
@@ -373,7 +373,7 @@ final class TriggerChainTests: XCTestCase {
         XCTAssertEqual(rig.store.topology(key: rig.key([screenA]))?.lastRestoredPresetID, single.id)
     }
 
-    /// 排列变化（右屏拖到左边）= 另一拓扑 → 判定
+    /// Moving the right display left creates a different topology and triggers evaluation.
     func testRearrangementIsATopologyChange() throws {
         let rig = try rig(start: [screenA, screenB])
         let bLeft = screen("B-uuid", x: -1000)
@@ -386,27 +386,27 @@ final class TriggerChainTests: XCTestCase {
         XCTAssertEqual(rig.restorer.snapshots.map { $0.windows.first?.bundleID }, ["左侧"])
     }
 
-    // MARK: - 拓扑未变的事件零动作；启动不判定
+    // MARK: - Unchanged events and startup do nothing
 
-    /// 睡眠唤醒 / 锁屏解锁（屏幕组合不变）与分辨率调整（分辨率不参与身份）→ 零动作
+    /// Wake/unlock and resolution changes leave topology unchanged and perform no actions.
     func testWakeLockAndResolutionChangeAreZeroAction() throws {
         let rig = try rig(start: [screenA, screenB])
         try rig.addPreset("工作", on: [screenA, screenB])
         rig.makeChain()
 
-        rig.change(to: [screenA, screenB])                                    // 睡眠唤醒 / 锁屏解锁
-        rig.change(to: [screen("A-uuid", x: 0, pixelWidth: 3840), screenB])   // 分辨率 4K ↔ 1440p
+        rig.change(to: [screenA, screenB])                                    // Wake or unlock without topology change.
+        rig.change(to: [screen("A-uuid", x: 0, pixelWidth: 3840), screenB])   // Resolution changes between 4K and 1440p.
 
-        XCTAssertTrue(rig.restorer.snapshots.isEmpty, "拓扑未变不恢复")
-        XCTAssertTrue(rig.outcomes.items.isEmpty, "拓扑未变不弹提示也不收起")
+        XCTAssertTrue(rig.restorer.snapshots.isEmpty, "Unchanged topology does not restore")
+        XCTAssertTrue(rig.outcomes.items.isEmpty, "Unchanged topology does not alter prompts")
         XCTAssertEqual(triggerSteps(rig.spy.all),
                        ["baseline", "event", "debounce-settle", "event", "debounce-settle"],
-                       "链止于 debounce-settle")
+                       "Stop at debounce-settle")
         XCTAssertEqual(triggerResults(rig.spy.all), ["unchanged", "unchanged"])
         XCTAssertEqual(rig.scheduler.pendingCount, 0)
     }
 
-    /// 应用启动时不判定：建链时拓扑有自动预设也不恢复、不弹提示
+    /// Construction never restores or prompts, even when the startup topology has an Auto Preset.
     func testLaunchDoesNotJudge() throws {
         let rig = try rig(start: [screenA, screenB])
         try rig.addPreset("工作", on: [screenA, screenB])
@@ -415,11 +415,11 @@ final class TriggerChainTests: XCTestCase {
 
         XCTAssertTrue(rig.restorer.snapshots.isEmpty)
         XCTAssertTrue(rig.outcomes.items.isEmpty)
-        XCTAssertEqual(rig.scheduler.pendingCount, 0, "建链不排任何判定")
+        XCTAssertEqual(rig.scheduler.pendingCount, 0, "Construction schedules no evaluation")
         XCTAssertEqual(triggerSteps(rig.spy.all), ["baseline"])
     }
 
-    /// 快速拔→插回都落在防抖静默期内：settle 时已回到基线，仍按「拓扑变过」判定
+    /// A disconnect/reconnect within debounce still evaluates even if settle returns to the baseline.
     func testFastReplugWithinDebounceIsJudged() throws {
         let rig = try rig(start: [screenA, screenB])
         try rig.addPreset("工作", on: [screenA, screenB])
@@ -429,11 +429,11 @@ final class TriggerChainTests: XCTestCase {
         rig.chain.screenParametersChanged()
         rig.change(to: [screenA, screenB])
 
-        XCTAssertEqual(rig.restorer.snapshots.count, 1, "不被零动作分支吞掉")
+        XCTAssertEqual(rig.restorer.snapshots.count, 1, "Do not lose transient topology changes")
         XCTAssertEqual(triggerResults(rig.spy.all.filter { $0.contains("step=debounce-settle") }), ["changed"])
     }
 
-    // MARK: - 恢复中拓扑变化：中止本轮、记日志、按新拓扑重判
+    // MARK: - Changed topology cancels and reevaluates an active Restore
 
     func testTopologyChangeDuringRestoreCancelsRoundAndRejudges() throws {
         let rig = try rig(start: [screenA])
@@ -446,28 +446,28 @@ final class TriggerChainTests: XCTestCase {
             tokens.append(token)
             guard !fired.value else { return }
             fired.value = true
-            rig.topology.set([screenA, screenB, screenC])  // 恢复进行中第三块屏接入
+            rig.topology.set([screenA, screenB, screenC])  // Connect a third display during Restore.
             rig.chain.screenParametersChanged()
         }
 
         rig.change(to: [screenA, screenB])
 
-        XCTAssertEqual(tokens.items.first??.isCancelled, true, "恢复中拓扑变化 → 取消令牌")
+        XCTAssertEqual(tokens.items.first??.isCancelled, true, "Cancel active Restore when topology changes")
         let steps = triggerSteps(rig.spy.all)
-        XCTAssertTrue(steps.contains("restore-cancel"), "取消落日志")
-        XCTAssertTrue(steps.contains("restore-cancelled"), "本轮中止落日志")
+        XCTAssertTrue(steps.contains("restore-cancel"), "Log cancellation request")
+        XCTAssertTrue(steps.contains("restore-cancelled"), "Log cancelled completion")
         XCTAssertEqual(rig.restorer.snapshots.map { $0.windows.first?.bundleID }, ["双屏", "三屏"],
-                       "按新拓扑重判并恢复其自动预设")
+                       "Reevaluate and restore the new topology's Auto Preset")
         XCTAssertNil(rig.store.topology(key: rig.key([screenA, screenB]))?.lastRestoredPresetID,
-                     "被中止的轮次不记录最近恢复")
+                     "Cancelled rounds do not update last-restored")
         XCTAssertEqual(rig.store.topology(key: rig.key([screenA, screenB, screenC]))?.lastRestoredPresetID, three.id)
         XCTAssertEqual(rig.outcomes.items.compactMap {
             if case .autoRestored(let r) = $0 { return r.presetID } else { return nil }
-        }, [three.id], "被中止的轮次不产出告知")
+        }, [three.id], "Cancelled rounds produce no notice")
         _ = two
     }
 
-    /// 恢复中来了拓扑不变的事件（如插屏余震提前到达）：不取消，恢复结束后重判
+    /// An unchanged event during Restore does not cancel; reevaluate after completion.
     func testUnchangedTopologyEventDuringRestoreDoesNotCancel() throws {
         let rig = try rig(start: [screenA])
         try rig.addPreset("双屏", on: [screenA, screenB])
@@ -485,9 +485,9 @@ final class TriggerChainTests: XCTestCase {
         XCTAssertFalse(triggerSteps(rig.spy.all).contains("restore-cancel"))
     }
 
-    // MARK: - 拓扑再变：旧提示即刻作废（spec §6.2）
+    // MARK: - Immediately invalidate old prompts on topology change
 
-    /// 拓扑变化事件一到（防抖/稳定判据之前）就发 topologyChanging，开着的旧提示不再可点；每轮变化只发一次
+    /// Emit topologyChanging once before debounce/stability, preventing stale prompt clicks.
     func testTopologyChangeEventInvalidatesPromptBeforeDebounce() throws {
         let rig = try rig(start: [screenA, screenB])
         try rig.addPreset("单屏", on: [screenA], auto: false)
@@ -495,16 +495,16 @@ final class TriggerChainTests: XCTestCase {
 
         rig.topology.set([screenA])
         rig.chain.screenParametersChanged()
-        XCTAssertEqual(rig.outcomes.items, [.topologyChanging], "事件到达即作废旧提示，不等防抖")
+        XCTAssertEqual(rig.outcomes.items, [.topologyChanging], "Invalidate immediately at event arrival")
 
-        rig.chain.screenParametersChanged()  // 二段事件：同一轮变化不重复发
+        rig.chain.screenParametersChanged()  // A second event in the same round must not repeat invalidation.
         rig.scheduler.runUntilIdle()
 
         let topology = try XCTUnwrap(rig.store.topology(key: rig.key([screenA])))
         XCTAssertEqual(rig.outcomes.items, [.topologyChanging, .promptNeeded(topology)])
     }
 
-    /// 事件时拓扑源尚未反映变化：settle 判出「变了」时补发 topologyChanging（先于判定结果）
+    /// If topology changes become visible only at settle, emit topologyChanging before the final decision.
     func testLateTopologyChangeInvalidatesPromptAtSettle() throws {
         let rig = try rig(start: [screenA, screenB])
         rig.makeChain()
@@ -517,7 +517,7 @@ final class TriggerChainTests: XCTestCase {
         XCTAssertEqual(rig.outcomes.items, [.topologyChanging, .dismissPrompt])
     }
 
-    // MARK: - Space 稳定判据
+    // MARK: - Space stability
 
     func testSpaceInstabilityRestartsConsecutiveRounds() throws {
         let rig = try rig(start: [screenA], spaces: FakeSpaceLists(queue: [["A#1#0"], ["A#2#0"], ["A#2#0"]]))
@@ -531,7 +531,7 @@ final class TriggerChainTests: XCTestCase {
                        ["sampled", "changed", "stable"])
     }
 
-    /// Space 列表长期不可用 → 稳定判据放弃采样，但这次拓扑变化照样判定（spec §5.1「任何拓扑变化都判定」）
+    /// Unavailable Space data reaches the sampling bound and still evaluates the changed topology.
     func testStabilityGiveUpOnUnavailableSpacesStillJudges() throws {
         let rig = try rig(start: [screenA], spaces: FakeSpaceLists(queue: [nil]))
         try rig.addPreset("工作", on: [screenA, screenB], auto: false)
@@ -540,12 +540,12 @@ final class TriggerChainTests: XCTestCase {
         rig.change(to: [screenA, screenB])
 
         let topology = try XCTUnwrap(rig.store.topology(key: rig.key([screenA, screenB])))
-        XCTAssertEqual(rig.outcomes.items.last, .promptNeeded(topology), "放弃采样后仍按当前拓扑判定")
+        XCTAssertEqual(rig.outcomes.items.last, .promptNeeded(topology), "Evaluate current topology after sampling is exhausted")
         XCTAssertTrue(rig.spy.all.contains { $0.contains("step=space-stable") && $0.contains("result=give-up") })
         XCTAssertEqual(rig.scheduler.pendingCount, 0)
     }
 
-    /// Space 持续抖动超上限 → 放弃采样后照样判定；新拓扑无预设 → 收起开着的提示（不留旧提示）
+    /// Continuously changing Spaces also reach the bound; absent presets dismiss the stale prompt.
     func testStabilityGiveUpOnChurnStillJudges() throws {
         let churn = (0..<TriggerChainConstants.spaceStableMaxSamples).map { ["s\($0)"] as [String]? }
         let rig = try rig(start: [screenA, screenB], spaces: FakeSpaceLists(queue: churn))
@@ -559,7 +559,7 @@ final class TriggerChainTests: XCTestCase {
         XCTAssertTrue(rig.restorer.snapshots.isEmpty)
     }
 
-    /// 稳定判据进行中来了拓扑不变的新事件：防抖重置后回到采样继续，不落零动作分支
+    /// An unchanged event during stability sampling resumes sampling after debounce instead of discarding the change.
     func testEventDuringStabilizingResumesStability() throws {
         let rig = try rig(start: [screenA])
         try rig.addPreset("工作", on: [screenA, screenB])
@@ -567,8 +567,8 @@ final class TriggerChainTests: XCTestCase {
 
         rig.topology.set([screenA, screenB])
         rig.chain.screenParametersChanged()
-        rig.scheduler.step()                 // 防抖 → settle changed → space r1 采样
-        rig.chain.screenParametersChanged()  // 二段事件
+        rig.scheduler.step()                 // Debounce settles the change and samples stability round one.
+        rig.chain.screenParametersChanged()  // Second-stage screen event.
         rig.scheduler.runUntilIdle()
 
         XCTAssertEqual(rig.restorer.snapshots.count, 1)
@@ -578,7 +578,7 @@ final class TriggerChainTests: XCTestCase {
         XCTAssertTrue(rig.spy.all.filter { $0.contains("step=debounce-settle") }[1].contains("resume=stability"))
     }
 
-    // MARK: - 完成计数、降级附注、失败
+    // MARK: - Counts, degradation, and failures
 
     func testAutoRestoreFailureReportsFailureAndDoesNotRecord() throws {
         let rig = try rig(start: [screenA])
@@ -589,10 +589,10 @@ final class TriggerChainTests: XCTestCase {
         rig.change(to: [screenA, screenB])
 
         guard case .autoRestored(let restored)? = rig.judgements.first else {
-            return XCTFail("应产出自动恢复结果（含失败）：\(rig.outcomes.items)")
+            return XCTFail("Expected Auto Restore outcome including failure")
         }
-        XCTAssertEqual(restored.notice.title, "恢复失败")
-        XCTAssertEqual(restored.notice.body, "恢复失败：undoSnapshotWriteFailed(\"disk-full\")")
+        XCTAssertEqual(restored.notice.title(localization: Localization(language: .simplifiedChinese)), "恢复失败")
+        XCTAssertEqual(restored.notice.body(localization: Localization(language: .simplifiedChinese)), "恢复失败：无法保存回滚快照，未移动任何窗口。详情：disk-full")
         XCTAssertNil(rig.store.topology(key: rig.key([screenA, screenB]))?.lastRestoredPresetID)
         XCTAssertTrue(triggerSteps(rig.spy.all).contains("restore-failed"))
         XCTAssertEqual(rig.scheduler.pendingCount, 0)
@@ -607,18 +607,18 @@ final class TriggerChainTests: XCTestCase {
         let topology = rig.topology, outcomes = rig.outcomes
         let chain = TriggerChain(presets: rig.store, restorer: rig.restorer, spaces: rig.spaces,
                                  topologyProvider: { topology.observed }, clock: rig.clock, scheduler: rig.scheduler,
-                                 log: collector, degradeCollector: collector, onOutcome: { outcomes.append($0) })
+                                 log: collector, degradeCollector: collector, onOutcome: { outcomes.append($0) }, localization: Localization(language: .simplifiedChinese))
 
         topology.set([screenA, screenB])
         chain.screenParametersChanged()
         rig.scheduler.runUntilIdle()
 
         guard case .autoRestored(let restored)? = outcomes.items.last else { return XCTFail("\(outcomes.items)") }
-        XCTAssertEqual(restored.notice.degradedLayerNames, ["Space 归属"])
-        XCTAssertTrue(restored.hasOtherPresets, "拓扑下还有其他预设 → 告知附「改用其他预设…」")
+        XCTAssertEqual(restored.notice.degradedLayerNames, ["桌面归属"])
+        XCTAssertTrue(restored.hasOtherPresets, "Offer alternate presets when the topology has others")
     }
 
-    /// 票 17：全屏应用卡在其他屏（后台退出全屏不可达，L3 skip fullscreen-on-other-display）→ 附可操作提示
+    /// Fullscreen apps on other displays add guidance to exit fullscreen and restore again.
     func testFullscreenOnOtherDisplayAddsActionableNote() throws {
         let rig = try rig(start: [screenA])
         try rig.addPreset("工作", on: [screenA, screenB])
@@ -630,20 +630,20 @@ final class TriggerChainTests: XCTestCase {
         let topology = rig.topology, outcomes = rig.outcomes
         let chain = TriggerChain(presets: rig.store, restorer: rig.restorer, spaces: rig.spaces,
                                  topologyProvider: { topology.observed }, clock: rig.clock, scheduler: rig.scheduler,
-                                 log: collector, degradeCollector: collector, onOutcome: { outcomes.append($0) })
+                                 log: collector, degradeCollector: collector, onOutcome: { outcomes.append($0) }, localization: Localization(language: .simplifiedChinese))
 
         topology.set([screenA, screenB])
         chain.screenParametersChanged()
         rig.scheduler.runUntilIdle()
 
         guard case .autoRestored(let restored)? = outcomes.items.last else { return XCTFail("\(outcomes.items)") }
-        XCTAssertEqual(restored.notice.degradeNote,
-                       "本次 Space 归属层失效（几何已恢复）；2 个全屏应用在其他屏幕上，退出全屏后可再次恢复")
-        XCTAssertEqual(restored.notice.body, "恢复完成：3 窗口归位、2 跳过、0 失败；"
-            + "本次 Space 归属层失效（几何已恢复）；2 个全屏应用在其他屏幕上，退出全屏后可再次恢复")
+        XCTAssertEqual(restored.notice.degradeNote(localization: Localization(language: .simplifiedChinese)),
+                       "本次无法使用的功能：桌面归属（已恢复位置和大小）；2 个全屏应用在其他屏幕上，退出全屏后可再次恢复")
+        XCTAssertEqual(restored.notice.body(localization: Localization(language: .simplifiedChinese)), "恢复完成：3 窗口归位、2 跳过、0 失败；"
+            + "本次无法使用的功能：桌面归属（已恢复位置和大小）；2 个全屏应用在其他屏幕上，退出全屏后可再次恢复")
     }
 
-    // MARK: - 手动恢复（提示「恢复」/ 子菜单；与自动恢复同一管线）
+    // MARK: - Shared manual Restore pipeline
 
     func testRestorePresetManuallyRecordsAndNotifies() throws {
         let rig = try rig(start: [screenA, screenB])
@@ -655,12 +655,12 @@ final class TriggerChainTests: XCTestCase {
 
         XCTAssertEqual(rig.restorer.snapshots.map { $0.windows.first?.bundleID }, ["演示"])
         XCTAssertEqual(notice?.trigger, .manual)
-        XCTAssertEqual(rig.notices.items, [notice].compactMap { $0 }, "手动恢复完成通知经 onNotice")
+        XCTAssertEqual(rig.notices.items, [notice].compactMap { $0 }, "Manual completion delivers through onNotice")
         XCTAssertEqual(rig.store.topology(key: rig.key([screenA, screenB]))?.lastRestoredPresetID, demo.id)
-        XCTAssertFalse(triggerSteps(rig.spy.all).contains("event"), "手动入口不经屏幕事件")
+        XCTAssertFalse(triggerSteps(rig.spy.all).contains("event"), "Manual Restore does not require a screen event")
     }
 
-    /// 仅当前拓扑：提示弹出后拓扑已变 → 不恢复
+    /// Reject a prompt whose topology changed after presentation.
     func testRestorePresetForOtherTopologyIsRejected() throws {
         let rig = try rig(start: [screenA])
         let preset = try rig.addPreset("工作", on: [screenA, screenB])
@@ -671,7 +671,7 @@ final class TriggerChainTests: XCTestCase {
         XCTAssertTrue(rig.spy.all.contains { $0.contains("result=topology-mismatch") })
     }
 
-    /// 未就绪在同步/异步手动入口均拒绝，且不占相位或排队；恢复权限后仍可受理。
+    /// Both manual entry points reject Not Ready without claiming or enqueueing; restored permissions allow later acceptance.
     func testManualRestoreRejectsNotReadyBeforeEnqueueAndRecovers() throws {
         let rig = try rig(start: [screenA, screenB])
         let work = try rig.addPreset("工作", on: [screenA, screenB])
@@ -692,7 +692,7 @@ final class TriggerChainTests: XCTestCase {
         XCTAssertEqual(rig.store.topology(key: key)?.lastRestoredPresetID, work.id)
     }
 
-    /// 菜单路径（恢复预设子菜单）：选择在调用线程，管线经注入执行器
+    /// Manual selection happens on the caller thread; pipeline execution uses the injected executor.
     func testRestorePresetAsyncRunsViaEnqueue() throws {
         let rig = try rig(start: [screenA, screenB])
         try rig.addPreset("工作", on: [screenA, screenB])
@@ -707,7 +707,7 @@ final class TriggerChainTests: XCTestCase {
         XCTAssertEqual(rig.store.topology(key: rig.key([screenA, screenB]))?.lastRestoredPresetID, demo.id)
     }
 
-    /// 预设已不存在（菜单打开后在主窗口删掉）：不恢复
+    /// Reject presets deleted after menu construction.
     func testRestoreMissingPresetReturnsNil() throws {
         let rig = try rig(start: [screenA, screenB])
         try rig.addPreset("工作", on: [screenA, screenB])
@@ -717,7 +717,7 @@ final class TriggerChainTests: XCTestCase {
         XCTAssertTrue(rig.spy.all.contains { $0.contains("result=no-preset") })
     }
 
-    /// 防抖进行中被手动恢复抢占：挂起的判定作废，恢复结束后按当前拓扑重判（拓扑变化不丢）
+    /// Manual Restore preempts debounce; invalidate old callbacks and reevaluate afterward without losing topology changes.
     func testManualRestoreDuringDebounceRejudgesAfterwards() throws {
         let rig = try rig(start: [screenA, screenB])
         let two = try rig.addPreset("双屏", on: [screenA, screenB])
@@ -725,16 +725,16 @@ final class TriggerChainTests: XCTestCase {
         rig.makeChain()
 
         rig.topology.set([screenA])
-        rig.chain.screenParametersChanged()        // 拔屏事件，防抖中
-        rig.topology.set([screenA, screenB])       // 用户随即插回并从提示点「恢复」
+        rig.chain.screenParametersChanged()        // Disconnect event starts debounce.
+        rig.topology.set([screenA, screenB])       // Reconnect immediately, then choose Restore from the prompt.
         rig.chain.restorePreset(id: two.id, topologyKey: rig.key([screenA, screenB]))
         rig.scheduler.runUntilIdle()
 
         XCTAssertEqual(rig.restorer.snapshots.map { $0.windows.first?.bundleID }, ["双屏", "双屏"],
-                       "手动恢复后重判：快速拔插按拓扑变过判定 → 自动预设")
+                       "After manual Restore, reevaluate the transient topology change and its Auto Preset")
     }
 
-    /// 恢复进行中再入手动入口：ignored 落日志、不二次恢复，并告知调用方「恢复进行中」
+    /// Reentrant manual Restore logs ignored, performs no second round, and returns the busy reason.
     func testManualReentryWhileRestoringIsIgnored() throws {
         let rig = try rig(start: [screenA, screenB])
         let work = try rig.addPreset("工作", on: [screenA, screenB])
@@ -743,14 +743,14 @@ final class TriggerChainTests: XCTestCase {
         let reentry = Recorder<ManualRestoreRejection?>()
         rig.restorer.onRestore = { [rig] _ in reentry.append(rig.chain.restorePresetAsync(id: work.id, topologyKey: key)) }
 
-        XCTAssertNil(rig.chain.restorePresetAsync(id: work.id, topologyKey: key), "受理 = 无拒绝原因")
+        XCTAssertNil(rig.chain.restorePresetAsync(id: work.id, topologyKey: key), "Accepted means no rejection reason")
 
         XCTAssertEqual(rig.restorer.snapshots.count, 1)
         XCTAssertEqual(reentry.items, [.restoreInProgress])
         XCTAssertEqual(triggerSteps(rig.spy.all).filter { $0 == "ignored" }.count, 1)
     }
 
-    /// 异步手动入口被拒时返回原因（提示/菜单/主窗口据此告知用户，选择不静默丢失）
+    /// Async rejections return reasons for prompt/menu/Main Window presentation.
     func testRestorePresetAsyncReportsRejectionReason() throws {
         let rig = try rig(start: [screenA])
         let two = try rig.addPreset("双屏", on: [screenA, screenB])
@@ -767,16 +767,15 @@ final class TriggerChainTests: XCTestCase {
     }
 }
 
-// MARK: - 余震重放（spec §5.1 判据：插屏后 macOS 二次挪窗仍需兜底 → 保留，绑定同一预设）
+// MARK: - Bounded aftershock replay reuses the pinned preset
 
-/// 实测缺陷（11-03 08:42/08:43）：插屏后 macOS 2–6s 再发一次屏幕事件（拓扑不变）并重排窗口，
-/// 覆盖刚完成的恢复。期望：自动恢复后的余震窗内，拓扑不变的 settle 用同一预设快照重放（保留回滚快照、不重复告知）。
+/// After macOS rearranges windows shortly after reconnection, replay the same Auto Preset without replacing Undo or repeating notices.
 final class TriggerChainAftershockTests: XCTestCase {
     private func makeRig() throws -> Rig {
         let rig = Rig(start: [screenA], dir: try makeTempDir())
         try rig.addPreset("工作", on: [screenA, screenB])
         rig.makeChain()
-        rig.change(to: [screenA, screenB])  // 首轮自动恢复
+        rig.change(to: [screenA, screenB])  // Initial Auto Restore.
         return rig
     }
 
@@ -788,26 +787,26 @@ final class TriggerChainAftershockTests: XCTestCase {
 
     func testAftershockWithinWindowReappliesSamePresetPreservingUndoWithoutSecondOutcome() throws {
         let rig = try makeRig()
-        try rig.addPreset("后来存的", on: [screenA, screenB], auto: true)  // 重放绑定首轮预设，不跟随新自动
+        try rig.addPreset("后来存的", on: [screenA, screenB], auto: true)  // Replay pins the original preset instead of following a newly automatic preset.
         let before = rig.spy.all.count
 
         lateEvent(rig, after: 2)
 
         XCTAssertEqual(rig.restorer.snapshots.map { $0.windows.first?.bundleID }, ["工作", "工作"])
-        XCTAssertEqual(rig.restorer.preserveUndoFlags, [false, true], "重放不得覆盖首轮的回滚快照")
-        XCTAssertEqual(rig.judgements.count, 1, "重放不重复告知")
+        XCTAssertEqual(rig.restorer.preserveUndoFlags, [false, true], "Replay preserves the original Undo Snapshot")
+        XCTAssertEqual(rig.judgements.count, 1, "Replay does not repeat notices")
         let lines = Array(rig.spy.all.dropFirst(before))
         XCTAssertEqual(triggerSteps(lines), ["event", "debounce-settle", "aftershock-reapply", "space-stable",
                                              "restore-start", "restore-done"])
         let stamps = triggerTimestamps(lines)
         XCTAssertEqual(stamps[4].timeIntervalSince(stamps[0]), TriggerChainConstants.aftershockDebounceQuietPeriod,
-                       accuracy: 0.001, "余震走短防抖，签名与上次开火一致即开火")
+                       accuracy: 0.001, "Aftershocks use short debounce and trigger on a matching prior signature")
     }
 
     func testEventAfterWindowIsZeroAction() throws {
         let rig = try makeRig()
         lateEvent(rig, after: TriggerChainConstants.aftershockWindow + 5)
-        XCTAssertEqual(rig.restorer.snapshots.count, 1, "余震窗外的拓扑不变事件零动作")
+        XCTAssertEqual(rig.restorer.snapshots.count, 1, "Unchanged events outside the aftershock window do nothing")
     }
 
     func testReapplyIsCappedPerRestore() throws {
@@ -816,7 +815,7 @@ final class TriggerChainAftershockTests: XCTestCase {
         XCTAssertEqual(rig.restorer.snapshots.count, 1 + TriggerChainConstants.aftershockMaxReapplies)
     }
 
-    /// 余震预判落空：事件时拓扑源尚未反映拔屏 → 补足普通防抖再判定
+    /// A false aftershock prediction extends to the ordinary debounce interval.
     func testMissedAftershockPredictionExtendsToNormalDebounce() throws {
         let rig = try makeRig()
         let before = rig.spy.all.count
@@ -835,18 +834,67 @@ final class TriggerChainAftershockTests: XCTestCase {
     func testTopologyChangeClearsAftershockState() throws {
         let rig = try makeRig()
         rig.clock.set(rig.clock.current.addingTimeInterval(1))
-        rig.change(to: [screenA])   // 恢复后立刻拔屏（单屏无预设）
+        rig.change(to: [screenA])   // Disconnect immediately after Restore; single display has no presets.
         rig.clock.set(rig.clock.current.addingTimeInterval(1))
-        rig.change(to: [screenA])   // 拓扑不变事件：不得重放双屏预设
+        rig.change(to: [screenA])   // An unchanged event must not replay the two-display preset.
         XCTAssertEqual(rig.restorer.snapshots.count, 1)
     }
 
-    /// 手动恢复作废余震记录（重放只兜底自动恢复）
+    /// Manual Restore invalidates automatic aftershock replay state.
     func testManualRestoreClearsAftershockState() throws {
         let rig = try makeRig()
         let preset = try XCTUnwrap(rig.store.topology(key: rig.key([screenA, screenB]))?.presets.first)
         rig.chain.restorePreset(id: preset.id, topologyKey: rig.key([screenA, screenB]))
         lateEvent(rig, after: 1)
-        XCTAssertEqual(rig.restorer.snapshots.count, 2, "手动恢复后的拓扑不变事件零动作")
+        XCTAssertEqual(rig.restorer.snapshots.count, 2, "Unchanged events after manual Restore do nothing")
+    }
+}
+
+final class RestoreLocalizationTests: XCTestCase {
+    func testTriggerFailureLocalizesNoticeButKeepsDiagnosticStable() throws {
+        for language in Language.allCases {
+            let rig = Rig(start: [screenA], dir: try makeTempDir())
+            let preset = try rig.addPreset("工作 / Demo", on: [screenA])
+            let localization = Localization(language: language)
+            rig.makeChain(localization: localization)
+            rig.restorer.error = RestoreEngineError.undoSnapshotWriteFailed("EIO /tmp/原名")
+            let notice = rig.chain.restorePreset(id: preset.id, topologyKey: rig.key([screenA]))
+            guard case .completed(let completion) = notice else { return XCTFail("Expected completion notice") }
+            XCTAssertEqual(completion.failureDetail,
+                RestoreEngineError.undoSnapshotWriteFailed("EIO /tmp/原名").message(localization: localization))
+            XCTAssertTrue(rig.spy.all.contains { $0.contains("step=restore-failed") && $0.contains("undoSnapshotWriteFailed") })
+            XCTAssertFalse(rig.spy.all.contains { $0.contains("恢复失败") || $0.contains("還原失敗") })
+            XCTAssertTrue(rig.spy.all.contains { $0.contains("step=notify") && $0.contains("detail=Restore failed") })
+        }
+    }
+
+    func testAuthoredEngineErrorsAreLocalizedWithoutTranslatingExternalDetails() {
+        let expected: [(Language, String)] = [(.english, "No active display"),
+            (.simplifiedChinese, "无活动显示器"), (.traditionalChinese, "沒有使用中的螢幕")]
+        for (language, message) in expected {
+            let localization = Localization(language: language)
+            XCTAssertEqual(RestoreEngineError.noActiveDisplay.message(localization: localization), message)
+            XCTAssertTrue(RestoreEngineError.undoSnapshotCorrupt("外部 EIO /tmp/原名")
+                .message(localization: localization).contains("外部 EIO /tmp/原名"))
+        }
+        XCTAssertEqual(String(describing: RestoreEngineError.noActiveDisplay), "noActiveDisplay")
+    }
+
+    func testCompletionNoticeUsesSelectedLanguageAndPreservesExternalDetail() {
+        let expected: [(Language, String, String)] = [
+            (.english, "Restore complete", "Windows restored: 12; skipped: 1; failed: 0"),
+            (.simplifiedChinese, "恢复完成", "12 窗口归位、1 跳过、0 失败"),
+            (.traditionalChinese, "還原完成", "12 個視窗已還原、1 個略過、0 個失敗"),
+        ]
+        for (language, title, tally) in expected {
+            let localization = Localization(language: language, region: Locale(identifier: "en_US"))
+            let notice = RestoreCompletionNotice(trigger: .manual, okCount: 12, skipCount: 1, failCount: 0,
+                                                  degradedLayerNames: [], failureDetail: nil)
+            XCTAssertEqual(notice.title(localization: localization), title)
+            XCTAssertEqual(notice.tallyText(localization: localization), tally)
+            let failure = RestoreCompletionNotice(trigger: .manual, okCount: 0, skipCount: 0, failCount: 0,
+                                                   degradedLayerNames: [], failureDetail: "外部 /tmp/原名: EIO")
+            XCTAssertTrue(failure.body(localization: localization).contains("外部 /tmp/原名: EIO"))
+        }
     }
 }
