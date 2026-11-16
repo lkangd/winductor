@@ -1,11 +1,31 @@
 import AppKit
 import XCTest
+import Localization
 @testable import MenubarKit
 
 final class PlaceholderMenuTests: XCTestCase {
+    func testNotReadyMenusAreLocalizedWithOnlySettingsAndQuitAvailable() {
+        let expected: [(Language, String, String)] = [
+            (.english, "Not Ready", "Settings"),
+            (.simplifiedChinese, "未就绪", "设置"),
+            (.traditionalChinese, "尚未就緒", "設定")
+        ]
+        for (language, status, settings) in expected {
+            var opened = false
+            let menu = PlaceholderMenu.build(onOpenSettings: { opened = true }, localization: Localization(language: language))
+            XCTAssertEqual(menu.items[0].title, status)
+            XCTAssertEqual(menu.items[7].title, settings)
+            XCTAssertTrue(menu.items[7].isEnabled)
+            _ = menu.items[7].target?.perform(menu.items[7].action!, with: menu.items[7])
+            XCTAssertTrue(opened)
+            XCTAssertFalse(menu.items[3].isEnabled)
+            XCTAssertFalse(menu.items[4].isEnabled)
+        }
+    }
+
     func testPlaceholderUsesRefreshedTreeWithSafeDisabledActions() throws {
-        let menu = PlaceholderMenu.build()
-        XCTAssertEqual(menu.items.map(\.title), ["状态行（占位）", "", "保存预设", "恢复预设", "撤销上次恢复", "", "管理预设…", "设置", "", "能力状态（占位）", "", "退出 Winductor"])
+        let menu = PlaceholderMenu.build(localization: Localization(language: .simplifiedChinese))
+        XCTAssertEqual(menu.items.map(\.title), ["未就绪", "", "保存预设", "恢复预设", "撤销上次恢复", "", "管理预设…", "设置", "", "需要授权", "", "退出 Winductor"])
         let save = try XCTUnwrap(menu.item(withTitle: "保存预设"))
         XCTAssertTrue(save.isEnabled)
         XCTAssertEqual(save.submenu?.items.map(\.title), ["保存新预设", "覆盖预设"])
@@ -19,7 +39,7 @@ final class PlaceholderMenuTests: XCTestCase {
     }
     func testSettingsIsAvailableAndRoutesWithoutEnablingPresetActions() throws {
         var opened = 0
-        let menu = PlaceholderMenu.build(onOpenSettings: { opened += 1 })
+        let menu = PlaceholderMenu.build(onOpenSettings: { opened += 1 }, localization: Localization(language: .simplifiedChinese))
         let settings = try XCTUnwrap(menu.item(withTitle: "设置"))
         XCTAssertTrue(settings.isEnabled)
         _ = settings.target?.perform(try XCTUnwrap(settings.action), with: settings)

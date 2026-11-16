@@ -4,16 +4,16 @@ import XCTest
 import Core
 import SnapshotEngine
 
-/// 极简可变盒（测试探针用；避免 harness 改成 final class 引用型）
+/// Minimal mutable box for test probes without changing harness value semantics.
 final class Unboxed<T> {
     var value: T
     init(_ value: T) { self.value = value }
 }
 
-// display-presets 票 03：保存预设流程的装配接线（未就绪门 = PermissionMonitor；恢复进行中 = SkyLightSession 独占）。
-// 接缝：RuntimeAssembly.makeSavePresetFlow 产物的 availability()。
+// Save-flow assembly: PermissionMonitor supplies readiness; SkyLightSession exclusivity means restoring (display-presets 03).
+// Seam: availability() on RuntimeAssembly.makeSavePresetFlow's result.
 final class RuntimeAssemblyTests: XCTestCase {
-    /// 可用性跟着观察者与恢复管线走：未就绪 → notReady；就绪 → available；管线独占中 → restoring
+    /// Availability follows permissions and exclusive restore ownership: notReady, available, restoring.
     func testLayoutCaptureAvailabilityFollowsMonitorAndRestorePipeline() throws {
         let granted = Unboxed(false)
         let monitor = PermissionMonitor(
@@ -29,18 +29,18 @@ final class RuntimeAssemblyTests: XCTestCase {
             spaces: nil,
             session: session,
             isMirrored: { false })
-        XCTAssertEqual(flow.availability(), .notReady, "未就绪时保存禁用")
+        XCTAssertEqual(flow.availability(), .notReady, "Saving is disabled while Not Ready")
 
         granted.value = true
         _ = monitor.checkNow()
-        XCTAssertEqual(flow.availability(), .available, "两项齐备后可保存")
+        XCTAssertEqual(flow.availability(), .available, "Saving is available once both permissions are granted")
 
         session.exclusive("restore") {
-            XCTAssertEqual(flow.availability(), .restoring, "恢复管线独占期间禁用")
+            XCTAssertEqual(flow.availability(), .restoring, "Disabled while the restore pipeline has exclusive ownership")
         }
     }
 
-    /// 保存与覆盖共用的拍快照：本应用自身窗口（如开着的主窗口）不入快照，其余窗口与拓扑原样
+    /// Shared Save/Overwrite capture excludes this app's windows while preserving all others and topology.
     func testSharedLayoutCaptureExcludesOwnWindows() throws {
         func window(_ bundleID: String) -> SnapshotWindow {
             SnapshotWindow(bundleID: bundleID, title: bundleID, siblingIndex: 0, displayUUID: "A",

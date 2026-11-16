@@ -1,30 +1,37 @@
+import Localization
 import AppKit
 
-// ScreenCaptureReconfirmGuide.swift — 屏幕录制重确认的菜单内被动引导（票 18，spec §8.4）。
-// 收回/失效时降回未就绪：状态行「屏幕录制权限需重新确认」点击直达系统设置 + 固定说明文案，不弹窗。
-// 文案为 §8.4 逐字引文（测试以独立字面量锁定）。
+// Passive screen-recording reconfirmation guidance in the menu (ticket 18, spec §8.4).
+// Revocation returns to Not Ready: clickable status opens System Settings alongside a disabled explanation; no popup.
+// Translated guidance preserves the behavior described by spec §8.4.
 
 public enum ScreenCaptureReconfirmGuide {
-    /// §8.4 状态行（点击直达系统设置的「录屏与系统录音」面板）
-    public static let statusLineTitle = "屏幕录制权限需重新确认"
-    /// §8.4 菜单内固定说明文案（逐字）
-    public static let noticeText = "macOS 会定期要求重新确认屏幕录制权限。请在系统设置中重新打开开关，然后重启应用。"
+    /// Clickable status line opens the Screen & System Audio Recording pane.
+    public static var statusLineTitle: String { statusLineTitle(localization: L10n.current) }
+    public static func statusLineTitle(localization: Localization) -> String {
+        localization.text("permission.reconfirmTitle", table: "Shell")
+    }
+    /// Passive menu explanation from spec §8.4.
+    public static var noticeText: String { noticeText(localization: L10n.current) }
+    public static func noticeText(localization: Localization) -> String {
+        localization.text("permission.reconfirmNotice", table: "Shell")
+    }
 
-    /// 构建重确认引导块：可点状态行 + 置灰说明行
-    public static func menuItems(statusLineTarget: AnyObject?, action: Selector) -> [NSMenuItem] {
-        let statusLine = NSMenuItem(title: statusLineTitle, action: action, keyEquivalent: "")
+    /// Build a clickable status line followed by a disabled explanatory line.
+    public static func menuItems(statusLineTarget: AnyObject?, action: Selector, localization: Localization = L10n.current) -> [NSMenuItem] {
+        let statusLine = NSMenuItem(title: statusLineTitle(localization: localization), action: action, keyEquivalent: "")
         statusLine.target = statusLineTarget
         statusLine.isEnabled = true
 
-        let notice = NSMenuItem(title: noticeText, action: nil, keyEquivalent: "")
+        let notice = NSMenuItem(title: noticeText(localization: localization), action: nil, keyEquivalent: "")
         notice.isEnabled = false
         return [statusLine, notice]
     }
 
-    /// 拼进占位菜单：替换索引 0 的「状态行（占位）」，引导块插其后，其余结构不动
-    public static func install(into menu: NSMenu, statusLineTarget: AnyObject?, action: Selector) {
-        let items = menuItems(statusLineTarget: statusLineTarget, action: action)
-        if let placeholderStatus = menu.items.first, placeholderStatus.title == "状态行（占位）" {
+    /// Replace the first placeholder status with the guidance block, preserving the rest of the menu.
+    public static func install(into menu: NSMenu, statusLineTarget: AnyObject?, action: Selector, localization: Localization = L10n.current) {
+        let items = menuItems(statusLineTarget: statusLineTarget, action: action, localization: localization)
+        if let placeholderStatus = menu.items.first, placeholderStatus.title == localization.text("menu.notReady", table: "Shell") {
             menu.removeItem(placeholderStatus)
         }
         for (offset, item) in items.enumerated() {

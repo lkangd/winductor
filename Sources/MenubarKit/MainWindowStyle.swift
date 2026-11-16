@@ -1,38 +1,39 @@
+import Localization
 import AppKit
 import SwiftUI
 
-// MainWindowStyle.swift — 统一主窗口的版式常量与共享小件（ui-refactor 票 03，spec §5.2/§5.3；数值取原型
-// Prototypes/UIRefactor Style.swift）。拓扑页（票 04）与授权窗（票 05/06）复用同一视觉语言：
-//   内容区顶部固定玻璃 header 高 50（票 10），页面内容从 header 下方 24 起、上滚时从 header 下穿过；左右内边距 32；
-//   分区标题 22 bold；字段标签 13 semibold；说明 12 次要色；分区间 Divider 上下各 20；
-//   设置行 = 粗体标签 + 行内控件同一行（间距 24），说明在下一行；内容区按钮统一 .bordered、同一 controlSize。
+// Shared Main Window layout constants and components (ui-refactor 03, spec §5.2/§5.3).
+// Values follow Prototypes/UIRefactor Style.swift and are shared by topology and permission pages.
+// A fixed 50pt glass header overlays scrolling content; content starts 24pt below it with 32pt horizontal insets.
+// Section titles use 22pt bold, fields 13pt semibold, captions 12pt secondary, and dividers 20pt vertical insets.
+// Settings controls share a row with 24pt spacing; captions follow below. Content buttons share bordered styling and control size.
 
 enum MainWindowMetrics {
     static let contentInset: CGFloat = 32
-    /// 页面首个分区距 header 底缘（原无 header 时距窗顶 40）
+    /// First section's gap below the header; previously 40pt below the window top without a header.
     static let contentTop: CGFloat = 24
-    /// 内容区固定 header 高度；红绿灯垂直中心与 header 标题中心同在 headerHeight / 2（票 10）
+    /// Fixed header height; traffic-light and title centers align at half this value.
     static let headerHeight: CGFloat = 50
     static let sidebarWidth: CGFloat = 150
-    /// 侧栏行左右内缩 = 行高亮底左缘；红绿灯关闭按钮左缘与之对齐（票 10）
+    /// Sidebar row inset also sets the leading edge of the close button.
     static let sidebarRowInset: CGFloat = 10
     static let sidebarRowHeight: CGFloat = 36
 }
 
-// MARK: - 环境
+// MARK: - Environment
 
 extension EnvironmentValues {
-    /// 窗口是否为前台 key 窗口（失焦时侧栏图标与文字转次要灰）
+    /// Whether this window is key; inactive sidebar icons and labels use secondary color.
     var isMainWindowKey: Bool { Self.isMainWindowKey(controlActiveState) }
 
-    /// 前台判定只认 .key（spec §5.2「前台（key）」）：同应用其他窗口（授权窗、NSAlert）为 key 时主窗口若报 .active，
-    /// 按失焦呈现
+    /// Only .key counts as foreground (spec §5.2); .active while a permission window or alert is key
+    /// still renders this window as inactive.
     static func isMainWindowKey(_ state: ControlActiveState) -> Bool { state == .key }
 }
 
-// MARK: - 内容区版式
+// MARK: - Content layout
 
-/// 内容区与 header 共用底色：浅色纯白，深色沿用系统窗口底色。
+/// Shared header/content background: white in light appearance, system window background in dark.
 struct MainContentBackground: View {
     static let color = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
@@ -42,7 +43,7 @@ struct MainContentBackground: View {
     var body: some View { Color(nsColor: Self.color) }
 }
 
-/// 内容区与 header 共用 1pt、primary 8% 的边框；不占用内容布局空间。
+/// Shared 1pt border at 8% primary opacity; overlays without occupying layout space.
 struct MainWindowSeparator: View {
     static let thickness: CGFloat = 1
     let axis: Axis
@@ -56,9 +57,9 @@ struct MainWindowSeparator: View {
     }
 }
 
-/// 内容区固定 header（票 10，参照 Swish）：高 50，左侧应用名 15pt bold 垂直居中、左缘与内容对齐；
-/// 无额外底色、底框与左框一致的轻玻璃（内容上滚时从下方穿过）。由 PageScroll 以 safeAreaInset 挂在内容区顶部，
-/// PageScroll 提供与页面滚动同步的只读模糊背景；内容从 header 下方起排、可滚到 header 之下
+/// Fixed content header (ui-refactor 10): 50pt high with a vertically centered, leading-aligned 15pt bold app name.
+/// PageScroll installs it with safeAreaInset; subtle glass has no extra background and borders match the left edge.
+/// A read-only blurred page copy tracks scrolling beneath the header.
 struct MainWindowHeader: View {
     var body: some View {
         Text("Winductor").font(.system(size: 15, weight: .bold))
@@ -66,14 +67,14 @@ struct MainWindowHeader: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: MainWindowMetrics.headerHeight)
             .overlay(alignment: .bottom) {
-                // 左边框由根视图通高绘制；横线让出 1pt，避免左下角半透明颜色叠加变深。
+                // The root draws the full-height left border; inset the horizontal line 1pt to avoid double opacity at the corner.
                 MainWindowSeparator(axis: .horizontal).padding(.leading, MainWindowSeparator.thickness)
             }
     }
 }
 
-/// 无系统自动边缘高光/描边的高斯背景。旧玻璃黑白阶跃的 10%→90% 过渡实测 43.5pt（sigma≈17pt）。
-/// 对页面的只读副本做一半半径的模糊；不使用私有 backdrop API，也不把整层 alpha 降低。
+/// Gaussian backdrop without automatic edge highlights; the prior 10%–90% transition measured 43.5pt (sigma≈17pt).
+/// Blur a read-only page copy at half that radius; avoid private backdrop APIs or reducing the entire layer's alpha.
 struct HeaderBackdrop<Content: View>: View {
     static var gaussianRadius: CGFloat { 8.5 }
     @ViewBuilder var content: () -> Content
@@ -97,7 +98,7 @@ struct HeaderBackdrop<Content: View>: View {
     }
 }
 
-/// 页面滚动骨架：左右 32、header 下方 24、底部 32，内容左对齐
+/// Scrollable page: 32pt horizontal/bottom inset and 24pt below the header, leading aligned.
 struct PageScroll<Content: View>: View {
     @ViewBuilder var content: () -> Content
     @State private var scrollOffset: CGFloat = -MainWindowMetrics.headerHeight
@@ -122,8 +123,8 @@ struct PageScroll<Content: View>: View {
                             HeaderBackdrop {
                                 ZStack(alignment: .topLeading) {
                                     MainContentBackground()
-                                    // 与 ScrollView 同宽、同偏移的只读页面，不参与命中测试或辅助功能。
-                                    // 固定纵向理想尺寸，避免 50pt 的裁切区压缩页面布局。
+                                    // Read-only page copy matches ScrollView width and offset; excluded from hit testing and accessibility.
+                                    // Preserve ideal vertical size so the 50pt clip does not compress page layout.
                                     page.fixedSize(horizontal: false, vertical: true)
                                         .offset(y: -scrollOffset)
                                 }
@@ -135,14 +136,14 @@ struct PageScroll<Content: View>: View {
     }
 }
 
-/// 分区标题 22pt bold
+/// 22pt bold section title.
 struct SectionTitle: View {
     let text: String
 
     var body: some View { Text(text).font(.system(size: 22, weight: .bold)) }
 }
 
-/// 分区标题行：标题 + 可选行尾控件（垂直居中）
+/// Section heading with an optional vertically centered trailing control.
 struct SectionHeader<Trailing: View>: View {
     let title: String
     @ViewBuilder var trailing: () -> Trailing
@@ -161,19 +162,19 @@ extension SectionHeader where Trailing == EmptyView {
     init(title: String) { self.init(title: title) { EmptyView() } }
 }
 
-/// 分区间分隔线（上下各 20）
+/// Divider with 20pt spacing above and below.
 struct SectionDivider: View {
     var body: some View { Divider().padding(.vertical, 20) }
 }
 
-/// 字段标签 13pt semibold
+/// 13pt semibold field label.
 struct FieldLabel: View {
     let text: String
 
     var body: some View { Text(text).font(.system(size: 13, weight: .semibold)) }
 }
 
-/// 说明 12pt 次要色，可折行
+/// Wrapping 12pt secondary caption.
 struct Caption: View {
     let text: String
 
@@ -182,28 +183,33 @@ struct Caption: View {
     }
 }
 
-/// Swish 式设置行：控件同一行（间距 24），说明在下一行
+/// Swish-style settings row: controls 24pt apart, caption below.
 struct SettingRow<Controls: View>: View {
     let caption: String
     @ViewBuilder var controls: () -> Controls
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 24) { controls() }.frame(minHeight: 22)
+            // Long system-language permission labels need a vertical fallback at the minimum window width.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 24) { controls() }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 12) { controls() }
+            }
+            .frame(minHeight: 22, alignment: .leading)
             Caption(text: caption)
         }
         .padding(.vertical, 8)
     }
 }
 
-/// 状态圆点（7pt）
+/// 7pt status dot.
 struct StatusDot: View {
     let color: Color
 
     var body: some View { Circle().fill(color).frame(width: 7, height: 7) }
 }
 
-/// 旧式原生按钮的可见底框与标签布局框有 1pt 差异；保持原生绘制/交互，只校正标签绘制位置。
+/// Legacy native button bezels and label frames differ by 1pt; adjust only label drawing, preserving native interaction.
 private struct ContentButtonStyle: PrimitiveButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         Button(role: configuration.role, action: configuration.trigger) {
@@ -213,16 +219,16 @@ private struct ContentButtonStyle: PrimitiveButtonStyle {
     }
 }
 
-/// 内容区按钮统一外观（.bordered + 同一 controlSize）
+/// Consistent bordered content buttons with one control size.
 extension View {
     func contentButtonStyle() -> some View {
         buttonStyle(ContentButtonStyle()).controlSize(.regular).font(.system(size: 13))
     }
 }
 
-// MARK: - 侧栏
+// MARK: - Sidebar
 
-/// 侧栏实底：浅色 #ecedee，深色 #2b2b2e
+/// Opaque sidebar background: #ecedee light, #2b2b2e dark.
 struct SidebarBackground: View {
     static let color = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
@@ -233,7 +239,7 @@ struct SidebarBackground: View {
     var body: some View { Color(nsColor: Self.color) }
 }
 
-/// 侧栏组名（11pt semibold 次要色）
+/// 11pt semibold secondary sidebar group label.
 struct SidebarGroupLabel: View {
     let text: String
 
@@ -244,8 +250,8 @@ struct SidebarGroupLabel: View {
     }
 }
 
-/// 侧栏行：单色图标（resizable 进 16×16 框）+ 13pt 文字，行高 36、左右 10、圆角 8；
-/// 前台：图标强调色，选中行强调色底 + 白色 semibold 字；失焦：图标与文字转次要灰，选中行 primary 7% 底 + semibold 字
+/// Sidebar row: 16×16 monochrome icon, 13pt text, 36pt height, 10pt horizontal inset, 8pt corner radius.
+/// Key selection uses accent fill and white semibold text; inactive rows use secondary color and 7% primary selection fill.
 struct SidebarRowView: View {
     let row: SidebarRow
     let isSelected: Bool
@@ -276,15 +282,16 @@ struct SidebarRowView: View {
     }
 }
 
-/// 侧栏底部「退出」：常态次要色，悬停时图标与文字变红；点击退出应用
+/// Sidebar Quit action: secondary normally, red icon and text on hover.
 struct SidebarQuitButton: View {
+    var localization: Localization = L10n.current
     @State private var isHovering = false
 
     var body: some View {
         Button { NSApplication.shared.terminate(nil) } label: {
             HStack(spacing: 8) {
                 Image(systemName: "power").resizable().scaledToFit().frame(width: 14, height: 14)
-                Text("退出").font(.system(size: 13))
+                Text(localization.text("sidebar.quit", table: "Shell")).font(.system(size: 13))
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 11)
@@ -294,6 +301,6 @@ struct SidebarQuitButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        .help("退出 Winductor")
+        .help(localization.text("menu.quit", table: "Shell"))
     }
 }

@@ -1,9 +1,9 @@
 import Foundation
 import UserNotifications
 
-// SystemNotifier.swift — 系统通知投递（票 19，spec §8.5「结束发一条系统通知」/§8.6 两段式撤销通知）。
-// 生产实现：UNUserNotificationCenter（系统单例，注入 SystemNotifying 协议——单测走 fake）。
-// 首次投递前请求 alert 授权（菜单栏 agent 亦可投通知；用户拒绝则静默，不阻塞恢复/撤销管线）。
+// System notifications for restore completion (spec §8.5) and two-stage Undo (§8.6).
+// Production uses UNUserNotificationCenter behind SystemNotifying; tests inject a fake.
+// Request alert authorization before first delivery; denial stays silent and never blocks Restore or Undo.
 
 public final class UserNotificationPoster: SystemNotifying {
     private let center: UNUserNotificationCenter
@@ -23,7 +23,7 @@ public final class UserNotificationPoster: SystemNotifying {
         center.add(request)
     }
 
-    /// 仅首投请求一次授权（.alert；拒绝/失败静默——通知是不可达的呈现增强，不是恢复语义）
+    /// Request authorization only once. Notifications supplement presentation; denial or delivery failure does not change restore semantics.
     private func requestAuthorizationIfNeeded() {
         lock.lock()
         let first = !authorizationRequested

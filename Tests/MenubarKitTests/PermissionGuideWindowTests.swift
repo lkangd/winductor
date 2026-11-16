@@ -1,12 +1,13 @@
 import AppKit
 import SwiftUI
 import XCTest
+import Localization
 @testable import MenubarKit
 
-// 票 18 起、ui-refactor 票 05 改写：授权窗测试（spec §6 逐字文案 + 推进行为 + 窗口形态）。
-// 接缝：PermissionGuideWindow 的公开产物——呈现文本（visibleTexts/statusTexts）、按钮可见性、
-//       行尾【打开系统设置】与底部【立即重启】的点击入口（视图按钮同走 press* 方法；注入闭包捕获）。
-// 独立事实来源：spec §6 引文（测试自带字面量，不用实现常量自证）。
+// Permission window tests (ticket 18, rewritten in ui-refactor 05): text, updates, and window shape.
+// Public seams: visible/status text, button visibility, and row/footer actions.
+// View buttons use the same press methods; injected closures capture settings and restart requests.
+// Expected copy uses independent spec §6 literals.
 final class PermissionGuideWindowTests: XCTestCase {
     private var openedSettings: [PermissionMonitor.Kind] = []
     private var relaunchCount = 0
@@ -16,7 +17,8 @@ final class PermissionGuideWindowTests: XCTestCase {
         openedSettings = []
         relaunchCount = 0
         guide = PermissionGuideWindow(
-            paneNames: .forSystem(OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)),
+            localization: Localization(language: .simplifiedChinese),
+            paneNames: .forSystem(OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0), preferredLanguages: ["zh-Hans"]),
             openSettings: { [unowned self] kind in self.openedSettings.append(kind) },
             relaunch: { [unowned self] in self.relaunchCount += 1 }
         )
@@ -27,7 +29,7 @@ final class PermissionGuideWindowTests: XCTestCase {
                                  screenCaptureNeedsReconfirm: false)
     }
 
-    /// §6 全文逐字：页头标题与说明、两项名称/说明/路径（macOS 15 口径，票 09）、底部等待提示
+    /// Full initial copy includes header, macOS 15 permission names/paths, and waiting caption.
     func testSpec6TextsVerbatim() {
         let texts = guide.visibleTexts
         XCTAssertTrue(texts.contains("授权 Winductor"))
@@ -42,21 +44,21 @@ final class PermissionGuideWindowTests: XCTestCase {
         XCTAssertEqual(guide.settingsButtonTitle, "打开系统设置")
     }
 
-    /// 初始态（未授权）：两个【打开系统设置】可见，底部等待提示，【立即重启】隐藏
+    /// Initially both settings buttons are visible, waiting guidance is shown, and Restart Now is hidden.
     func testInitialStateIsWaitingWithoutRestart() {
         XCTAssertEqual(guide.statusTexts, ["授权后这里会自动更新。"])
         XCTAssertEqual(guide.visibleSettingsButtons, [.accessibility, .screenCapture])
         XCTAssertFalse(guide.isRestartButtonVisible)
     }
 
-    /// 行尾【打开系统设置】→ 深链各自面板
+    /// Each row action opens its own pane.
     func testSettingsButtonsRouteToTheirPanels() {
         guide.pressOpenSettings(.accessibility)
         guide.pressOpenSettings(.screenCapture)
         XCTAssertEqual(openedSettings, [.accessibility, .screenCapture])
     }
 
-    /// 已授权一项：该行按钮换「已授权」（不可点），路径行消失；另一行照旧
+    /// A granted row loses its path and button; the other remains unchanged.
     func testOneGrantedHidesThatRowsButton() {
         guide.update(status: status(accessibility: true, screenCapture: false), hasBeenNotReady: true)
         XCTAssertEqual(guide.visibleSettingsButtons, [.screenCapture])
@@ -69,7 +71,7 @@ final class PermissionGuideWindowTests: XCTestCase {
         XCTAssertFalse(guide.isRestartButtonVisible)
     }
 
-    /// 两项齐备：底部条换「两项授权已齐备」/「重启 Winductor 后生效。」+【立即重启】，能干净重启
+    /// Both granted shows restart guidance and a working Restart Now action.
     func testReadyShowsRestartPromptAndRelaunch() {
         guide.update(status: status(accessibility: true, screenCapture: true), hasBeenNotReady: true)
         XCTAssertEqual(guide.statusTexts, ["两项授权已齐备", "重启 Winductor 后生效。"])
@@ -81,7 +83,7 @@ final class PermissionGuideWindowTests: XCTestCase {
         XCTAssertEqual(relaunchCount, 1)
     }
 
-    /// 启动即就绪后按需打开：底部条「两项授权已齐备」/「Winductor 已可正常保存和恢复布局。」，无【立即重启】、入口不响应
+    /// Ready since launch shows normal-use guidance; Restart Now stays hidden and inert.
     func testAlreadyReadyShowsNoRestart() {
         guide.update(status: status(accessibility: true, screenCapture: true), hasBeenNotReady: false)
         XCTAssertEqual(guide.statusTexts, ["两项授权已齐备", "Winductor 已可正常保存和恢复布局。"])
@@ -90,13 +92,13 @@ final class PermissionGuideWindowTests: XCTestCase {
         XCTAssertEqual(relaunchCount, 0)
     }
 
-    /// 未齐备时重启入口不响应（按钮不可见）
+    /// The hidden restart entry point does nothing while waiting.
     func testRestartIgnoredWhileWaiting() {
         guide.pressRestart()
         XCTAssertEqual(relaunchCount, 0)
     }
 
-    /// 齐备后又失一项（重启前被收回）：回到等待提示并隐藏重启按钮
+    /// Revoking a permission before restart returns to waiting and hides Restart Now.
     func testNotReadyAgainHidesRestart() {
         guide.update(status: status(accessibility: true, screenCapture: true), hasBeenNotReady: true)
         guide.update(status: status(accessibility: true, screenCapture: false), hasBeenNotReady: true)
@@ -105,7 +107,7 @@ final class PermissionGuideWindowTests: XCTestCase {
         XCTAssertEqual(guide.visibleSettingsButtons, [.screenCapture])
     }
 
-    /// 窗口形态（§6）：SwiftUI 宿主、宽 580、透明标题栏（内容铺满）、浮层、关闭不释放
+    /// Window shape: SwiftUI host, 580pt width, transparent full-size title bar, floating level, retained after close.
     func testWindowShape() {
         let window = guide.window
         XCTAssertTrue(window.contentView is NSHostingView<PermissionGuideView>)
@@ -117,7 +119,7 @@ final class PermissionGuideWindowTests: XCTestCase {
         XCTAssertEqual(window.level, .floating)
     }
 
-    /// 票 09 上下留白：内容铺进透明标题栏（宿主不再让出标题栏安全区，窗高 = 内容高），页头留白仍在红绿灯下缘之下
+    /// Content extends into the title bar with equal edge spacing; header still clears traffic lights (ticket 09).
     func testHeaderSpaceClearsTrafficLightsWithoutTitlebarInset() throws {
         let window = guide.window
         let host = try XCTUnwrap(window.contentView as? NSHostingView<PermissionGuideView>)
@@ -125,10 +127,10 @@ final class PermissionGuideWindowTests: XCTestCase {
         XCTAssertEqual(window.frame.height, host.fittingSize.height)
         let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
         let lightsBottomFromTop = window.frame.height - close.convert(close.bounds, to: nil).minY
-        XCTAssertLessThan(lightsBottomFromTop + 6, PermissionGuideMetrics.edgeSpace, "页头与红绿灯至少隔 6pt")
+        XCTAssertLessThan(lightsBottomFromTop + 6, PermissionGuideMetrics.edgeSpace, "Keep at least 6pt between the header and traffic lights")
     }
 
-    /// 授权页页头与关于页同用透明主体：没有合成白底或描边。
+    /// Permission and About headers share the transparent subject without a composed white background or outline.
     func testHeaderIconUsesTransparentSubject() throws {
         let icon = try XCTUnwrap(PermissionGuideView.headerIcon)
         XCTAssertTrue(icon === BrandAssets.appIconSubject())
@@ -136,7 +138,7 @@ final class PermissionGuideWindowTests: XCTestCase {
         XCTAssertEqual(rep.colorAt(x: 590, y: 40)?.alphaComponent ?? 1, 0, accuracy: 0.01)
     }
 
-    /// 透明主体的 alpha 重心略低于几何中心（独立像素测量为 0.5452），不能继续只对齐 64pt 画布。
+    /// Independent pixel measurement places the alpha centroid at 0.5452, below the geometric center of the 64pt canvas.
     func testHeaderAlignmentUsesVisibleIconCenter() throws {
         let icon = try XCTUnwrap(BrandAssets.appIconSubject())
         let centroid = PermissionHeaderAlignment.alphaCentroidY(icon)
@@ -144,10 +146,10 @@ final class PermissionGuideWindowTests: XCTestCase {
         let visibleHeight = 64.0 * 696 / 841
         let expected = (64 - visibleHeight) / 2 + visibleHeight * 0.5452
         XCTAssertEqual(PermissionHeaderAlignment.iconCenter(icon, side: 64), expected, accuracy: 0.01)
-        XCTAssertGreaterThan(expected, 34, "按画布中心 32pt 对齐会显得图标下沉")
+        XCTAssertGreaterThan(expected, 34, "Canvas-center alignment at 32pt would make the icon appear too low")
     }
 
-    /// 用实际中英文字形边界而非完整行框；说明多一行时，视觉中点随末行基线移动半行。
+    /// Use Chinese/English glyph bounds instead of full line boxes; an extra caption line moves the visual center by half a line.
     func testHeaderTextCenterFollowsLastBaseline() {
         let title = "授权 Winductor", subtitle = "需要两项系统权限来读取和移动窗口。只在本机使用，不上传任何数据。"
         let single = PermissionHeaderAlignment.textCenter(firstBaseline: 20, lastBaseline: 40,
@@ -158,7 +160,7 @@ final class PermissionGuideWindowTests: XCTestCase {
         XCTAssertEqual(single, 23.18, accuracy: 0.1)
     }
 
-    /// 深链 URL 常量独立核对（任务书指定面板标识）
+    /// Verify deep-link URLs against the specified stable pane identifiers.
     func testSystemSettingsURLs() {
         XCTAssertEqual(SystemSettingsOpener.accessibilityPaneURL.absoluteString,
                        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")

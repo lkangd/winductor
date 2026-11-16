@@ -1,9 +1,10 @@
 import AppKit
+import Localization
 
-// 菜单构建器只呈现当前屏幕排列的内容；动作闭包由协调器注入。
-// 每个动作载体挂在 representedObject 上保活（NSMenuItem.target 不强持有）。
+// Render only the current display arrangement; the coordinator injects actions.
+// Retain each action carrier in representedObject because NSMenuItem.target is weak.
 
-/// 「恢复预设 ▸」子菜单的一项（当前拓扑下的一个预设）
+/// One current-topology preset in the Restore Preset submenu.
 public struct RestorePresetMenuEntry: Equatable {
     public let id: String
     public let name: String
@@ -16,28 +17,28 @@ public struct RestorePresetMenuEntry: Equatable {
     }
 }
 
-/// 菜单内容与动作（构建时刻的快照态；动作闭包由协调器注入）
+/// Menu content snapshot and coordinator-injected actions at construction time.
 public struct WiredMenuContent {
-    /// 状态行标题（StatusLineState 判定产物，纯文本）
+    /// Plain status title derived by StatusLineState.
     public let statusLineTitle: String
-    /// 「保存新预设」可用性（SavePresetFlow.availability() == .available）
+    /// Save New Preset availability from SavePresetFlow.
     public let canSavePreset: Bool
-    /// 「恢复预设 ▸」子菜单项（当前拓扑预设；空 = 整项置灰）
+    /// Current-topology restore entries; an empty list disables the parent.
     public let restorePresets: [RestorePresetMenuEntry]
-    /// 「撤销上次恢复」可用性（RestoreEngine.canUndo()；false = 置灰禁用）
+    /// Undo Last Restore availability; disabled without an undo snapshot.
     public let canUndo: Bool
-    /// 能力状态行标题（CapabilityStatusLine 产物，纯文本）
+    /// Plain capability title from CapabilityStatusLine.
     public let capabilityTitle: String
     public let onSavePreset: (() -> Void)?
-    /// 参数 = 预设 id
+    /// Argument is the preset ID.
     public let onRestorePreset: ((String) -> Void)?
     public let onUndo: () -> Void
-    /// 打开主窗口（nil = 未装配，项置灰）
+    /// Open the Main Window; nil means unwired and disabled.
     public let onManagePresets: (() -> Void)?
     public let onOpenSettings: (() -> Void)?
-    /// 「覆盖预设 ▸」可用性（与保存同口径）
+    /// Overwrite Preset availability uses the same gate as Save.
     public let canOverwritePreset: Bool
-    /// 覆盖当前拓扑下的指定预设，参数 = 预设 id（nil = 未装配，置灰）
+    /// Overwrite a current-topology preset by ID; nil means unwired and disabled.
     public let onOverwritePreset: ((String) -> Void)?
 
     public init(statusLineTitle: String,
@@ -68,35 +69,35 @@ public struct WiredMenuContent {
 }
 
 public enum WiredMenuBuilder {
-    /// 菜单标题（NSStatusItem 不显示，仅作标识；沿票 10 占位菜单同款）
+    /// Menu title is an identifier, not displayed by NSStatusItem.
     static let menuTitle = "Winductor"
 
-    /// 构建定稿菜单（docs/handoffs/menubar-menu-refresh.md）
-    public static func build(_ content: WiredMenuContent) -> NSMenu {
+    /// Build the menu documented in docs/handoffs/menubar-menu-refresh.md.
+    public static func build(_ content: WiredMenuContent, localization: Localization = L10n.current) -> NSMenu {
         let menu = NSMenu(title: menuTitle)
-        menu.autoenablesItems = false  // 可用性全部显式声明（照占位菜单口径）
+        menu.autoenablesItems = false  // Declare availability explicitly, matching the placeholder policy.
 
-        // 状态行（纯文本四态，spec §6.1）
+        // Plain status line (spec §6.1).
         menu.addItem(disabled(content.statusLineTitle))
         menu.addItem(.separator())
 
-        // 预设动作：保存（未就绪/镜像中/恢复中置灰）、恢复（子菜单）、撤销（仅回滚快照存在时可用）
-        menu.addItem(savePresetItem(content))
-        menu.addItem(restorePresetItem(content))
-        menu.addItem(item("撤销上次恢复", content.canUndo ? content.onUndo : nil))
+        // Save is disabled while Not Ready, mirrored, or restoring; Restore is a submenu; Undo needs a snapshot.
+        menu.addItem(savePresetItem(content, localization: localization))
+        menu.addItem(restorePresetItem(content, localization: localization))
+        menu.addItem(item(localization.text("menu.undo", table: "Shell"), content.canUndo ? content.onUndo : nil))
         menu.addItem(.separator())
 
-        // 主窗口入口（ui-refactor 票 03）
-        menu.addItem(item("管理预设…", content.onManagePresets))
-        menu.addItem(item("设置", content.onOpenSettings))
+        // Main Window entry points (ui-refactor 03).
+        menu.addItem(item(localization.text("menu.manage", table: "Shell"), content.onManagePresets))
+        menu.addItem(item(localization.text("menu.settings", table: "Shell"), content.onOpenSettings))
         menu.addItem(.separator())
 
-        // 能力状态行（纯文本）
+        // Plain capability status line.
         menu.addItem(disabled(content.capabilityTitle))
         menu.addItem(.separator())
 
-        // 退出（响应链 terminate:，骨架期同款）
-        let quit = NSMenuItem(title: "退出 Winductor",
+        // Quit through the terminate: responder chain.
+        let quit = NSMenuItem(title: localization.text("menu.quit", table: "Shell"),
                               action: NSSelectorFromString("terminate:"),
                               keyEquivalent: "q")
         quit.keyEquivalentModifierMask = .command
@@ -106,17 +107,17 @@ public enum WiredMenuBuilder {
         return menu
     }
 
-    /// 「恢复预设 ▸」：子菜单逐项路由预设 id；无预设整项置灰（不挂子菜单）
-    private static func restorePresetItem(_ content: WiredMenuContent) -> NSMenuItem {
-        let parent = NSMenuItem(title: "恢复预设", action: nil, keyEquivalent: "")
+    /// Route restore submenu entries by preset ID; no presets disables the parent without attaching a submenu.
+    private static func restorePresetItem(_ content: WiredMenuContent, localization: Localization) -> NSMenuItem {
+        let parent = NSMenuItem(title: localization.text("menu.restore", table: "Shell"), action: nil, keyEquivalent: "")
         guard !content.restorePresets.isEmpty, let onRestore = content.onRestorePreset else {
             parent.isEnabled = false
             return parent
         }
-        let submenu = NSMenu(title: "恢复预设")
+        let submenu = NSMenu(title: localization.text("menu.restore", table: "Shell"))
         submenu.autoenablesItems = false
         for entry in content.restorePresets {
-            let title = entry.isAuto ? "\(entry.name)（自动）" : entry.name
+            let title = entry.isAuto ? localization.format("menu.auto", table: "Shell", entry.name) : entry.name
             submenu.addItem(item(title, { onRestore(entry.id) }))
         }
         parent.submenu = submenu
@@ -124,18 +125,18 @@ public enum WiredMenuBuilder {
         return parent
     }
 
-    /// 保存父菜单始终可展开，使不可用的两个子项仍可发现。
-    private static func savePresetItem(_ content: WiredMenuContent) -> NSMenuItem {
-        let parent = NSMenuItem(title: "保存预设", action: nil, keyEquivalent: "")
+    /// Keep Save expandable so both disabled child actions remain discoverable.
+    private static func savePresetItem(_ content: WiredMenuContent, localization: Localization) -> NSMenuItem {
+        let parent = NSMenuItem(title: localization.text("menu.save", table: "Shell"), action: nil, keyEquivalent: "")
         let submenu = NSMenu(title: parent.title)
         submenu.autoenablesItems = false
-        submenu.addItem(item("保存新预设", content.canSavePreset ? content.onSavePreset : nil))
-        let overwrite = NSMenuItem(title: "覆盖预设", action: nil, keyEquivalent: "")
+        submenu.addItem(item(localization.text("menu.saveNew", table: "Shell"), content.canSavePreset ? content.onSavePreset : nil))
+        let overwrite = NSMenuItem(title: localization.text("menu.overwrite", table: "Shell"), action: nil, keyEquivalent: "")
         if content.canOverwritePreset, !content.restorePresets.isEmpty, let onOverwrite = content.onOverwritePreset {
             let targets = NSMenu(title: overwrite.title)
             targets.autoenablesItems = false
             for entry in content.restorePresets {
-                let title = entry.isAuto ? "\(entry.name)（自动）" : entry.name
+                let title = entry.isAuto ? localization.format("menu.auto", table: "Shell", entry.name) : entry.name
                 targets.addItem(item(title, { onOverwrite(entry.id) }))
             }
             overwrite.submenu = targets
@@ -149,9 +150,9 @@ public enum WiredMenuBuilder {
         return parent
     }
 
-    // MARK: 动作项（载体见 ActionCarrier；representedObject 强引用防释放）
+    // MARK: Action items retain ActionCarrier through representedObject.
 
-    /// 动作项：handler 非 nil = 可用（target = 载体，representedObject 挂同一载体保活）；nil = 置灰无动作
+    /// A non-nil handler enables the action and retains its carrier; nil creates a disabled item.
     private static func item(_ title: String, _ handler: (() -> Void)?) -> NSMenuItem {
         guard let handler else { return disabled(title) }
         let carrier = ActionCarrier(handler)
@@ -162,7 +163,7 @@ public enum WiredMenuBuilder {
         return item
     }
 
-    /// 置灰纯文本项（状态行／能力状态行／禁用的动作项）
+    /// Disabled plain-text item for status, capability, or unavailable actions.
     private static func disabled(_ title: String) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.isEnabled = false

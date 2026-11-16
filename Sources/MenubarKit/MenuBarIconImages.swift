@@ -1,3 +1,4 @@
+import Localization
 import AppKit
 
 /// Final-size SVG rasterizations share the previous crop, visible size and 21×22pt status-item footprint.
@@ -22,7 +23,7 @@ struct MenuBarIconImages {
     }
 
     /// Missing either backing scale of any frame fails as a unit; caller retains its existing fallback.
-    static func make(bundle: Bundle = .main) -> MenuBarIconImages? {
+    static func make(bundle: Bundle = .main, localization: Localization = L10n.current) -> MenuBarIconImages? {
         func image(_ art: BrandAssets.MenuBarArt, description: String) -> NSImage? {
             let image = NSImage(size: NSSize(width: 21, height: 22))
             for scale in [1, 2] {
@@ -36,8 +37,8 @@ struct MenuBarIconImages {
             return image
         }
         guard let idle = image(.idle, description: "Winductor"),
-              let restoring = image(.restoring, description: "Winductor（恢复中）"),
-              let notReady = image(.notReady, description: "Winductor（未就绪）") else { return nil }
+              let restoring = image(.restoring, description: localization.text("icon.restoring", table: "Shell")),
+              let notReady = image(.notReady, description: localization.text("icon.notReady", table: "Shell")) else { return nil }
         return MenuBarIconImages(idle: idle, restoring: restoring, notReady: notReady)
     }
 }
