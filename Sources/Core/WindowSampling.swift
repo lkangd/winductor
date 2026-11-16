@@ -2,28 +2,28 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-// WindowSampling.swift — CG 窗口采样（spec §7.5）。一次性拍快照（SnapshotComposer）、恢复引擎实况收集、
-// VerifyCLI 实时枚举共用这一份（verify 要能对引擎产出的快照做同口径枚举比对）。
-// 采样本身零 AX（AX 只经 WindowAXProbing 按需另探）：本文件不调用任何 AX API，采样仅读
-// CGWindowListCopyWindowInfo(.optionAll)（kCGWindowName 随调用免费返回）；
-// AppKit 只用于 NSRunningApplication 的 bundleID 兜底与「所属应用被隐藏」（isHidden，每次采样读一次）。
-// 候选过滤口径：
-//   layer == 0、windowID ≠ 0、边长 ≥ 40px（辅助窗排除，05 spike：cmuxterm 24×24 不入快照）、
-//   bundleID 取 CG 字典键、缺了再 NSRunningApplication(pid) 兜底、空 bundleID 排除。
-// 采样只做廉价过滤；幽灵窗（无 Space / ordered out）的排除归 Core.LiveWindowSet（需 SLS/AX）。
+// WindowSampling.swift — CG window sampling (spec §7.5). Shared by one-shot capture (SnapshotComposer), restore live collection,
+// and VerifyCLI live enumeration (verify must enumerate using the same rules as the engine's snapshots).
+// Sampling itself performs zero AX calls (WindowAXProbing probes separately on demand): this file calls no AX API, reading only
+// CGWindowListCopyWindowInfo(.optionAll) (kCGWindowName is returned at no additional call cost);
+// AppKit is used only for NSRunningApplication bundleID fallback and app hidden state (isHidden, read once per sample).
+// Candidate filtering rules:
+//   layer == 0, windowID ≠ 0, side length ≥ 40px (exclude auxiliary windows; spike 05: cmuxterm 24×24 excluded),
+//   bundleID from CG dictionary, then NSRunningApplication(pid) fallback; exclude empty bundleID.
+// Sampling applies only cheap filters; Core.LiveWindowSet excludes ghost windows (no Space / ordered out), requiring SLS/AX.
 
-/// 单个候选窗口的廉价采样（全部来自一次 CGWindowListCopyWindowInfo，无 AX）
+/// Cheap sample of one candidate window (all from one CGWindowListCopyWindowInfo call, no AX).
 public struct CGWindowSample: Equatable, Sendable {
     public let windowID: UInt32
     public let pid: Int32
     public let bundleID: String
-    /// kCGWindowName；屏幕录制权限缺失时为 nil
+    /// kCGWindowName; nil without Screen Recording permission.
     public let title: String?
-    /// 全局坐标 bounds（kCGWindowBounds）
+    /// Global-coordinate bounds (kCGWindowBounds).
     public let bounds: CGRect
-    /// kCGWindowIsOnscreen：最小化/在其他 Space 的窗口为 false（该键缺省 = false）
+    /// kCGWindowIsOnscreen: false for minimized/other-Space windows (missing key = false).
     public let isOnscreen: Bool
-    /// 所属应用被隐藏（⌘H，NSRunningApplication.isHidden）：其窗可能 ordered out，按普通窗保留
+    /// Owning app is hidden (⌘H, NSRunningApplication.isHidden): its windows may be ordered out; retain as normal windows.
     public let appHidden: Bool
 
     public init(windowID: UInt32, pid: Int32, bundleID: String, title: String?,
@@ -34,20 +34,20 @@ public struct CGWindowSample: Equatable, Sendable {
     }
 }
 
-/// 窗口采样源接缝：默认 CGWindowList 实现，测试注入 fake（票面「注入 fake 的单元测试」）。
-/// 实现约定：只做 CG 读取，禁止 AX 调用（采样零 AX 的结构性约束；AX 按需另探）。
+/// Window sampling source seam: default CGWindowList implementation; tests inject fakes (ticket requirement: unit tests with injected fakes).
+/// Implementation contract: CG reads only, no AX calls (structural zero-AX sampling constraint; AX probes run separately on demand).
 public protocol WindowEnumerating: Sendable {
     func sample() -> [CGWindowSample]
 }
 
-/// 默认采样实现：CGWindowListCopyWindowInfo(.optionAll) → 候选过滤（口径见文件头）
+/// Default sampler: CGWindowListCopyWindowInfo(.optionAll) → candidate filtering (see file header).
 public struct CGWindowListEnumerator: WindowEnumerating {
-    /// 辅助窗排除边长（px，05 spike 实测口径）
+    /// Side-length cutoff for auxiliary windows (px, measured in spike 05).
     public static let minWindowEdge: Double = 40
 
     public init() {}
 
-    // CGWindowList 字典里 bundle ID 的键名（SDK 未导出；实测返回字典含此键，macOS 15）
+    // Bundle ID key in CGWindowList dictionaries (not exported by SDK; observed in returned dictionaries on macOS 15).
     private static let bundleIDKey = "kCGWindowBundleID"
 
     public func sample() -> [CGWindowSample] {
@@ -56,7 +56,7 @@ public struct CGWindowListEnumerator: WindowEnumerating {
         return Self.sample(from: raw, hiddenPIDs: hidden)
     }
 
-    /// sample() 的纯函数核心（raw = CGWindowListCopyWindowInfo 字典数组；hiddenPIDs = 被隐藏应用的 pid）
+    /// Pure core of sample() (raw = CGWindowListCopyWindowInfo dictionaries; hiddenPIDs = hidden app pids).
     static func sample(from raw: [[String: Any]], hiddenPIDs: Set<Int32>) -> [CGWindowSample] {
         var out: [CGWindowSample] = []
         for dict in raw {
@@ -75,7 +75,7 @@ public struct CGWindowListEnumerator: WindowEnumerating {
             }
             guard !bundleID.isEmpty else { continue }
             let title = dict[kCGWindowName as String] as? String
-            // 该键只在窗真在屏上时出现（实测 376 个 layer-0 窗只有 8 个带键，全为 true）：缺键 = 不在屏
+            // Key exists only for truly onscreen windows (measured: 8 of 376 layer-0 windows had it, all true); absent key = offscreen.
             let onscreen = (dict[kCGWindowIsOnscreen as String] as? Bool) ?? false
             out.append(CGWindowSample(windowID: wid, pid: pid, bundleID: bundleID,
                                       title: title, bounds: bounds, isOnscreen: onscreen,

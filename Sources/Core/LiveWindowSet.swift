@@ -1,28 +1,28 @@
 import Foundation
 
-// LiveWindowSet.swift — 实况窗口集合口径（display-presets 票 11；诊断 acceptance4 R1）。
-// 快照组装（SnapshotComposer）、恢复实况收集（RestoreEngine.collectLiveWindows）、VerifyCLI 枚举
-// 共用这一份判定，三处不得另写。纯函数：SLS/AX 读经调用方注入的闭包，本文件不碰私有 API。
-// 口径：
-//   - 无 Space 归属（SLS 0 个 Space：TextInputUI、各 app 500×500 隐藏辅助窗等）与多 Space 粘性窗
-//     （SpaceAdapter.spaceIDsByWindowID 已不入表）不入集合；Space 数据整体不可用（nil）时不按归属排除
-//     （降级：frame 兜底定屏）
-//   - ordered out（SLSWindowIsOrderedIn == false）：隐藏辅助窗与最小化窗都是（实测；在其他 Space 的真窗
-//     ordered in）。经 AX 判 minimized：最小化 → 保留并记 minimized（L4）；所属应用被隐藏 → 按普通窗保留；
-//     否则排除。排列数据不可用（nil）时不按排列排除，minimized 退回「不在屏才探」
-//   - AX 只探需判定的窗，且整批一次交给调用方（按 pid 批量读，不得逐窗全量遍历）
+// LiveWindowSet.swift — live-window inclusion rules (display-presets ticket 11; acceptance4 R1 diagnosis).
+// Snapshot composition (SnapshotComposer), restore live collection (RestoreEngine.collectLiveWindows), and VerifyCLI enumeration
+// share these rules; do not duplicate them. Pure functions: callers inject SLS/AX reads as closures; no private API calls here.
+// Rules:
+//   - Exclude windows with no Space ownership (zero SLS Spaces: TextInputUI, apps' hidden 500×500 auxiliary windows, etc.) and multi-Space sticky windows
+//     (already omitted by SpaceAdapter.spaceIDsByWindowID); when all Space data is unavailable (nil), do not exclude by ownership
+//     (degradation: determine display by frame fallback).
+//   - Ordered out (SLSWindowIsOrderedIn == false) includes hidden auxiliary and minimized windows (measured; real windows on other Spaces
+//     are ordered in). Query AX minimized: minimized → retain and mark minimized (L4); owning app hidden → retain as a normal window;
+//     otherwise exclude. If ordering data is unavailable (nil), do not exclude by ordering; probe minimized only for offscreen windows.
+//   - Probe AX only for windows requiring a decision, passing the entire batch to the caller (batch by pid; never fully traverse apps per window).
 
-/// 实况窗口集合的一员
+/// A member of the live-window set.
 public struct LiveWindowMember: Equatable, Sendable {
-    /// 屏归属 + Space + 比例几何（Core.LiveWindowLocator）
+    /// Display Ownership + Space + proportional geometry (Core.LiveWindowLocator).
     public let window: LocatedWindow
     public let minimized: Bool
 }
 
 public enum LiveWindowSet {
-    /// - spaceIDByWindow: SpaceProviding.spaceIDsByWindowID 读数；nil = Space 数据整体不可用
-    /// - orderedOut: 给定候选中 ordered out 者（SpaceProviding.orderedOutWindowIDs）；返回 nil = 排列数据不可用
-    /// - minimized: 批量 AX 探测，返回其中最小化者（无需探测时不调用）
+    /// - spaceIDByWindow: SpaceProviding.spaceIDsByWindowID readings; nil = all Space data unavailable.
+    /// - orderedOut: ordered-out candidates (SpaceProviding.orderedOutWindowIDs); nil result = ordering data unavailable.
+    /// - minimized: batch AX probe returning minimized windows (not called when no probe is needed).
     public static func collect(samples: [CGWindowSample], displays: [Displays.Info],
                                spaceIDByWindow: [UInt32: Int64]?, spaceEntries: [SpaceEntry],
                                orderedOut: ([UInt32]) -> Set<UInt32>?,
