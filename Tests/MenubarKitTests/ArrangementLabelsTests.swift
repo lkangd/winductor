@@ -17,7 +17,9 @@ final class ArrangementLabelsTests: XCTestCase {
             TopologyDisplayInfo(uuid: "right", name: "LG Portrait", frame: .init(x: 3840, y: 0, w: 1440, h: 2560),
                                 pixelWidth: 1440, pixelHeight: 2560, rotation: 90),
         ]
-        let renderer = ImageRenderer(content: ArrangementDiagram(state: .empty, displays: displays,
+        var state = PresetManagerState.empty
+        state.presentation = PresetLocalization(Localization(language: .english, region: Locale(identifier: "en_US")))
+        let renderer = ImageRenderer(content: ArrangementDiagram(state: state, displays: displays,
                                                                  isDimmed: false, onSelect: { _ in })
             .frame(width: 576).background(Color.white).environment(\.colorScheme, .light))
         renderer.scale = 2

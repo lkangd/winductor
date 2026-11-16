@@ -19,7 +19,7 @@ def render_log(scale=1, actual=None, host="15.0", dark=True):
     log += f"\n[render-sdk] product=15.0 host={host}\n"
     for appearance in [False, True] if dark else [False]:
         log += f"[render-environment] backingScale={actual or scale}.0 requestedScale={scale} dark={str(appearance).lower()} width=860.0 height=600.0\n"
-    return log
+    return "\n".join(f"[render-language] {language}\n{log}" for language in ["en", "zh-Hans", "zh-Hant"])
 
 
 class UIEvaluationTests(unittest.TestCase):
@@ -27,6 +27,12 @@ class UIEvaluationTests(unittest.TestCase):
         result = ui.evaluate("Test Case 'unit' passed (0.1 seconds).\nTest Case 'optionalUI' skipped (0.0 seconds).", 0)
         self.assertEqual(result["status"], "passed")
         self.assertEqual(result["tests"], {"passed": 1, "failed": 0, "skipped": 1})
+
+    def test_interleaved_stdout_does_not_hide_a_case_failure(self):
+        log = "[render-environment] partialTest Case 'centering' failed (0.1 seconds)."
+        result = ui.evaluate(log, 1, 2)
+        self.assertEqual(result["tests"], {"passed": 0, "failed": 1, "skipped": 0})
+        self.assertEqual(result["status"], "failed")
 
     def test_complete_render_matrix_member_passes(self):
         for scale in [1, 2]:
@@ -47,6 +53,10 @@ class UIEvaluationTests(unittest.TestCase):
     def test_later_pass_does_not_hide_an_earlier_failure(self):
         log = "Test Case 'same' failed (0.1 seconds).\nTest Case 'same' passed (0.1 seconds)."
         self.assertEqual(ui.evaluate(log, 0)["status"], "failed")
+
+    def test_missing_language_or_native_drag_is_not_green(self):
+        self.assertEqual(ui.evaluate(render_log().replace("[render-language] zh-Hant", "absent"), 0, 1)["status"], "not_verified")
+        self.assertEqual(ui.evaluate(render_log().replace("testProductionWindowDragUsesSameSessionAtSourceAndDestination", "unrelated"), 0, 1)["status"], "not_verified")
 
     def test_failure_is_preserved(self):
         result = ui.evaluate(render_log(), 1, 1)

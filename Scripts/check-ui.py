@@ -11,8 +11,11 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-RENDER_TESTS = {"testContentButtonLabelsAreVerticallyCentered", "testContentButtonStyleKeepsActionsAndDisabledState"}
-CASE = re.compile(r"^Test Case ['‘](.+?)['’] (passed|failed|skipped)", re.MULTILINE)
+RENDER_TESTS = {"testContentButtonLabelsAreVerticallyCentered", "testContentButtonStyleKeepsActionsAndDisabledState",
+                "testProductionWindowDragUsesSameSessionAtSourceAndDestination", "testRenderLocalizationMatrix",
+                "testRenderPermissionWindowCases", "testRenderPopoverCases"}
+# XCTest stderr can follow an unterminated buffered stdout diagnostic on the same line.
+CASE = re.compile(r"Test Case ['‘](.+?)['’] (passed|failed|skipped)", re.MULTILINE)
 ENVIRONMENT = re.compile(r"\[render-environment\] backingScale=([\d.]+) requestedScale=(\d+) dark=(true|false) width=([\d.]+) height=([\d.]+)")
 SDK = re.compile(r"\[render-sdk\] product=([\d.]+) host=([\d.]+)")
 
@@ -37,6 +40,12 @@ def evaluate(log, code, scale=None):
         missing = [test for test in RENDER_TESTS if not any(test in name and state == "passed" for name, state in relevant.items())]
         if missing or any(state == "skipped" for state in relevant.values()):
             result.update(status="not_verified", reason="required render tests missing/skipped: " + ", ".join(sorted(missing)))
+        elif set(re.findall(r"^\[render-language\] (en|zh-Hans|zh-Hant)$", log, re.MULTILINE)) != {"en", "zh-Hans", "zh-Hant"}:
+            result.update(status="not_verified", reason="three-language render evidence incomplete")
+        elif any(not all(any(test in name and state == "passed" for name, state in CASE.findall(segment)) for test in RENDER_TESTS)
+                 or any(state == "skipped" for name, state in CASE.findall(segment) if any(test in name for test in RENDER_TESTS))
+                 for segment in re.split(r"^\[render-language\] (?:en|zh-Hans|zh-Hant)$", log, flags=re.MULTILINE)[1:]):
+            result.update(status="not_verified", reason="required tests missing/skipped within a language")
         elif not sdks or any(pair["product"] != pair["host"] for pair in sdks):
             result.update(status="not_verified", reason="product/host SDK equality was not verified")
         elif not environments or any(item["actual_scale"] != scale or item["requested_scale"] != scale for item in environments):
@@ -98,7 +107,8 @@ def verify(app, out):
                 raise ValueError(f"required product metadata unavailable: {key}")
         env = os.environ.copy()
         # An inherited render directory must not turn the unit stage into accidental UI acceptance.
-        for key in ["WINDUCTOR_MAINWINDOW_RENDER_DIR", "WINDUCTOR_MAINWINDOW_RENDER_SCALE"]:
+        for key in ["WINDUCTOR_MAINWINDOW_RENDER_DIR", "WINDUCTOR_MAINWINDOW_RENDER_SCALE",
+                    "WINDUCTOR_PERMISSION_RENDER_DIR", "WINDUCTOR_POPOVER_RENDER_DIR", "WINDUCTOR_MENUBAR_RENDER_DIR"]:
             env.pop(key, None)
         env["WINDUCTOR_APP_BUNDLE_PATH"] = str(app)
         sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()

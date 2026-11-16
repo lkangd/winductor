@@ -36,6 +36,14 @@ if ! python3 -m unittest discover -s Tests/ToolingTests -p 'test_*.py' >"$TOOLIN
 fi
 tail -12 "$TOOLING_LOG"
 
+echo "==> localization resource coverage"
+LOCALIZATION_LOG="$(mktemp "${TMPDIR:-/tmp}/winductor-localization.XXXXXX")"
+if ! python3 Scripts/check-localization.py >"$LOCALIZATION_LOG" 2>&1; then
+  cat "$LOCALIZATION_LOG"
+  echo "CHECK FAILED: localization resource coverage" >&2
+  fail=1
+fi
+
 if command -v swiftformat >/dev/null 2>&1; then
   echo "==> swiftformat --lint"
   swiftformat --lint . || { echo "CHECK FAILED: swiftformat --lint" >&2; fail=1; }

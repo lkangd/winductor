@@ -245,7 +245,7 @@ struct SidebarGroupLabel: View {
 
     var body: some View {
         Text(text).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-            .lineLimit(1)
+            .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 10).padding(.top, 12).padding(.bottom, 2)
     }
 }

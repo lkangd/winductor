@@ -159,5 +159,5 @@ if [ "${SKIP_LAUNCH_SERVICES_REGISTRATION:-0}" != "1" ]; then
 fi
 
 echo "==> Complete:$APP_DIR"
-echo "    Launch: open $APP_DIR (menu bar agent without a Dock icon)"
+echo "    Launch: open $APP_DIR (menu bar app; a Dock icon appears while the Main Window is open)"
 echo "    Verify: codesign -dv $APP_DIR (Identifier=$BUNDLE_ID, runtime flag)"

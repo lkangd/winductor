@@ -70,14 +70,14 @@ public struct Localization {
         return Bundle.module
     }
 
-    public init(language: Language, region: Locale = .current, bundle: Bundle = Localization.resources) {
+    public init(language: Language, region: Locale = .autoupdatingCurrent, bundle: Bundle = Localization.resources) {
         self.language = language
         self.region = region
         self.bundle = bundle
     }
 
     public init(preference: LanguagePreference, preferredLanguages: [String] = Locale.preferredLanguages,
-                region: Locale = .current, bundle: Bundle = Localization.resources) {
+                region: Locale = .autoupdatingCurrent, bundle: Bundle = Localization.resources) {
         self.init(language: Language.resolve(preference: preference, preferredLanguages: preferredLanguages),
                   region: region, bundle: bundle)
     }

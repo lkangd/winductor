@@ -26,9 +26,9 @@ struct MainWindowView: View {
         case .topology:
             TopologyPage(model: model.presets)
         case .general:
-            GeneralPage(model: model)
+            GeneralPage(model: model, localization: model.localization)
         case .about:
-            AboutPage(model: model)
+            AboutPage(model: model, localization: model.localization)
         }
     }
 }
@@ -54,7 +54,7 @@ private struct MainSidebar: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            SidebarQuitButton()
+            SidebarQuitButton(localization: model.localization)
         }
         .padding(.horizontal, MainWindowMetrics.sidebarRowInset).padding(.bottom, 12)
         .frame(width: MainWindowMetrics.sidebarWidth)

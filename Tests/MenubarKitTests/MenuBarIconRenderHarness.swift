@@ -6,7 +6,7 @@ import XCTest
 final class MenuBarIconRenderHarness: XCTestCase {
     func testRenderMenuBarIcons() throws {
         guard let dir = ProcessInfo.processInfo.environment["WINDUCTOR_MENUBAR_RENDER_DIR"] else {
-            throw XCTSkip("未设 WINDUCTOR_MENUBAR_RENDER_DIR：跳过离屏渲染")
+            throw XCTSkip("Set WINDUCTOR_MENUBAR_RENDER_DIR to render menu icons")
         }
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let images = try XCTUnwrap(MenuBarIconImages.make())

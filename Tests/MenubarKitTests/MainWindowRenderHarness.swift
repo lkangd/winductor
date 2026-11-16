@@ -1,3 +1,4 @@
+import Localization
 import AppKit
 import Core
 import SnapshotEngine
@@ -6,22 +7,16 @@ import XCTest
 import Vision
 @testable import MenubarKit
 
-// MainWindowRenderHarness — 统一主窗口的离屏渲染（人工与原型 PNG 对照用，ui-refactor 票 03）。
-// 默认跳过；设环境变量 WINDUCTOR_MAINWINDOW_RENDER_DIR=<目录> 时把通用页、关于页 × 浅/深色 × key/失焦渲染为 PNG
-// （文件名前缀取 WINDUCTOR_MAINWINDOW_RENDER_PREFIX，默认 ui-main-）；
-// 拓扑页（ui-refactor 票 04）：当前拓扑展开详情 / 非当前拓扑 / 点屏筛选 × 浅/深色（另附当前拓扑失焦一张），
-// 数据仿原型 MockData（前缀取 WINDUCTOR_TOPOLOGY_RENDER_PREFIX，默认 ui-topo-）。
-// 固定 header（ui-refactor 票 10）：拓扑页 / 通用 / 关于 × 浅/深色，另附拓扑页上滚到 header 之下一张（看模糊），
-// 文件名 ui-main-header-*.png。
-// 离屏做法（票 10 改为真窗口形态，同授权窗 harness）：与真窗口同 styleMask / 配置（MainWindowController.install，含红绿灯定位）
-// 的离屏标题栏窗口（不被约束回屏幕内），内容视图注入 controlActiveState；取图用窗口服务器合成结果（本进程自己的窗口，
-// 不需录屏权限）——材质的背景模糊、真红绿灯与圆角都与真窗口一致（cacheDisplay 画不出背景模糊，仅作取不到时的回退）。
-// 例：WINDUCTOR_MAINWINDOW_RENDER_DIR=/tmp swift test --filter MainWindowRenderHarness
+// Render production windows with test-owned fixtures. Output is opt-in via
+// WINDUCTOR_MAINWINDOW_RENDER_DIR; use the matched-SDK runner for acceptance.
+// Captures include General/About, arrangements, header blur/borders and draft actions.
+// Composited test-owned windows preserve materials, corners and traffic lights without
+// Screen Recording permission. cacheDisplay is the explicit non-vibrant fallback.
 final class MainWindowRenderHarness: XCTestCase {
     private final class KeyWindow: NSWindow {
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { true }
-        /// 留在屏幕外（标题栏窗口默认会被约束回可见屏幕，测试期会闪到用户屏幕上）
+        /// Keep test windows offscreen instead of letting title bars constrain them into view.
         override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     }
 
@@ -34,14 +29,25 @@ final class MainWindowRenderHarness: XCTestCase {
     }
 
     private var directory: URL!
+    private var preferenceDomains: [String] = []
+    private var localization: Localization { RenderEnvironment.localization }
+
+    private func languageSettings() -> LanguageSettings {
+        let domain = "test.winductor.render.\(UUID().uuidString)"
+        preferenceDomains.append(domain)
+        let store = LanguagePreferenceStore(defaults: UserDefaults(suiteName: domain)!)
+        return LanguageSettings(store: store, startupPreference: .system)
+    }
+
 
     override func tearDownWithError() throws {
+        for domain in preferenceDomains { UserDefaults().removePersistentDomain(forName: domain) }
         if let directory { try? FileManager.default.removeItem(at: directory) }
     }
 
     func testRenderMainWindowPages() throws {
         guard let dir = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_DIR"] else {
-            throw XCTSkip("未设 WINDUCTOR_MAINWINDOW_RENDER_DIR：跳过离屏渲染")
+            throw XCTSkip("Set WINDUCTOR_MAINWINDOW_RENDER_DIR to render test windows")
         }
         let prefix = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_PREFIX"] ?? "ui-main-"
         let model = try makeModel()
@@ -62,7 +68,7 @@ final class MainWindowRenderHarness: XCTestCase {
 
     func testRenderTopologyPages() throws {
         guard let dir = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_DIR"] else {
-            throw XCTSkip("未设 WINDUCTOR_MAINWINDOW_RENDER_DIR：跳过离屏渲染")
+            throw XCTSkip("Set WINDUCTOR_MAINWINDOW_RENDER_DIR to render test windows")
         }
         let prefix = ProcessInfo.processInfo.environment["WINDUCTOR_TOPOLOGY_RENDER_PREFIX"] ?? "ui-topo-"
         let fixture = try makeTopologyFixture()
@@ -77,18 +83,18 @@ final class MainWindowRenderHarness: XCTestCase {
             }
         }
 
-        // 当前拓扑全部收起（可见「演示」的 Space 不足提示）；再展开「工作」详情（原型 main-current.png 同态）
+        // Collapse current details to show the demo shortage, then expand Work (main-current.png).
         model.selectCurrentTopology()
         let presetIDs = model.presets.state.selected?.rows.map(\.id) ?? []
         presetIDs.forEach { model.presets.toggleExpanded(presetID: $0) }
         try render("current-collapsed", darkVariants: [false])
-        presetIDs.forEach { model.presets.toggleExpanded(presetID: $0) }  // 详情默认展开（票 10）
+        presetIDs.forEach { model.presets.toggleExpanded(presetID: $0) }  // Details start expanded (ticket 10).
         try render("current")
         try render("current", inactive: true, darkVariants: [false])
-        // 点屏筛选：只看 DELL #1
+        // Filter to DELL #1.
         model.presets.selectDisplay("DELL-1")
         try render("filter")
-        // 非当前拓扑「家里」（详情默认展开）
+        // Disconnected Home arrangement; details start expanded.
         model.select(.topology(fixture.homeKey))
         try render("other")
     }
@@ -112,7 +118,7 @@ final class MainWindowRenderHarness: XCTestCase {
                 displayUUID: "DELL-1", spaceIndex: 1, bundleID: bundleID)
             XCTAssertTrue(model.moveApp(item, toDisplay: "DELL-1", spaceIndex: 2, presetID: id))
         }
-        // 切页和刷新不是关闭：不能提前丢弃草稿。
+        // Changing pages and refreshing must not discard drafts before closing.
         controller.showGeneral()
         controller.reloadIfVisible()
         for id in [fixture.workID, demoID] { XCTAssertTrue(model.hasChanges(presetID: id)) }
@@ -125,6 +131,11 @@ final class MainWindowRenderHarness: XCTestCase {
     }
 
     func testProductionWindowDragUsesSameSessionAtSourceAndDestination() throws {
+        let hostSDK = try linkedSDK(XCTUnwrap(Bundle.main.executableURL))
+        let testSDK = try linkedSDK(XCTUnwrap(Bundle(for: Self.self).executableURL))
+        guard hostSDK == testSDK else {
+            throw XCTSkip("Native drag requires SDK-matched host (host=\(hostSDK), tests=\(testSDK)); required by Scripts/test-mainwindow-render.sh")
+        }
         let fixture = try makeTopologyFixture()
         let model = fixture.model.presets
         for row in model.state.selected?.rows ?? [] where row.id != fixture.workID {
@@ -141,16 +152,16 @@ final class MainWindowRenderHarness: XCTestCase {
         for targetIndex in [2, 1, 2, 1] {
             let sources = descendants(host).compactMap { $0 as? PresetAppDragSource.DragSourceView }
                 .filter { $0.item?.bundleID == "com.apple.dt.Xcode" && $0.item?.presetID == fixture.workID }
-            XCTAssertEqual(sources.count, 1, "只读副本不能创建拖动源")
+            XCTAssertEqual(sources.count, 1, "Read-only copies must not create drag sources")
             let source = try XCTUnwrap(sources.first)
             let item = try XCTUnwrap(source.item)
             source.onBegin?()
             settle()
             let targets = descendants(host).compactMap { $0 as? PresetDisplayDropTarget.DropTargetView }
                 .filter { $0.regions.first?.target.displayUUID == "DELL-1" }
-            XCTAssertEqual(targets.count, 1, "模糊背景的只读副本不能注册原生落点")
+            XCTAssertEqual(targets.count, 1, "Read-only backdrop copies must not register native drop destinations")
             let target = try XCTUnwrap(targets.first)
-            XCTAssertEqual(target.session?.item, item, "实际窗口的接收端不能持有空的旧会话")
+            XCTAssertEqual(target.session?.item, item, "The production destination must share the current drag session")
             let region = try XCTUnwrap(target.regions.first { $0.target.spaceIndex == targetIndex })
             let info = TestDraggingInfo(window: window, source: source,
                 location: target.convert(NSPoint(x: target.bounds.midX, y: region.frame.midY), to: nil),
@@ -163,7 +174,7 @@ final class MainWindowRenderHarness: XCTestCase {
             XCTAssertEqual(display.spaces.filter { $0.apps.contains { $0.bundleID == "com.apple.dt.Xcode" } }.map(\.index),
                            [targetIndex])
         }
-        XCTAssertFalse(model.hasChanges(presetID: fixture.workID), "回到原布局后清除草稿")
+        XCTAssertFalse(model.hasChanges(presetID: fixture.workID), "Returning to the original layout clears the draft")
     }
 
     func testPresetDropThroughNativeDestination() throws {
@@ -184,11 +195,11 @@ final class MainWindowRenderHarness: XCTestCase {
         let safari = try XCTUnwrap(rows.first { $0.item?.bundleID == "com.apple.Safari" })
         let safariBefore = safari.convert(.zero, to: nil).y
         let sourcePoint = source.convert(NSPoint(x: 20, y: source.bounds.midY), to: host.superview)
-        XCTAssertTrue(host.hitTest(sourcePoint) === source, "空闲时落点覆盖层必须允许抓取应用")
+        XCTAssertTrue(host.hitTest(sourcePoint) === source, "Idle drop overlays must allow grabbing an app")
         source.onBegin?()
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         XCTAssertGreaterThan(safari.convert(.zero, to: nil).y - safariBefore, 18,
-                             "抓起后源桌面的其他应用必须上移填补空位")
+                             "Remaining source apps must move up to fill the gap")
         let targetBefore = target.convert(.zero, to: nil).y
         let info = TestDraggingInfo(window: window, source: source,
                                     location: target.convert(NSPoint(x: 20, y: target.bounds.midY), to: nil),
@@ -197,25 +208,25 @@ final class MainWindowRenderHarness: XCTestCase {
         while let view = candidate, view.registeredDraggedTypes.isEmpty {
             candidate = view.superview
         }
-        let destination = try XCTUnwrap(candidate, "目标桌面必须注册原生拖放接收")
+        let destination = try XCTUnwrap(candidate, "Target Desktop must register a native drop destination")
         let operation = destination.draggingEntered(info)
         XCTAssertEqual(operation, .move)
         _ = destination.draggingUpdated(info)
-        XCTAssertEqual(session.target, .init(displayUUID: "DELL-1", spaceIndex: 2), "悬停必须进入目标桌面")
+        XCTAssertEqual(session.target, .init(displayUUID: "DELL-1", spaceIndex: 2), "Hover must select the target Desktop")
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         XCTAssertGreaterThan(targetBefore - target.convert(.zero, to: nil).y, 18,
-                             "占位必须挤开目标桌面的现有应用")
-        XCTAssertFalse(model.hasChanges(presetID: fixture.workID), "预览期间不能写入草稿")
+                             "Placeholder must move existing target apps aside")
+        XCTAssertFalse(model.hasChanges(presetID: fixture.workID), "Preview must not write the draft")
         let previewPosition = target.convert(.zero, to: nil).y
         XCTAssertTrue(destination.prepareForDragOperation(info))
-        XCTAssertTrue(destination.performDragOperation(info), "松手必须接受移动")
-        XCTAssertTrue(model.hasChanges(presetID: fixture.workID), "松手后必须生成草稿")
+        XCTAssertTrue(destination.performDragOperation(info), "Dropping must accept the move")
+        XCTAssertTrue(model.hasChanges(presetID: fixture.workID), "Dropping must create a draft")
         let display = try XCTUnwrap(model.detail(presetID: fixture.workID)?.displays.first { $0.uuid == "DELL-1" })
         XCTAssertFalse(display.spaces[0].apps.contains { $0.bundleID == "com.apple.dt.Xcode" })
         XCTAssertTrue(display.spaces[1].apps.contains { $0.bundleID == "com.apple.dt.Xcode" })
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         XCTAssertEqual(target.convert(.zero, to: nil).y, previewPosition, accuracy: 1,
-                       "落点顺序必须与预览一致，松手后不能跳回原位")
+                       "Committed order must match the preview without jumping back")
         XCTAssertNil(session.item)
         XCTAssertNil(session.target)
     }
@@ -248,15 +259,15 @@ final class MainWindowRenderHarness: XCTestCase {
             let info = TestDraggingInfo(window: window, source: source,
                 location: receiver.convert(NSPoint(x: receiver.bounds.maxX - 2, y: region.frame.midY), to: nil),
                 payload: try JSONEncoder().encode(item))
-            XCTAssertEqual(receiver.draggingUpdated(info), .move, "同一次拖动返回源桌面也必须接受悬停")
+            XCTAssertEqual(receiver.draggingUpdated(info), .move, "Returning to the source in the same drag must accept hover")
             settle()
             XCTAssertEqual(session.target, .init(displayUUID: "DELL-1", spaceIndex: index))
             XCTAssertNotNil(session.preview)
-            XCTAssertTrue(descendants(host).contains { $0 === source }, "源原生视图必须存活到拖动结束")
+            XCTAssertTrue(descendants(host).contains { $0 === source }, "Native source must survive until drag end")
             if index == 1 {
                 XCTAssertEqual(neighbor.convert(.zero, to: nil).y, originalY, accuracy: 1,
-                               "返回源桌面的占位应重新挤开邻居，恢复原来的行高")
-                XCTAssertGreaterThan(source.bounds.height, 20, "源行应作为占位恢复高度")
+                               "Returning placeholder must move neighbors aside and restore row height")
+                XCTAssertGreaterThan(source.bounds.height, 20, "Source row must regain its placeholder height")
             } else {
                 XCTAssertGreaterThan(neighbor.convert(.zero, to: nil).y - originalY, 18)
             }
@@ -269,7 +280,7 @@ final class MainWindowRenderHarness: XCTestCase {
         settle()
         XCTAssertNil(session.item)
         XCTAssertNil(session.preview)
-        XCTAssertFalse(model.hasChanges(presetID: fixture.workID), "放回源桌面不应产生变更")
+        XCTAssertFalse(model.hasChanges(presetID: fixture.workID), "Dropping back on source must not create changes")
         XCTAssertEqual(model.detail(presetID: fixture.workID), original)
     }
 
@@ -310,7 +321,7 @@ final class MainWindowRenderHarness: XCTestCase {
         XCTAssertEqual(rejected.draggingEntered(invalid), [])
         XCTAssertFalse(rejected.prepareForDragOperation(invalid))
         XCTAssertFalse(rejected.performDragOperation(invalid))
-        source.onEnd?() // 与 Escape / 拖出窗口 / 无效落点的原生结束回调一致。
+        source.onEnd?() // Same native completion callback as Escape, leaving the window, or an invalid drop.
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         XCTAssertNil(session.item)
         XCTAssertNil(session.target)
@@ -337,23 +348,23 @@ final class MainWindowRenderHarness: XCTestCase {
         var sourceIndex = 1
         var receiver: NSView?
         for targetIndex in [2, 1, 2, 3, 1, 2, 3, 2, 1] {
-            let route = "桌面 \(sourceIndex) → \(targetIndex)"
+            let route = "Desktop \(sourceIndex) → \(targetIndex)"
             let source = try XCTUnwrap(descendants(host).compactMap { $0 as? PresetAppDragSource.DragSourceView }
                 .first { $0.item?.bundleID == "com.apple.finder" && $0.item?.spaceIndex == sourceIndex }, route)
             let item = try XCTUnwrap(source.item)
             let grab = source.convert(NSPoint(x: source.bounds.midX, y: source.bounds.midY), to: host.superview)
-            XCTAssertTrue(host.hitTest(grab) === source, "\(route)：必须还能抓取刚刚落地的应用")
+            XCTAssertTrue(host.hitTest(grab) === source, "\(route): must be able to grab the newly dropped app")
             source.onBegin?()
             settle()
             let target = try XCTUnwrap(descendants(host).compactMap { $0 as? PresetDisplayDropTarget.DropTargetView }
                 .first { $0.regions.first?.target.displayUUID == "DELL-1" })
             let region = try XCTUnwrap(target.regions.first { $0.target.spaceIndex == targetIndex })
-            XCTAssertGreaterThanOrEqual(region.frame.height, 64, "空桌面也要有足够的放置区域")
-            // 卡片两侧留白、桌面顶部/底部都由同一个稳定接收面处理。
+            XCTAssertGreaterThanOrEqual(region.frame.height, 64, "Empty Desktops need sufficient drop area")
+            // One stable destination handles card margins and the top/bottom of each Desktop.
             for x in [CGFloat(2), target.bounds.midX, target.bounds.maxX - 2] {
                 for y in [region.frame.minY + 2, region.frame.midY, region.frame.maxY - 2] {
                     let probe = target.convert(NSPoint(x: x, y: y), to: host.superview)
-                    XCTAssertTrue(host.hitTest(probe) === target, "\(route)：整块桌面都须可接收")
+                    XCTAssertTrue(host.hitTest(probe) === target, "\(route): the whole Desktop must accept drops")
                 }
             }
             let point = NSPoint(x: target.bounds.midX, y: region.frame.midY)
@@ -361,23 +372,23 @@ final class MainWindowRenderHarness: XCTestCase {
                                         payload: try JSONEncoder().encode(item))
             var hit = host.hitTest(host.superview!.convert(info.draggingLocation, from: nil))
             while let candidate = hit, candidate.registeredDraggedTypes.isEmpty { hit = candidate.superview }
-            let destination = try XCTUnwrap(hit, "\(route)：原桌面仍须能接收落点")
-            XCTAssertTrue(destination === target, "\(route)：命中的必须是目标屏幕")
-            if let receiver { XCTAssertTrue(destination === receiver, "往返后仍使用同一个原生接收面") }
+            let destination = try XCTUnwrap(hit, "\(route): the source Desktop must remain a drop destination")
+            XCTAssertTrue(destination === target, "\(route): hit testing must reach the target display")
+            if let receiver { XCTAssertTrue(destination === receiver, "Round trips must retain the same native destination") }
             receiver = destination
             XCTAssertEqual(destination.draggingEntered(info), .move, route)
             settle()
             XCTAssertEqual(session.target, .init(displayUUID: "DELL-1", spaceIndex: targetIndex), route)
-            XCTAssertEqual(destination.draggingUpdated(info), .move, "列表让位后静止鼠标不能丢失目标")
+            XCTAssertEqual(destination.draggingUpdated(info), .move, "Reflow must not lose the target under a stationary pointer")
             XCTAssertEqual(session.target, .init(displayUUID: "DELL-1", spaceIndex: targetIndex), route)
-            // 一次拖动里跨过另一个桌面再返回，AppKit 只发送 updated，不会再次 entered。
+            // Crossing another Desktop and returning sends updated, without a second entered callback.
             let alternateIndex = try XCTUnwrap([1, 2, 3].first { $0 != sourceIndex && $0 != targetIndex })
             for hoveredIndex in [alternateIndex, targetIndex] {
                 let hoveredRegion = try XCTUnwrap(target.regions.first { $0.target.spaceIndex == hoveredIndex })
                 info = TestDraggingInfo(window: window, source: source,
                     location: target.convert(NSPoint(x: target.bounds.maxX - 2, y: hoveredRegion.frame.midY), to: nil),
                     payload: try JSONEncoder().encode(item))
-                XCTAssertEqual(destination.draggingUpdated(info), .move, "再次经过桌面 \(hoveredIndex) 必须出现预览")
+                XCTAssertEqual(destination.draggingUpdated(info), .move, "Hovering Desktop \(hoveredIndex) again must show the preview")
                 settle()
                 XCTAssertEqual(session.target, .init(displayUUID: "DELL-1", spaceIndex: hoveredIndex))
             }
@@ -387,7 +398,7 @@ final class MainWindowRenderHarness: XCTestCase {
             settle()
             let display = try XCTUnwrap(model.detail(presetID: presetID)?.displays.first { $0.uuid == "DELL-1" })
             XCTAssertEqual(display.spaces.filter { $0.apps.contains { $0.bundleID == "com.apple.finder" } }.map(\.index),
-                           [targetIndex], "\(route)：应用必须只留在目标桌面")
+                           [targetIndex], "\(route): app must remain only on the target Desktop")
             XCTAssertNil(session.item)
             sourceIndex = targetIndex
         }
@@ -428,10 +439,10 @@ final class MainWindowRenderHarness: XCTestCase {
         }
     }
 
-    /// 可选的真实鼠标验收窗口；只使用临时预设，不连接产品恢复管线。
+    /// Optional real-pointer acceptance with temporary Presets and no production Restore pipeline.
     func testInteractivePresetDrag() throws {
         guard ProcessInfo.processInfo.environment["WINDUCTOR_INTERACTIVE_DRAG_TEST"] == "1" else {
-            throw XCTSkip("未启用交互拖动验收")
+            throw XCTSkip("Interactive drag acceptance is not enabled")
         }
         let fixture = try makeTopologyFixture()
         let session = PresetDragSession()
@@ -440,7 +451,7 @@ final class MainWindowRenderHarness: XCTestCase {
         let window = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 440),
                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.title = "Winductor Drag Preview — 临时数据"
+        window.title = "Winductor Drag Preview — Temporary Fixtures"
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.contentView = host
         window.center()
@@ -452,9 +463,9 @@ final class MainWindowRenderHarness: XCTestCase {
         defer { window.orderOut(nil) }
         let deadline = Date().addingTimeInterval(150)
         while window.isVisible && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
-        XCTAssertTrue(fixture.model.presets.hasChanges(presetID: fixture.workID), "须完成一次真实拖放")
-        XCTAssertNil(session.item, "拖动结束后清除源状态")
-        XCTAssertNil(session.target, "拖动结束后清除落点预览")
+        XCTAssertTrue(fixture.model.presets.hasChanges(presetID: fixture.workID), "Complete one real drag and drop")
+        XCTAssertNil(session.item, "Clear source state after drag ends")
+        XCTAssertNil(session.target, "Clear drop preview after drag ends")
     }
 
     private struct DragInteractionPreview: View {
@@ -464,11 +475,11 @@ final class MainWindowRenderHarness: XCTestCase {
 
         var body: some View {
             VStack(alignment: .leading, spacing: 18) {
-                Text(model.hasChanges(presetID: presetID) ? "已产生预设变更" : "请拖动 Xcode 到同一屏幕的桌面 2")
+                Text(model.hasChanges(presetID: presetID) ? "Preset changes are pending" : "Drag Xcode to Desktop 2 on the same display")
                 if let detail = model.detail(presetID: presetID) {
                     PresetDetailView(detail: detail, model: model, presetID: presetID, dragSession: session)
                 }
-                Text(session.target == nil ? "无落点预览" : "正在预览目标桌面")
+                Text(session.target == nil ? "No drop preview" : "Previewing target Desktop")
                 Spacer()
             }.padding(24)
         }
@@ -476,7 +487,7 @@ final class MainWindowRenderHarness: XCTestCase {
 
     func testRenderDragPreview() throws {
         guard let dir = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_DIR"] else {
-            throw XCTSkip("未指定渲染目录")
+            throw XCTSkip("Render output directory is not set")
         }
         let fixture = try makeTopologyFixture()
         let model = fixture.model.presets
@@ -500,7 +511,7 @@ final class MainWindowRenderHarness: XCTestCase {
 
     func testRenderPresetDraftActions() throws {
         guard let dir = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_DIR"] else {
-            throw XCTSkip("未指定渲染目录")
+            throw XCTSkip("Render output directory is not set")
         }
         let fixture = try makeTopologyFixture()
         let model = fixture.model
@@ -519,8 +530,8 @@ final class MainWindowRenderHarness: XCTestCase {
             request.recognitionLevel = .accurate
             try VNImageRequestHandler(data: data).perform([request])
             let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined()
-            XCTAssertTrue(text.contains("撤销变更"), text)
-            XCTAssertTrue(text.contains("保存变更"), text)
+            XCTAssertTrue(text.contains(localization.text("discard", table: "Presets")), text)
+            XCTAssertTrue(text.contains(localization.text("saveChanges", table: "Presets")), text)
             if action == "undo" { presets.discardChanges(presetID: fixture.workID) }
             else { presets.saveChanges(presetID: fixture.workID) }
             XCTAssertFalse(presets.hasChanges(presetID: fixture.workID))
@@ -529,10 +540,10 @@ final class MainWindowRenderHarness: XCTestCase {
             .write(to: URL(fileURLWithPath: dir).appendingPathComponent("ui-preset-saved-dark.png"))
     }
 
-    /// 固定 header（票 10）：三页 × 浅/深色 + 拓扑页上滚到 header 之下（排列图从 header 下穿过）
+    /// Fixed header: three pages in both appearances, plus an arrangement scrolled under the header.
     func testRenderHeaderPages() throws {
         guard let dir = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_DIR"] else {
-            throw XCTSkip("未设 WINDUCTOR_MAINWINDOW_RENDER_DIR：跳过离屏渲染")
+            throw XCTSkip("Set WINDUCTOR_MAINWINDOW_RENDER_DIR to render test windows")
         }
         let fixture = try makeTopologyFixture()
         let model = fixture.model
@@ -549,10 +560,10 @@ final class MainWindowRenderHarness: XCTestCase {
         }
     }
 
-    /// 黑白阶跃背景：量化 header 的 10%→90% 亮度过渡宽度，避免把透明度误当模糊半径。
+    /// Black/white step measures the 10%–90% brightness transition separately from opacity.
     func testRenderHeaderBlurProfile() throws {
         guard let dir = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_DIR"] else {
-            throw XCTSkip("未指定渲染目录")
+            throw XCTSkip("Render output directory is not set")
         }
         let view = ZStack(alignment: .top) {
             HStack(spacing: 0) { Color.black; Color.white }
@@ -579,13 +590,13 @@ final class MainWindowRenderHarness: XCTestCase {
         let right = try XCTUnwrap((center - 140..<center + 140).first { values[$0] >= low + (high - low) * 0.9 })
         print("[header-blur-profile] transition10to90=\(CGFloat(right - left) / scale)pt; sigma≈\(CGFloat(right - left) / scale / 2.563)pt")
         let transition = CGFloat(right - left) / scale
-        XCTAssertEqual(transition, 43.5 * 0.5, accuracy: 1.5, "原玻璃实测 43.5pt；新高斯过渡宽度应减半")
+        XCTAssertEqual(transition, 43.5 * 0.5, accuracy: 1.5, "Original glass measured 43.5pt; Gaussian transition width must halve")
     }
 
-    /// header 左侧/底部与内容区左线同色同宽；左下角不允许两条半透明线重复叠色。
+    /// Header left/bottom borders match content; the corner must not double-composite translucent lines.
     func testRenderHeaderBordersMatchContentSeparator() throws {
         guard let dir = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_DIR"] else {
-            throw XCTSkip("未指定渲染目录")
+            throw XCTSkip("Render output directory is not set")
         }
         let fixture = try makeTopologyFixture()
         fixture.model.select(.about)
@@ -605,30 +616,30 @@ final class MainWindowRenderHarness: XCTestCase {
             if !dark {
                 let bodyBase = try rgb(left + Int(4 * scale), Int(80 * scale))
                 for component in base + bodyBase {
-                    XCTAssertEqual(component, 1, accuracy: 0.01, "浅色 header 与内容空白区均为纯白")
+                    XCTAssertEqual(component, 1, accuracy: 0.01, "Light header and blank content must both be white")
                 }
             }
-            XCTAssertGreaterThan(zip(base, line).map { abs($0 - $1) }.max() ?? 0, 0.03, "不能省掉边框")
+            XCTAssertGreaterThan(zip(base, line).map { abs($0 - $1) }.max() ?? 0, 0.03, "Border must remain visible")
             let samples = [(left, Int(80 * scale)), (left + Int(200 * scale), bottom - 1), (left, bottom - 1)]
             for (x, y) in samples {
                 for (actual, expected) in zip(try rgb(x, y), line) {
-                    XCTAssertEqual(actual, expected, accuracy: 0.01, "浅深色下，竖线/横线/交点同色")
+                    XCTAssertEqual(actual, expected, accuracy: 0.01, "Vertical, horizontal and crossing lines must match in both appearances")
                 }
             }
-            // 1pt = scale 个物理像素；内侧紧邻像素应回到页面底色。
+            // One point spans scale physical pixels; the adjacent interior returns to page background.
             for (actual, expected) in zip(try rgb(left + Int(scale), Int(25 * scale)), base) {
-                XCTAssertEqual(actual, expected, accuracy: 0.01, "左框只宽 1pt")
+                XCTAssertEqual(actual, expected, accuracy: 0.01, "Left border must be exactly 1pt wide")
             }
             for (actual, expected) in zip(try rgb(left + Int(200 * scale), bottom - Int(scale) - 1), base) {
-                XCTAssertEqual(actual, expected, accuracy: 0.01, "底框只高 1pt")
+                XCTAssertEqual(actual, expected, accuracy: 0.01, "Bottom border must be exactly 1pt high")
             }
         }
     }
 
-    /// 测实际通用/关于页，不复制按钮实现；比较可见字形与按钮底框的上下中心。
+    /// Inspect production native buttons, using AppKit alignment geometry rather than shadows or OCR.
     func testContentButtonLabelsAreVerticallyCentered() throws {
         guard let dir = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_DIR"] else {
-            throw XCTSkip("未指定渲染目录")
+            throw XCTSkip("Render output directory is not set")
         }
         let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let app = ProcessInfo.processInfo.environment["WINDUCTOR_APP_BUNDLE_PATH"].map(URL.init(fileURLWithPath:))
@@ -636,86 +647,110 @@ final class MainWindowRenderHarness: XCTestCase {
         let productSDK = try linkedSDK(app.appendingPathComponent("Contents/MacOS/Winductor"))
         let hostSDK = try linkedSDK(XCTUnwrap(Bundle.main.executableURL))
         print("[render-sdk] product=\(productSDK) host=\(hostSDK)")
-        guard hostSDK == productSDK else {
-            throw XCTSkip("宿主 SDK \(hostSDK) ≠ 产品 SDK \(productSDK)，不能代替真机验收；请用 Scripts/test-mainwindow-render.sh")
-        }
-        let legacy = Int(productSDK.split(separator: ".")[0])! < 26
+        guard hostSDK == productSDK else { throw XCTSkip("Use the product-SDK-matched test host") }
         let model = try makeModel()
-        let cases: [(MainWindowPage, [(String, CGRect)])] = [
-            (model.state.selection, [("保存当前布局", CGRect(x: 710, y: 323, width: 125, height: 33)),
-                                     ("恢复", CGRect(x: 725, y: 376, width: 60, height: 32)),
-                                     ("更多图标", CGRect(x: 785, y: 376, width: 50, height: 32))]),
-            (.general, [("授权引导", CGRect(x: 458, y: 112, width: 97, height: 32)),
-                        ("撤销", CGRect(x: 265, y: 304, width: 55, height: legacy ? 25 : 32)),
-                        ("预设文件夹", CGRect(x: 250, y: legacy ? 434 : 438, width: 110, height: legacy ? 28 : 32)),
-                        ("日志文件夹", CGRect(x: legacy ? 400 : 410, y: legacy ? 434 : 438, width: 110, height: legacy ? 28 : 32))]),
-            (.about, [("发行说明", CGRect(x: 250, y: 221, width: 95, height: 33))]),
+        let cases: [(MainWindowPage, [(String, String, Bool)])] = [
+            (model.state.selection, [("save", localization.text("save.action", table: "Presets"), false),
+                                    ("restore-1", localization.text("restore", table: "Presets"), false), ("more-1", "", true),
+                                    ("restore-2", localization.text("restore", table: "Presets"), false), ("more-2", "", true)]),
+            (.general, [("guide", localization.text("general.guide", table: "Shell"), false),
+                        ("undo", localization.text("general.undo", table: "Shell"), false),
+                        ("presets-folder", localization.text("general.finder", table: "Shell"), false),
+                        ("logs-folder", localization.text("general.finder", table: "Shell"), false)]),
+            (.about, [("release-notes", localization.text("about.releaseNotes", table: "Shell"), false)]),
         ]
-        for (page, buttons) in cases {
+        for (page, labels) in cases {
             model.select(page)
             for dark in [false, true] {
-                let data = try png(MainWindowView(model: model), dark: dark, inactive: false)
-                try data.write(to: URL(fileURLWithPath: dir)
-                    .appendingPathComponent("ui-button-centers-\(page)-\(dark ? "dark" : "light").png"))
-                let disabled = try png(MainWindowView(model: model).disabled(true), dark: dark, inactive: false)
-                try disabled.write(to: URL(fileURLWithPath: dir)
-                    .appendingPathComponent("ui-button-centers-\(page)-\(dark ? "dark" : "light")-disabled.png"))
-                let rep = try XCTUnwrap(NSBitmapImageRep(data: data))
-                let scale = CGFloat(rep.pixelsHigh) / MainWindowController.defaultSize.height
-                for (name, rect) in buttons {
-                    func brightness(_ x: Int, _ y: Int) throws -> CGFloat {
-                        let c = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
-                        return (c.redComponent + c.greenComponent + c.blueComponent) / 3
+                var captures: [(CGRect, CGFloat)] = []
+                let data = try png(MainWindowView(model: model), dark: dark, inactive: false, inspect: { host, window in
+                    let buttons = self.descendants(host).compactMap { $0 as? NSButton }
+                        .filter { $0.isEnabled && $0.alignmentRectInsets.top == 5 && $0.alignmentRectInsets.bottom == 7 }
+                        .sorted {
+                            let a = $0.convert($0.bounds, to: nil), b = $1.convert($1.bounds, to: nil)
+                            return abs(a.midY - b.midY) > 1 ? a.midY > b.midY : a.minX < b.minX
+                        }
+                    for button in buttons {
+                        let alignment = button.convert(button.alignmentRect(forFrame: button.frame), from: button.superview)
+                        let frame = button.convert(alignment, to: nil)
+                        let face = CGRect(x: frame.minX, y: window.frame.height - frame.maxY,
+                                          width: frame.width, height: frame.height)
+                        captures.append((face, window.backingScaleFactor))
                     }
-                    let x0 = Int(rect.minX * scale), x1 = Int(rect.maxX * scale)
-                    let y0 = Int(rect.minY * scale), y1 = Int(rect.maxY * scale)
-                    let base = try brightness(x0, y0)
-                    var faceRows: [Int] = [], inkRows: [Int] = []
-                    for y in y0..<y1 {
-                        for x in x0..<x1 {
-                            let value = try brightness(x, y)
-                            // 深色按钮比页面亮；反向的黑色投影不属于可见底框。
-                            if (dark ? value - base : base - value) > 0.025 { faceRows.append(y) }
-                            if dark ? value > 0.55 : value < 0.55 { inkRows.append(y) }
+                })
+                try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent("ui-button-centers-\(page)-\(dark ? "dark" : "light").png"))
+                XCTAssertEqual(captures.count, labels.count, "All production content buttons must be inspected")
+                for (capture, label) in zip(captures, labels) {
+                    let (face, scale) = capture
+                    let rep = try XCTUnwrap(NSBitmapImageRep(data: data))
+                    let crop = CGRect(x: (face.minX - 3) * scale, y: (face.minY - 3) * scale,
+                                      width: (face.width + 6) * scale, height: (face.height + 6) * scale)
+                    let image = try XCTUnwrap(rep.cgImage?.cropping(to: crop))
+                    try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])).write(to:
+                        URL(fileURLWithPath: dir).appendingPathComponent("button-\(label.0)-\(dark ? "dark" : "light").png"))
+                    var ink: [Int] = []
+                    for y in Int((face.minY + 2) * scale)..<Int((face.maxY - 2) * scale) {
+                        for x in Int((face.minX + 3) * scale)..<Int((face.maxX - 3) * scale) {
+                            let color = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
+                            let value = (color.redComponent + color.greenComponent + color.blueComponent) / 3
+                            if dark ? value > 0.55 : value < 0.55 { ink.append(y) }
                         }
                     }
-                    let faceTop = try XCTUnwrap(faceRows.min()), faceBottom = try XCTUnwrap(faceRows.max())
-                    // Retina 深色原生按钮的外缘高光也可能很亮；只在底框内部找字形，不能把高光当成文字。
-                    let chromeInset = Int(2 * scale)
-                    inkRows.removeAll { $0 <= faceTop + chromeInset || $0 >= faceBottom - chromeInset }
-                    let inkTop = try XCTUnwrap(inkRows.min()), inkBottom = try XCTUnwrap(inkRows.max())
-                    let delta = CGFloat(inkTop + inkBottom - faceTop - faceBottom) / (2 * scale)
-                    print("[button-centering] \(name) dark=\(dark) inkMinusFaceCenter=\(delta)pt")
-                    XCTAssertEqual(delta, 0, accuracy: 0.5 / scale, "\(name)：可见文字应在按钮上下中心（允许半个物理像素的栅格化差异）")
-                    if page == .about {
-                        // 同一个真实发行说明按钮中，文字和小箭头分别对底框居中。
-                        let parts = legacy ? [("文字", 260..<315), ("箭头", 316..<329)] : [("文字", 260..<318), ("箭头", 319..<332)]
-                        for (part, range) in parts {
-                            var rows: [Int] = []
-                            for y in (faceTop + chromeInset + 1)..<(faceBottom - chromeInset) {
-                                for x in Int(CGFloat(range.lowerBound) * scale)..<Int(CGFloat(range.upperBound) * scale) {
-                                    let value = try brightness(x, y)
-                                    if dark ? value > 0.55 : value < 0.55 { rows.append(y) }
-                                }
+                    let top = try XCTUnwrap(ink.min()), bottom = try XCTUnwrap(ink.max())
+                    // Normalize native raster glyph extents to the original CJK centering reference.
+                    // Native cell baseline placement cancels out; neither reference uses the SwiftUI style.
+                    func referenceOffset(_ title: String, suffix: String) throws -> CGFloat {
+                        let reference = NSButton(title: title, target: nil, action: nil)
+                        reference.font = NSFont.systemFont(ofSize: 13)
+                        reference.bezelStyle = .rounded
+                        reference.controlSize = .regular
+                        reference.frame.size = NSSize(width: face.width + 14, height: face.height + 12)
+                        reference.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil,
+                            pixelsWide: Int(ceil(reference.frame.width * scale)), pixelsHigh: Int(ceil(reference.frame.height * scale)),
+                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+                        bitmap.size = reference.frame.size
+                        NSGraphicsContext.saveGraphicsState()
+                        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+                        reference.appearance?.performAsCurrentDrawingAppearance {
+                            reference.cell?.draw(withFrame: reference.bounds, in: reference)
+                        }
+                        NSGraphicsContext.restoreGraphicsState()
+                        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to:
+                            URL(fileURLWithPath: dir).appendingPathComponent("reference-\(label.0)-\(suffix)-\(dark ? "dark" : "light").png"))
+                        let alignment = reference.alignmentRect(forFrame: reference.bounds)
+                        let top = reference.isFlipped ? alignment.minY : reference.bounds.height - alignment.maxY
+                        var rows: [Int] = []
+                        for y in Int((top + 2) * scale)..<Int((top + alignment.height - 2) * scale) {
+                            for x in Int((alignment.minX + 3) * scale)..<Int((alignment.maxX - 3) * scale) {
+                                let color = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
+                                let value = (color.redComponent + color.greenComponent + color.blueComponent) / 3
+                                if color.alphaComponent > 0.5, dark ? value > 0.55 : value < 0.55 { rows.append(y) }
                             }
-                            let top = try XCTUnwrap(rows.min()), bottom = try XCTUnwrap(rows.max())
-                            let partDelta = CGFloat(top + bottom - faceTop - faceBottom) / (2 * scale)
-                            print("[button-centering] 发行说明\(part) dark=\(dark) inkMinusFaceCenter=\(partDelta)pt")
-                            XCTAssertEqual(partDelta, 0, accuracy: 0.5 / scale, "发行说明\(part)应对按钮底框上下居中")
                         }
+                        let first = try XCTUnwrap(rows.min()), last = try XCTUnwrap(rows.max())
+                        return CGFloat(first + last + 1) / (2 * scale) - (top + alignment.height / 2)
                     }
+                    let expected = label.2 ? 0 : try referenceOffset(label.1, suffix: "label") - referenceOffset("中", suffix: "cjk")
+                    let delta = (CGFloat(top + bottom + 1) / (2 * scale)) - face.midY
+                    print("[button-centering] \(label.0) dark=\(dark) inkMinusAlignmentCenter=\(delta)pt expectedFromNativeReference=\(expected)pt alignment=\(face) ink=\(top)...\(bottom)")
+                    XCTAssertEqual(delta, expected, accuracy: 0.5 / scale,
+                                   "\(label.0): typographic center must agree within half a physical pixel")
                 }
+                let disabled = try png(MainWindowView(model: model).disabled(true), dark: dark, inactive: false)
+                try disabled.write(to: URL(fileURLWithPath: dir).appendingPathComponent("ui-button-centers-\(page)-\(dark ? "dark" : "light")-disabled.png"))
             }
         }
     }
 
     func testContentButtonStyleKeepsActionsAndDisabledState() throws {
-        // 覆盖此接缝的真实两类调用：普通文字按钮与纯图标按钮。删除确认仍走 NSAlert。
+        // Exercise text and icon callers; deletion confirmation still uses NSAlert.
         for hasText in [true, false] {
             for enabled in [true, false] {
                 var calls = 0
                 let control = hasText
-                    ? AnyView(Button("恢复") { calls += 1 }.contentButtonStyle())
+                    ? AnyView(Button(localization.text("restore", table: "Presets")) { calls += 1 }.contentButtonStyle())
                     : AnyView(Button { calls += 1 } label: {
                         Image(systemName: "ellipsis").frame(width: 16, height: 16)
                     }.contentButtonStyle())
@@ -738,7 +773,7 @@ final class MainWindowRenderHarness: XCTestCase {
                 }
                 RunLoop.main.run(until: Date().addingTimeInterval(0.1))
                 window.orderOut(nil)
-                XCTAssertEqual(calls, enabled ? 1 : 0, "hasText=\(hasText) enabled=\(enabled)：保留单次点击和禁用态")
+                XCTAssertEqual(calls, enabled ? 1 : 0, "hasText=\(hasText) enabled=\(enabled): preserve a single click and disabled behavior")
             }
         }
     }
@@ -748,7 +783,7 @@ final class MainWindowRenderHarness: XCTestCase {
         try assertEveryTileReceivesClicks(portrait: true, width: 505)
     }
 
-    /// 真事件走 SwiftUI 命中测试：三屏上下排列 / 横竖混排，逐块点击中心并再次点击取消筛选。
+    /// Real events exercise hit testing for stacked and portrait displays; click again to clear the filter.
     private func assertEveryTileReceivesClicks(portrait: Bool, width: CGFloat) throws {
         let fixture = try makeTopologyFixture(portrait: portrait)
         let fixtureDirectory = try XCTUnwrap(directory)
@@ -778,12 +813,12 @@ final class MainWindowRenderHarness: XCTestCase {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.02))
                 }
                 RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-                XCTAssertEqual(model.presets.state.selectedDisplayUUID, expected, "点击 \(display.uuid)")
+                XCTAssertEqual(model.presets.state.selectedDisplayUUID, expected, "Click \(display.uuid)")
             }
         }
     }
 
-    // MARK: 数据：当前「内置 + DELL ×2」2 个预设 / 其他「家里」3 个 / 「内置视网膜显示器」1 个（原型同款）
+    // MARK: Fixtures: current built-in + two DELLs with two Presets; Home with three; laptop with one.
 
     private func makeModel() throws -> MainWindowModel {
         directory = FileManager.default.temporaryDirectory
@@ -808,24 +843,24 @@ final class MainWindowRenderHarness: XCTestCase {
             capture: { LayoutCapture(snapshot: Snapshot(capturedAt: clock.value, topology: [], spaces: [], windows: []),
                                      topology: office) },
             availability: { .available }, confirm: dialogs,
-            captureExecutor: { $0() }, mainExecutor: { $0() })
+            localization: localization, captureExecutor: { $0() }, mainExecutor: { $0() })
         let presets = PresetManagerModel(store: store, topologyProvider: { office }, overwrite: overwrite,
-                                         restore: { _, _ in }, dialogs: dialogs)
+                                         restore: { _, _ in }, dialogs: dialogs, localization: localization)
         let undo = LastRestoreUndo(performer: TestUndoPerformer(canUndo: true), readiness: { true },
-                                   enqueue: { $0() }, notifier: TestNotificationRecorder(), refresh: {})
+                                   enqueue: { $0() }, notifier: TestNotificationRecorder(), refresh: {}, localization: localization)
         let login = TestLoginItem()
         login.enabled = true
-        // 通用页按「缺屏幕录制」渲染（与原型 main-general.png 同态：侧栏通用项带黄点）
+        // General has Screen Recording missing, matching the prototype yellow status dot.
         let notReady = PermissionMonitor.Status(accessibilityGranted: true, screenCaptureGranted: false,
                                                 screenCaptureNeedsReconfirm: false)
         return MainWindowModel(presets: presets, permissionStatus: notReady, undo: undo, loginItem: login,
                                openPermissionGuide: {},
                                presetsFolder: PresetStore.defaultDirectory,
                                logsFolder: SnapshotStore.defaultLogDirectory,
-                               refreshPresentations: {})
+                               refreshPresentations: {}, localization: localization, languageSettings: languageSettings())
     }
 
-    // MARK: 拓扑页数据：仿原型 MockData（办公室 DELL ×2 + 内置在下 / 家里 LG + 内置 / 单内置）
+    // MARK: Arrangement fixtures: office DELL pair above built-in, Home LG + built-in, laptop only.
 
     private struct TopologyFixture {
         let model: MainWindowModel
@@ -833,7 +868,7 @@ final class MainWindowRenderHarness: XCTestCase {
         let homeKey: String
     }
 
-    private func makeTopologyFixture(portrait: Bool = false) throws -> TopologyFixture {
+    private func makeTopologyFixture(portrait: Bool = false, longLabels: Bool = false) throws -> TopologyFixture {
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("winductor-toporender-\(UUID().uuidString)", isDirectory: true)
         let clock = Unboxed(Date(timeIntervalSince1970: 1_794_148_200))
@@ -880,7 +915,7 @@ final class MainWindowRenderHarness: XCTestCase {
                                     ("BUILTIN", 1, nil, [(safari, 1, 0)])])
         try add("晚间", on: home, [("LG-1", 1, nil, [(safari, 2, 0), (music, 1, 0)]),
                                   ("BUILTIN", 1, nil, [(messages, 1, 0)])])
-        let work = try add("工作", on: office, [
+        let work = try add(longLabels ? "工作 — A very long saved preset name for development and design" : "工作", on: office, [
             ("DELL-1", 1, nil, [(xcode, 2, 0), (safari, 3, 1)]), ("DELL-1", 2, nil, [(slack, 1, 0), (mail, 1, 0)]),
             ("DELL-2", 1, nil, [(terminal, 4, 0), (notion, 1, 0)]), ("DELL-2", 2, keynote, []),
             ("BUILTIN", 1, nil, [(music, 1, 0), (messages, 1, 0)]),
@@ -893,7 +928,7 @@ final class MainWindowRenderHarness: XCTestCase {
             ("DELL-1", 1, nil, [(pages, 1, 0)]), ("DELL-2", 1, nil, [(safari, 2, 0), (notes, 1, 0)]),
             ("BUILTIN", 1, nil, [(music, 1, 0)]),
         ])
-        // 自动：办公室「工作」、家里「晚间」；办公室最近恢复「工作」
+        // Auto Presets: office Work and Home Evening; office last restored Work.
         try store.setAuto(true, presetID: work.id, topologyKey: office.identity.key)
         if let evening = store.topology(key: home.identity.key)?.presets.first(where: { $0.name == "晚间" }) {
             try store.setAuto(true, presetID: evening.id, topologyKey: home.identity.key)
@@ -904,7 +939,7 @@ final class MainWindowRenderHarness: XCTestCase {
 
         let names = [xcode: "Xcode", safari: "Safari", slack: "Slack", mail: "邮件", terminal: "终端", notion: "Notion",
                      keynote: "Keynote", music: "音乐", messages: "信息", notes: "备忘录", finder: "访达", pages: "Pages 文稿"]
-        // 实时 Space：DELL #1 只有 2 个用户桌面 →「演示」（3 个）提示 Space 不足
+        // Live DELL #1 has two user Desktops; the three-Desktop Demo shows a shortage.
         let live = [SpaceEntry(spaceID: 1, displayUUID: "DELL-1", index: 1, kind: SpaceKind.user),
                     SpaceEntry(spaceID: 2, displayUUID: "DELL-1", index: 2, kind: SpaceKind.user),
                     SpaceEntry(spaceID: 3, displayUUID: "DELL-2", index: 1, kind: SpaceKind.user),
@@ -916,19 +951,19 @@ final class MainWindowRenderHarness: XCTestCase {
             capture: { LayoutCapture(snapshot: Snapshot(capturedAt: clock.value, topology: [], spaces: [], windows: []),
                                      topology: office) },
             availability: { .available }, confirm: dialogs,
-            captureExecutor: { $0() }, mainExecutor: { $0() })
+            localization: localization, captureExecutor: { $0() }, mainExecutor: { $0() })
         let presets = PresetManagerModel(store: store, topologyProvider: { office }, overwrite: overwrite,
                                          restore: { _, _ in }, dialogs: dialogs,
-                                         currentSpaces: { live }, appName: { names[$0] })
+                                         currentSpaces: { live }, appName: { names[$0] }, localization: localization)
         let ready = PermissionMonitor.Status(accessibilityGranted: true, screenCaptureGranted: true,
                                              screenCaptureNeedsReconfirm: false)
         let undo = LastRestoreUndo(performer: TestUndoPerformer(), readiness: { true }, enqueue: { $0() },
-                                   notifier: TestNotificationRecorder(), refresh: {})
+                                   notifier: TestNotificationRecorder(), refresh: {}, localization: localization)
         let model = MainWindowModel(presets: presets, permissionStatus: ready, undo: undo, loginItem: TestLoginItem(),
                                     openPermissionGuide: {},
                                     presetsFolder: PresetStore.defaultDirectory,
                                     logsFolder: SnapshotStore.defaultLogDirectory,
-                                    refreshPresentations: {})
+                                    refreshPresentations: {}, localization: localization, languageSettings: languageSettings())
         return TopologyFixture(model: model, workID: work.id, homeKey: home.identity.key)
     }
 
@@ -947,9 +982,25 @@ final class MainWindowRenderHarness: XCTestCase {
         })
     }
 
-    // MARK: 渲染
+    func testRenderLocalizationMatrix() throws {
+        guard let dir = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_DIR"] else {
+            throw XCTSkip("Render output directory is not set")
+        }
+        let fixture = try makeTopologyFixture(portrait: true, longLabels: true)
+        for (name, page) in [("arrangement", fixture.model.state.selection), ("general", .general), ("about", .about)] {
+            fixture.model.select(page)
+            for (sizeName, size) in [("minimum", MainWindowController.minimumSize), ("default", MainWindowController.defaultSize)] {
+                for dark in [false, true] {
+                    let data = try png(MainWindowView(model: fixture.model), dark: dark, inactive: false, size: size)
+                    try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent("matrix-\(name)-\(sizeName)-\(dark ? "dark" : "light").png"))
+                }
+            }
+        }
+    }
 
-    /// AppKit/SwiftUI 的外观兼容路径由主可执行 SDK 标记决定，不能用新版 XCTest 外观代验旧 SDK 产品。
+    // MARK: Rendering
+
+    /// AppKit/SwiftUI compatibility follows the main executable SDK; match the product host.
     private func linkedSDK(_ executable: URL) throws -> String {
         let process = Process(), output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/otool")
@@ -963,13 +1014,14 @@ final class MainWindowRenderHarness: XCTestCase {
             let fields = line.split(whereSeparator: { $0.isWhitespace })
             if fields.count == 2 && fields[0] == "sdk" { return String(fields[1]) }
         }
-        XCTFail("主可执行缺少 SDK 标记：\(executable.path)")
-        throw XCTSkip("无法核对 linked-SDK")
+        XCTFail("Main executable has no SDK marker: \(executable.path)")
+        throw XCTSkip("Cannot verify linked SDK")
     }
 
-    /// - Parameter scrollBy: 页面滚动视图下滚的点数（0 = 顶部）
+    /// - Parameter scrollBy: Content scroll offset in points (zero is the top).
     private func png<V: View>(_ view: V, dark: Bool, inactive: Bool, scrollBy: CGFloat = 0,
-                              size: NSSize = MainWindowController.defaultSize) throws -> Data {
+                              size: NSSize = MainWindowController.defaultSize,
+                              inspect: ((NSView, NSWindow) throws -> Void)? = nil) throws -> Data {
         let appearance = try XCTUnwrap(NSAppearance(named: dark ? .darkAqua : .aqua))
         let host = NSHostingView(rootView: view.environment(\.controlActiveState, inactive ? .inactive : .key))
         let scaleSetting = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_SCALE"]
@@ -978,13 +1030,14 @@ final class MainWindowRenderHarness: XCTestCase {
         let screen = wants1x
             ? NSScreen.screens.filter { $0.backingScaleFactor == 1 }.max { $0.frame.maxY < $1.frame.maxY }
             : wants2x ? NSScreen.screens.filter { $0.backingScaleFactor == 2 }.min { $0.frame.minY < $1.frame.minY } : NSScreen.main
-        if (wants1x || wants2x) && screen == nil { throw XCTSkip("没有请求倍率的真实屏幕，不能用缩图代替") }
+        if (wants1x || wants2x) && screen == nil { throw XCTSkip("No real display at requested scale; resized images are not acceptance evidence") }
         let window = KeyWindow(contentRect: NSRect(x: -8000, y: -8000, width: size.width, height: size.height),
                                styleMask: MainWindowController.styleMask, backing: .buffered, defer: false, screen: screen)
         window.appearance = appearance
+        window.animationBehavior = .none
         let trafficLights = MainWindowController.install(host, in: window)
         if wants1x, let screen {
-            // 保留 1pt 在指定屏顶部（菜单栏下，窗口本身在屏外），否则全离屏会回落到 Retina backing。
+            // Keep one point on the requested display; fully offscreen windows fall back to Retina backing.
             window.setFrameOrigin(NSPoint(x: screen.frame.midX - size.width / 2, y: screen.frame.maxY - 1))
         } else if wants2x, let screen {
             window.setFrameOrigin(NSPoint(x: screen.frame.midX - size.width / 2, y: screen.frame.minY - size.height + 1))
@@ -1003,12 +1056,16 @@ final class MainWindowRenderHarness: XCTestCase {
             scrollView.reflectScrolledClipView(clip)
             RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         }
+        try inspect?(host, window)
         defer { window.orderOut(nil) }
         withExtendedLifetime(trafficLights) {}
         if let image = Self.composited(window) {
+            print("[render-pixels] frame=\(window.frame.size) pixels=\(image.width)x\(image.height) backing=\(window.backingScaleFactor)")
+            XCTAssertEqual(CGFloat(image.width), window.frame.width * window.backingScaleFactor, accuracy: 1)
+            XCTAssertEqual(CGFloat(image.height), window.frame.height * window.backingScaleFactor, accuracy: 1)
             return try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
         }
-        let frameView = try XCTUnwrap(host.superview)  // 回退：整窗 frame view（无背景模糊）
+        let frameView = try XCTUnwrap(host.superview)  // Fallback: whole window frame view, without background blur.
         frameView.layoutSubtreeIfNeeded()
 
         let scale: CGFloat = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_SCALE"] == "1" ? 1 : 2
@@ -1021,8 +1078,8 @@ final class MainWindowRenderHarness: XCTestCase {
         return try XCTUnwrap(rep.representation(using: .png, properties: [:]))
     }
 
-    /// 窗口服务器合成的窗口图（2x、不含阴影）。CGWindowListCreateImage 在 macOS 15 SDK 标为不可用（建议 ScreenCaptureKit，
-    /// 但那要录屏权限）；取本进程自己的窗口仍可用且无需权限，故经 dlsym 调用。取不到返回 nil
+    /// Window-server image without shadows. dlsym retains the own-process capture path
+    /// unavailable in SDK 15 declarations; unlike ScreenCaptureKit it needs no permission.
     private static func composited(_ window: NSWindow) -> CGImage? {
         typealias CreateImage = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
         guard let symbol = dlsym(dlopen(nil, RTLD_NOW), "CGWindowListCreateImage") else { return nil }
@@ -1033,7 +1090,7 @@ final class MainWindowRenderHarness: XCTestCase {
         return createImage(.null, includingWindow, UInt32(window.windowNumber), options)?.takeRetainedValue()
     }
 
-    /// 视图树里的滚动视图（最宽的是内容区页面，侧栏分组的较窄）
+    /// Find scroll views; content is wider than sidebar groups.
     private static func scrollViews(in view: NSView) -> [NSScrollView] {
         (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap { scrollViews(in: $0) }
     }

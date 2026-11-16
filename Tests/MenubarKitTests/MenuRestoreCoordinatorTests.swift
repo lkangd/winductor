@@ -602,10 +602,14 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
             availability: { .available }, confirm: dialogs, captureExecutor: { $0() }, mainExecutor: { $0() })
         let presets = PresetManagerModel(store: presetStore, topologyProvider: { [unowned self] in observedTopology },
                                          overwrite: overwrite, restore: { _, _ in }, dialogs: dialogs)
+        let preferenceDomain = "test.winductor.menu-model.\(UUID().uuidString)"
+        defer { UserDefaults().removePersistentDomain(forName: preferenceDomain) }
         let model = MainWindowModel(presets: presets, permissionStatus: monitor.status, undo: shared,
                                     loginItem: TestLoginItem(), openPermissionGuide: {},
                                     presetsFolder: presetStore.directory, logsFolder: presetStore.directory,
-                                    openFolder: { _ in }, refreshPresentations: { links.refreshPresentations() })
+                                    openFolder: { _ in }, refreshPresentations: { links.refreshPresentations() },
+                                    localization: Localization(language: .simplifiedChinese),
+                                    languageSettings: LanguageSettings(store: LanguagePreferenceStore(defaults: UserDefaults(suiteName: preferenceDomain)!), startupPreference: .system))
         let window = MainWindowController(model: model, settleDelay: 0) { window in
             window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
             window.orderFront(nil)
@@ -709,7 +713,7 @@ final class MenuRestoreCoordinatorTests: XCTestCase {
     func testCapabilityLineFollowsProbeResult() throws {
         capabilityLayers[0] = CapabilityLayerStatus(layerNumber: 2, displayName: "Space 归属", available: false)
         let coordinator = makeCoordinator()
-        XCTAssertNotNil(item(coordinator.makeReadyMenu(), "能力状态：以下恢复层不可用：Space 归属（详见日志）"))
+        XCTAssertNotNil(item(coordinator.makeReadyMenu(), "能力状态：以下恢复层不可用：桌面归属（详见日志）"))
 
         capabilityLayers[0] = CapabilityLayerStatus(layerNumber: 2, displayName: "Space 归属", available: true)
         XCTAssertNotNil(item(coordinator.makeReadyMenu(), "能力状态：全部可用"))

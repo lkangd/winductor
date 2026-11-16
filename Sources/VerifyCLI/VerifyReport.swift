@@ -14,7 +14,7 @@ struct VerifyReport {
         var output: [String] = []
         func emit(_ line: String) { output.append(line) }
         let liveByWindowID = Dictionary(liveWindows.map { ($0.cgWindowID, $0) }, uniquingKeysWith: { a, _ in a })
-    
+
         // Render the existing verdicts without changing their order or meaning.
         let dateFormatter = ISO8601DateFormatter()
         emit("== VerifyCLI \(text("reportTitle")) ==")
@@ -25,7 +25,7 @@ struct VerifyReport {
             + "CG \(text("windows"))(layer0)=\(cgWindowCount) AX \(text("pairs"))=\(axWindowCount) \(text("matchedCandidates"))=\(liveWindows.count)")
         emit("\(text("permissions")): \(text("accessibility"))=✓ \(text("screenRecording"))=✓  Space \(text("ownership"))=\(slsAvailable ? "\(spaceEntryByWindowID.count) \(text("queryableWindows"))" : text("noSLS"))")
         emit(String(repeating: "-", count: 72))
-    
+
         var pass = 0, fail = 0, skip = 0
         for result in results {
             let s = result.snapshotIndex
@@ -66,7 +66,7 @@ struct VerifyReport {
                 }
             }
         }
-    
+
         emit(String(repeating: "-", count: 72))
         let matchedLive = Set(results.compactMap(\.liveWindowID))
         let unmatchedLive = liveWindows.filter { !matchedLive.contains($0.cgWindowID) }

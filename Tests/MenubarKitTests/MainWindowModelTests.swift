@@ -19,6 +19,7 @@ final class MainWindowModelTests: XCTestCase {
     }
 
     private var directory: URL!
+    private var preferenceDomain = ""
     private var store: PresetStore!
     private var clock: Date!
     private var current: ObservedTopology!
@@ -33,6 +34,7 @@ final class MainWindowModelTests: XCTestCase {
     override func setUpWithError() throws {
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("winductor-mainwindow-\(UUID().uuidString)", isDirectory: true)
+        preferenceDomain = "test.winductor.main-model.\(UUID().uuidString)"
         clock = Date(timeIntervalSince1970: 1_794_148_200)
         store = PresetStore(directory: directory, now: { [unowned self] in clock })
         current = office
@@ -45,6 +47,7 @@ final class MainWindowModelTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        UserDefaults().removePersistentDomain(forName: preferenceDomain)
         controllers.forEach { $0.window?.close() }
         controllers = []
         try? FileManager.default.removeItem(at: directory)
@@ -441,7 +444,8 @@ final class MainWindowModelTests: XCTestCase {
                                },
                                refreshPresentations: { [unowned self] in generalRefreshes += 1 },
                                log: log,
-                               version: "9.9.9", localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
+                               version: "9.9.9", localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")),
+                               languageSettings: LanguageSettings(store: LanguagePreferenceStore(defaults: UserDefaults(suiteName: preferenceDomain)!), startupPreference: .system))
     }
 
     /// - Parameter becomesKeyOnPresent: Simulate presentation synchronously sending windowDidBecomeKey.
