@@ -1,110 +1,136 @@
-# Winductor 签名、公证与分发手册
+# Winductor signing, notarization, and distribution guide
 
-> 本工程**无 .xcodeproj**：日常构建走 `make app`（`Scripts/make-app.sh`：swift build → 组装
-> `build/Winductor.app` → Developer ID 签名 + Hardened Runtime），发布走 `make release`
-> （`Scripts/release.sh`）。一次性前置步骤用向导 `make setup-dist`（`Scripts/setup-distribution.sh`）完成。
-> 还没有 Developer ID 时按「过渡期」一节用自签证书开发和本地打包。
-> 分发方式：Developer ID 签名 + 苹果公证，DMG 发布到 GitHub Releases，不上 Mac App Store
-> （App Sandbox 不允许操作其他应用的窗口，且审核拒绝私有 API）。
+> This project has **no .xcodeproj**. Daily builds use `make app` (`Scripts/make-app.sh`:
+> swift build → assemble `build/Winductor.app` → Developer ID signing + Hardened Runtime).
+> Releases use `make release` (`Scripts/release.sh`). Complete the one-time prerequisites
+> with the `make setup-dist` wizard (`Scripts/setup-distribution.sh`).
+> Until you have a Developer ID, use a self-signed certificate for development and local
+> packaging as described in the transition section.
+> Distribution uses Developer ID signing + Apple notarization, with the DMG published to
+> GitHub Releases, not the Mac App Store (App Sandbox prevents controlling other applications'
+> windows, and App Review rejects private APIs).
 
-## 0. 为什么开发和发布用同一张证书
+## 0. Why development and releases use the same certificate
 
-TCC 授权（辅助功能 / 屏幕录制）绑定 designated requirement（bundle ID + 签名证书）。
-同一 bundle ID 换证书签名会顶掉授权。开发构建（`make app`）与发布构建（`make release`）
-用同一张 Developer ID Application 证书、同一 bundle ID → 本机只需授权一次，开发版与安装版共用。
+TCC permissions (Accessibility / Screen Recording) are bound to the designated requirement
+(bundle ID + signing certificate). Signing the same bundle ID with a different certificate
+invalidates its permissions. Development builds (`make app`) and release builds (`make release`)
+use the same Developer ID Application certificate and bundle ID, so the local machine needs
+permission only once, shared by development and installed builds.
 
-两个**冻结项**（发布后改动即废全部用户的 TCC 授权）：
-- bundle ID：`com.lkangd.winductor`
-- 签名证书：Developer ID Application（有效期 5 年；到期续签同一 Team 的新证书时，
-  DR 按 Team ID 匹配，授权保留）
+Two **frozen values** (changing them after release invalidates every user's TCC permissions):
 
-## 过渡期：没有 Developer ID 时
+- Bundle ID: `com.lkangd.winductor`
+- Signing certificate: Developer ID Application (valid for 5 years; when renewed with a new
+  certificate from the same Team, the designated requirement matches by Team ID and preserves permissions)
 
-`make app` 找不到 Developer ID Application 证书时，自动改用自签证书 `Winductor Dev`
-（bundle ID、Hardened Runtime、版本号等其余流程不变）。一次性创建：
+## Transition: before you have a Developer ID
 
-1. 钥匙串访问 → 菜单栏「钥匙串访问」→ 证书助理 → 创建证书…
-2. 名称 `Winductor Dev`，身份类型「自签名根证书」，证书类型「代码签名」；
-   勾选「让我覆盖这些默认值」，有效期填 `3650` 天（默认 365 天，过期重建 = 重新授权）
-3. 存入登录钥匙串后 `make app`
+When `make app` cannot find a Developer ID Application certificate, it automatically falls back
+to the self-signed `Winductor Dev` certificate. The bundle ID, Hardened Runtime, versioning, and
+remaining workflow stay the same. Create the certificate once:
 
-本地打包：`make dmg` 产出通用二进制 + 用同一张证书签名的 `build/Winductor-<VERSION>.dmg`，
-**不公证**。别人首次打开会被 Gatekeeper 拦截，需要右键「打开」或在系统设置 → 隐私与安全性里放行；
-`make release` 仍只接受 Developer ID。
+1. Keychain Access → Keychain Access menu → Certificate Assistant → Create a Certificate…
+2. Name: `Winductor Dev`; Identity Type: Self Signed Root; Certificate Type: Code Signing.
+   Select “Let me override defaults” and set validity to `3650` days (the default is 365 days;
+   recreating an expired certificate requires granting permissions again).
+3. Save it to the login keychain, then run `make app`.
 
-拿到 Developer ID 后运行 `make setup-dist`：`make app` 自动优先选 Developer ID，向导最后一步
-清掉 `Winductor Dev` 签名留下的授权、可选删除这张自签证书，再重新授权一次。
+For local packaging, `make dmg` produces a universal binary and
+`build/Winductor-<VERSION>.dmg`, signed with the same certificate, **without notarization**.
+Gatekeeper blocks other users on first launch; they must right-click → Open or allow it in
+System Settings → Privacy & Security. `make release` still requires Developer ID.
 
-## 1. 一次性前置（人工步骤，向导 `make setup-dist` 会逐步引导）
+After obtaining a Developer ID, run `make setup-dist`. `make app` automatically prefers Developer ID.
+The wizard's final step clears the permissions associated with the `Winductor Dev` signature,
+optionally removes that self-signed certificate, and has you grant permissions once more.
 
-1. **加入 Apple Developer Program**（个人，99 美元/年）：<https://developer.apple.com/programs/enroll/>。
-   审核通过后才能创建 Developer ID 证书。
-2. **创建 Developer ID Application 证书**：Xcode → Settings → Accounts → 选中 Apple ID →
-   Manage Certificates… → 左下角 + → Developer ID Application。证书和私钥落入登录钥匙串。
-   验证：
+## 1. One-time prerequisites (manual steps guided by `make setup-dist`)
+
+1. **Join the Apple Developer Program** (individual membership, USD 99/year):
+   <https://developer.apple.com/programs/enroll/>. You can create a Developer ID certificate
+   after enrollment is approved.
+2. **Create a Developer ID Application certificate**: Xcode → Settings → Accounts → select
+   your Apple ID → Manage Certificates… → + in the lower-left corner → Developer ID Application.
+   The certificate and private key are stored in the login keychain. Verify:
 
    ```bash
    security find-identity -v -p codesigning | grep "Developer ID Application"
    ```
 
-3. **导出 `.p12` 私密备份**：钥匙串访问 → 登录钥匙串 → 「我的证书」→ 右键该证书 → 导出…，
-   格式选 .p12（含私钥），设强密码，存到私密位置。**绝不放进 git 仓库**。
-   私钥丢失 = 只能新建证书，所有用户需重新授权。
-4. **公证凭据**：在 <https://account.apple.com> → 登录与安全 → App 专用密码，生成一个，然后：
+3. **Export a private `.p12` backup**: Keychain Access → login keychain → My Certificates →
+   right-click the certificate → Export…. Choose .p12 (including the private key), set a strong
+   password, and store it privately. **Never commit it to the Git repository**.
+   Losing the private key means creating a new certificate and requiring every user to grant permissions again.
+4. **Notarization credentials**: open <https://account.apple.com> → Sign-In and Security →
+   App-Specific Passwords, generate one, then run:
 
    ```bash
    xcrun notarytool store-credentials winductor-notary \
-       --apple-id 你的AppleID邮箱 --team-id 你的TeamID --password App专用密码
+       --apple-id YOUR_APPLE_ID_EMAIL --team-id YOUR_TEAM_ID --password APP_SPECIFIC_PASSWORD
    ```
 
-   凭据存进登录钥匙串，脚本按名字 `winductor-notary` 读取（`NOTARY_PROFILE` 可覆盖）。
-5. **GitHub 仓库**：`gh auth login`，然后 `gh repo create` 并设为 `origin`。
+   Credentials are stored in the login keychain. Scripts read the profile named `winductor-notary`
+   (override with `NOTARY_PROFILE`).
+5. **GitHub repository**: run `gh auth login`, then `gh repo create` and set the repository as `origin`.
 
-## 2. 日常开发：`make app`
+## 2. Daily development: `make app`
 
-- 证书选择：`CODESIGN_IDENTITY` → 钥匙串里**唯一**一张 Developer ID Application → 自签 `Winductor Dev`。
-  有多张 Developer ID 或想临时用别的证书时用 `CODESIGN_IDENTITY=证书名 make app`（换证书会让本机授权失效）。
-- 只编本机架构；仅 Developer ID 签名加安全时间戳，自签证书离线可构建。
-- 始终开启 Hardened Runtime（`--options runtime`），开发与发布行为一致。
-  私有框架（SkyLight / HIServices）经 `dlopen` 加载的是苹果签名的系统库，库校验直接放行，
-  **不需要任何 entitlement**；辅助功能 / 屏幕录制靠运行时 TCC 授权，同样不需要 entitlement。
-- 版本号：`VERSION` 文件 → `CFBundleShortVersionString`；`git rev-list --count HEAD` → `CFBundleVersion`。
+- Certificate selection: `CODESIGN_IDENTITY` → the **only** Developer ID Application certificate
+  in the keychain → self-signed `Winductor Dev`. If you have multiple Developer ID certificates
+  or temporarily want another certificate, use `CODESIGN_IDENTITY=CertificateName make app`
+  (changing certificates invalidates local permissions).
+- Builds only the host architecture. Only Developer ID signatures add a secure timestamp;
+  builds using the self-signed certificate work offline.
+- Always enables Hardened Runtime (`--options runtime`) for consistent development and release behavior.
+  Private frameworks (SkyLight / HIServices) loaded through `dlopen` are Apple-signed system libraries,
+  so library validation allows them directly, with **no entitlements required**. Accessibility and
+  Screen Recording rely on runtime TCC permissions and likewise require no entitlement.
+- Versioning: `VERSION` → `CFBundleShortVersionString`; `git rev-list --count HEAD` → `CFBundleVersion`.
 
-## 3. 发布：`make release`
+## 3. Release: `make release`
 
-先把 `VERSION` 改成新版本号并提交，然后 `make release`。脚本依次：
+Update `VERSION` to the new version and commit it, then run `make release`. The script:
 
-1. 预检：工作区干净、`v<VERSION>` tag 不存在、有 origin、gh 已登录、公证凭据可用；跑 `swift test`。
-2. `RELEASE=1` 构建：通用二进制（arm64 + x86_64）+ 安全时间戳；确认签名证书是 Developer ID Application。
-3. `.app` 打 zip 提交公证 → 通过后 `stapler staple` 到 `.app`（用户从 DMG 拷出后离线首启也能过 Gatekeeper）。
-4. `Scripts/make-dmg.sh` 打包 `build/Winductor-<VERSION>.dmg`（含 `/Applications` 快捷方式）并签名 → 公证 → staple。
-5. 验收：`codesign --verify --strict`、`spctl --assess`（.app 与 DMG）、`stapler validate`。
-6. 确认后打 `v<VERSION>` tag、推送、`gh release create` 上传 DMG。
+1. Checks that the worktree is clean, the `v<VERSION>` tag does not exist, origin is configured,
+   gh is authenticated, and notarization credentials are available; runs `swift test`.
+2. Builds with `RELEASE=1`: a universal binary (arm64 + x86_64) with a secure timestamp;
+   confirms that the signing certificate is Developer ID Application.
+3. Zips the `.app` and submits it for notarization, then runs `stapler staple` on the approved `.app`
+   (allowing Gatekeeper approval even on an offline first launch after copying from the DMG).
+4. Uses `Scripts/make-dmg.sh` to package `build/Winductor-<VERSION>.dmg` (including an `/Applications`
+   shortcut), then signs, notarizes, and staples it.
+5. Verifies with `codesign --verify --strict`, `spctl --assess` (for both .app and DMG), and `stapler validate`.
+6. After confirmation, creates the `v<VERSION>` tag, pushes it, and uploads the DMG with `gh release create`.
 
-公证失败时脚本会拉取 `notarytool log` 打印苹果给出的具体问题。
+If notarization fails, the script retrieves `notarytool log` and prints Apple's detailed findings.
 
-## 4. 验证签名
+## 4. Verify signatures
 
 ```bash
 codesign -dvv build/Winductor.app
-# 应看到：Identifier=com.lkangd.winductor、Authority=Developer ID Application: …、flags=0x10000(runtime)
+# Expect: Identifier=com.lkangd.winductor, Authority=Developer ID Application: …, flags=0x10000(runtime)
 
-# designated requirement（TCC 绑定的本体；重编译前后应不变）：
+# Designated requirement (the identity TCC binds to; should stay unchanged across rebuilds):
 codesign -dvr- build/Winductor.app
 ```
 
-## 5. 首启授权
+## 5. First-launch permissions
 
-顺序固定：**辅助功能 → 屏幕与系统录音**。两项齐备前应用保持**未就绪**（只轮询、不落盘快照、
-不触发恢复）；授权生效需**重启应用一次**。不做无权限降级运行。
+The order is fixed: **Accessibility → Screen & System Audio Recording**. Until both are granted,
+the application stays **Not Ready**: it only polls, saves no snapshots, and triggers no restores.
+**Restart the application once** for permissions to take effect. The application does not run
+in a degraded mode without permissions.
 
-## 6. 重置与兜底
+## 6. Reset and recovery
 
 ```bash
-# 显式重置某项授权（重新走一次授权即可恢复）
+# Explicitly reset an individual permission (grant it again to recover)
 tccutil reset Accessibility com.lkangd.winductor
 tccutil reset ScreenCapture com.lkangd.winductor
 ```
 
-- **证书丢失**：从 .p12 备份导入；没有备份只能新建证书，所有用户需重新授权一次。
-- **Gatekeeper 拦截**：说明公证或 staple 没成功，用 `spctl --assess -vv` 和 `xcrun stapler validate` 排查。
+- **Lost certificate**: import the .p12 backup. Without a backup, create a new certificate;
+  every user must grant permissions again.
+- **Gatekeeper block**: notarization or stapling did not succeed. Diagnose with
+  `spctl --assess -vv` and `xcrun stapler validate`.

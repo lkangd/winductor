@@ -1,12 +1,12 @@
-# 拓扑身份按邻接关系判定，不含分辨率
+# Topology identity uses adjacency, excluding resolution
 
-拓扑 = 屏幕 UUID 集合 + 邻接排列（每对相邻屏贴合的边、同一边上邻居的先后）+ 各屏旋转方向；分辨率、沿边偏移量、主屏选择都不参与。原因：macOS 以主屏左上角为原点的 point 坐标表达排列，改任一屏分辨率都会让其他屏的坐标漂移，按坐标判定会让「只改分辨率」变成另一个拓扑；而窗口几何按所属屏归一比例存储，分辨率与主屏变化本就能正确恢复。
+Topology = the set of display UUIDs + adjacency arrangement (the touching edges of each adjacent display pair and the order of neighbors along the same edge) + each display's rotation. Resolution, offsets along an edge, and the choice of main display do not participate. Reason: macOS expresses arrangements in point coordinates with the main display's upper-left corner as the origin. Changing any display's resolution shifts other displays' coordinates, so coordinate-based identity would treat a resolution-only change as a different topology. Window geometry is stored as proportions normalized to its owning display, so restoration already handles resolution and main-display changes correctly.
 
 ## Considered Options
 
-- 只看 UUID 集合（旧口径）：拖换左右顺序后仍判同一拓扑，按旧排列恢复会把窗口放到「语义上错误」的屏。
-- 屏数 + 排列 + 分辨率、不认 UUID：能匹配陌生的同型号显示器，但同型号双屏无法区分左右，且分辨率进身份与归一几何的设计相悖。
+- UUID set alone (the previous definition): swapping displays left and right would still count as the same topology, and restoring with the old arrangement would put windows on the semantically wrong displays.
+- Display count + arrangement + resolution, ignoring UUIDs: this could match unfamiliar displays of the same model, but could not distinguish left from right for two identical displays. Including resolution in identity also conflicts with normalized geometry.
 
 ## Consequences
 
-- 在系统设置里把某块屏拖到另一条边，已有预设会落到另一个拓扑下（主窗口仍可见，但不再自动匹配）；只上下/左右微调同一边上的偏移不受影响。
+- Dragging a display to a different edge in System Settings puts existing presets under a different topology (still visible in the main window, but no longer matched automatically). Small vertical or horizontal offset adjustments along the same edge do not affect identity.
