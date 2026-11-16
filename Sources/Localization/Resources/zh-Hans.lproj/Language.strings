@@ -1,0 +1,10 @@
+"title" = "语言";
+"system" = "跟随系统";
+"en" = "英语";
+"zh-Hans" = "简体中文";
+"zh-Hant" = "繁体中文";
+"restartHint" = "语言更改将在重新启动 Winductor 后生效。";
+"restartRequired" = "重新启动 Winductor 以应用所选语言。";
+"accessibilityHint" = "选择下次启动 Winductor 时使用的语言。";
+"debugHelp" = "debug: 子命令";
+"verifyHelp" = "验证器帮助";
