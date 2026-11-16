@@ -1,13 +1,12 @@
+import Localization
 import Core
 import Foundation
 import SnapshotEngine
 import XCTest
 @testable import MenubarKit
 
-// display-presets 票 07 起：主窗口拓扑页的操作（ui-refactor spec §5.4 + display-presets §4.1/§4.2 规则在 UI 层的呈现）。
-// 接缝：PresetManagerModel 公共接口（reload / select* / rename / delete / setAuto / editAlias / restore / overwrite）
-// 与其 state。存储用真实 PresetStore（临时目录）；对话框经 PresetManagerDialogs（脚本假件）；
-// 当前拓扑经注入闭包；恢复经注入闭包（生产 = MenuRestoreCoordinator.restorePreset）。
+// Public PresetManagerModel actions/state (ui-refactor §5.4; display-presets §4.1/§4.2). Use real temporary
+// storage, scripted dialogs, injected topology and restore actions.
 final class PresetManagerModelTests: XCTestCase {
     private final class ScriptedDialogs: PresetManagerDialogs, PresetOverwriteConfirming {
         var renameAnswers: [String?] = []
@@ -71,7 +70,7 @@ final class PresetManagerModelTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
     }
 
-    // MARK: 改名（spec §4.1：同拓扑唯一，撞名提示改名）
+    // MARK: Rename: unique names within each topology (§4.1)
 
     func testRenameStoresNewName() throws {
         let work = try save("工作", on: office)
@@ -80,7 +79,7 @@ final class PresetManagerModelTests: XCTestCase {
         model.rename(presetID: work.id)
 
         XCTAssertEqual(dialogs.renamePrompts.map(\.current), ["工作"])
-        XCTAssertEqual(rowNames(model), ["工作"], "取消不改")
+        XCTAssertEqual(rowNames(model), ["工作"], "Cancellation preserves data")
 
         dialogs.renameAnswers = ["办公室"]
         model.rename(presetID: work.id)
@@ -97,28 +96,28 @@ final class PresetManagerModelTests: XCTestCase {
         model.rename(presetID: work.id)
 
         XCTAssertEqual(dialogs.renamePrompts.map(\.message), [nil, "已有名为「家」的预设，请换一个名称"])
-        XCTAssertEqual(dialogs.renamePrompts.map(\.current), ["工作", "家"], "重弹时预填刚输入的名称")
+        XCTAssertEqual(dialogs.renamePrompts.map(\.current), ["工作", "家"], "Retry prefills the entered name")
         XCTAssertEqual(rowNames(model), ["工作 B", "家"])
     }
 
-    // MARK: 删除（带确认；删自动不转移，spec §4.2）
+    // MARK: Confirmed deletion; never transfer Auto (§4.2)
 
     func testDeleteRequiresConfirmationAndDoesNotTransferAuto() throws {
-        let work = try save("工作", on: office)  // 首个预设默认自动
+        let work = try save("工作", on: office)  // First preset becomes Auto.
         try save("家", on: office)
         let model = makeModel()
 
         model.delete(presetID: work.id)
         XCTAssertEqual(dialogs.deletePrompts, ["工作"])
-        XCTAssertEqual(rowNames(model), ["工作", "家"], "确认框取消不删")
+        XCTAssertEqual(rowNames(model), ["工作", "家"], "Cancelled confirmation does not delete")
 
         dialogs.deleteAnswers = [true]
         model.delete(presetID: work.id)
         XCTAssertEqual(rowNames(model), ["家"])
-        XCTAssertEqual(model.state.selected?.rows.map(\.isAuto), [false], "删除自动预设后拓扑变为无自动")
+        XCTAssertEqual(model.state.selected?.rows.map(\.isAuto), [false], "Deleting Auto leaves no Auto Preset")
     }
 
-    // MARK: 自动开关（互斥，spec §4.2）
+    // MARK: Exclusive Auto status (§4.2)
 
     func testSetAutoIsExclusiveWithinTopology() throws {
         try save("工作", on: office)
@@ -132,7 +131,7 @@ final class PresetManagerModelTests: XCTestCase {
         XCTAssertEqual(model.state.selected?.rows.map(\.isAuto), [false, false])
     }
 
-    /// 非当前拓扑也可设自动、改名、删除（非当前拓扑页：可查看、改名、删除）
+    /// Disconnected topologies still support Auto, rename and delete.
     func testOtherTopologyCanBeEditedButNotRestored() throws {
         let away = try save("出差", on: laptop)
         try save("会议", on: laptop)
@@ -143,10 +142,10 @@ final class PresetManagerModelTests: XCTestCase {
         XCTAssertEqual(model.state.selected?.rows.map(\.isAuto), [false, false])
 
         model.restore(presetID: away.id)
-        XCTAssertTrue(restored.isEmpty, "非当前拓扑不恢复")
+        XCTAssertTrue(restored.isEmpty, "Do not restore a disconnected topology")
     }
 
-    // MARK: 别名（spec §3.2：空 = 回到默认屏名组合）
+    // MARK: Alias: empty restores default display-name title (§3.2)
 
     func testEditAliasSetsAndClearsTitle() throws {
         try save("工作", on: office)
@@ -163,7 +162,7 @@ final class PresetManagerModelTests: XCTestCase {
         XCTAssertEqual(model.state.entries.first?.title, "内置 + LG HDR 4K")
     }
 
-    // MARK: 恢复 / 覆盖（仅当前拓扑）
+    // MARK: Restore/overwrite: current topology only
 
     func testRestoreRoutesCurrentTopologyPreset() throws {
         let work = try save("工作", on: office)
@@ -185,12 +184,12 @@ final class PresetManagerModelTests: XCTestCase {
 
         XCTAssertEqual(store.topology(key: office.identity.key)?.presets.first?.snapshot.spaces.first?.fullscreenAppBundleID,
                        "new")
-        XCTAssertEqual(model.state.selected?.rows.map { String($0.summaryText.prefix(19)) }, ["2026-11-08 15:31 保存"])
+        XCTAssertEqual(model.state.selected?.rows.map { String($0.summaryText.prefix(19)) }, ["2026年11月8日 15:31 保存"])
     }
 
-    // MARK: 刷新与选择
+    // MARK: Refresh and selection
 
-    /// 拓扑实时切换：reload 后当前拓扑与选中项跟随实况
+    /// Reload follows the live topology when there is no manual selection.
     func testReloadFollowsLiveTopologyChange() throws {
         try save("工作", on: office)
         try save("出差", on: laptop)
@@ -202,10 +201,10 @@ final class PresetManagerModelTests: XCTestCase {
 
         XCTAssertEqual(model.state.entries.map(\.isCurrent), [true, false])
         XCTAssertEqual(model.state.entries.first?.key, laptop.identity.key)
-        XCTAssertEqual(model.state.selected?.key, laptop.identity.key, "未手动选择时跟随当前拓扑")
+        XCTAssertEqual(model.state.selected?.key, laptop.identity.key, "Follow current topology without manual selection")
     }
 
-    /// 手动选了别的拓扑后，拓扑变化不夺走选择
+    /// Topology changes preserve a valid manual selection.
     func testManualSelectionSurvivesReload() throws {
         try save("工作", on: office)
         try save("出差", on: laptop)
@@ -217,7 +216,7 @@ final class PresetManagerModelTests: XCTestCase {
         XCTAssertEqual(model.state.selected?.key, laptop.identity.key)
     }
 
-    /// 排列图点选屏：再点同一块取消；切换拓扑清除
+    /// Selecting a display twice clears filtering; switching topology clears it too.
     func testSelectDisplayTogglesAndClearsOnTopologySwitch() throws {
         try save("工作", on: office)
         try save("出差", on: laptop)
@@ -233,7 +232,7 @@ final class PresetManagerModelTests: XCTestCase {
         XCTAssertNil(model.state.selectedDisplayUUID)
     }
 
-    /// display-presets 票 08 接缝：选中拓扑的存储记录（含快照）随选择切换
+    /// Selected stored records, including snapshots, follow topology selection (display-presets 08).
     func testSelectedRecordFollowsSelection() throws {
         let work = try save("工作", on: office)
         let away = try save("出差", on: laptop)
@@ -244,7 +243,8 @@ final class PresetManagerModelTests: XCTestCase {
         XCTAssertEqual(model.selectedTopologyRecord?.presets.map(\.id), [away.id])
     }
 
-    /// ui-refactor 票 10：预设详情默认展开（不用点「显示详情」），可逐块收起、再展开；切换拓扑 / 回到当前拓扑后重新全部展开
+    /// Details initially expand, toggle independently and expand again after switching/following
+    /// current topology (ui-refactor 10).
     func testDetailsExpandedByDefaultAndCollapsible() throws {
         let work = try save("工作", on: office)
         let demo = try save("演示", on: office)
@@ -253,27 +253,28 @@ final class PresetManagerModelTests: XCTestCase {
 
         XCTAssertTrue(model.state.isDetailExpanded(presetID: work.id))
         XCTAssertTrue(model.state.isDetailExpanded(presetID: demo.id))
-        XCTAssertNotNil(model.detail(presetID: work.id), "展开即推导详情")
+        XCTAssertNotNil(model.detail(presetID: work.id), "Derive expanded details")
         XCTAssertNotNil(model.detail(presetID: demo.id))
 
         model.toggleExpanded(presetID: work.id)
-        XCTAssertFalse(model.state.isDetailExpanded(presetID: work.id), "收起")
-        XCTAssertNil(model.detail(presetID: work.id), "收起不推导")
-        XCTAssertTrue(model.state.isDetailExpanded(presetID: demo.id), "只收起点的那块")
+        XCTAssertFalse(model.state.isDetailExpanded(presetID: work.id), "Collapsed")
+        XCTAssertNil(model.detail(presetID: work.id), "Do not derive collapsed details")
+        XCTAssertTrue(model.state.isDetailExpanded(presetID: demo.id), "Collapse only the selected preset")
         model.reload()
-        XCTAssertFalse(model.state.isDetailExpanded(presetID: work.id), "重读保留收起")
+        XCTAssertFalse(model.state.isDetailExpanded(presetID: work.id), "Reload preserves collapsed state")
 
         model.toggleExpanded(presetID: work.id)
-        XCTAssertTrue(model.state.isDetailExpanded(presetID: work.id), "再展开")
+        XCTAssertTrue(model.state.isDetailExpanded(presetID: work.id), "Expand again")
 
         model.toggleExpanded(presetID: work.id)
         model.selectTopology(laptop.identity.key)
         XCTAssertTrue(model.state.isDetailExpanded(presetID: away.id))
         model.selectCurrentTopology()
-        XCTAssertTrue(model.state.isDetailExpanded(presetID: work.id), "切换拓扑后重新全部展开")
+        XCTAssertTrue(model.state.isDetailExpanded(presetID: work.id), "Switching topology expands all details")
     }
 
-    /// display-presets 票 08：展开行的预设详情（屏 → Space → 应用）随点屏筛选；Space 不足提示仅当前拓扑、按实时 Space 对比
+    /// Expanded Display → Space → App details follow filtering; only the current topology receives
+    /// warnings derived from live Spaces.
     func testExpandedDetailFollowsDisplayFilterAndComparesLiveSpacesOnCurrentTopologyOnly() throws {
         let snap = Snapshot(
             capturedAt: clock,
@@ -295,7 +296,7 @@ final class PresetManagerModelTests: XCTestCase {
         XCTAssertEqual(model.detail(presetID: work.id)?.displays.last?.spaces.last?.apps.map(\.text),
                        ["终端（1 个窗口，其中 1 个最小化）"])
         XCTAssertEqual(model.state.selected?.rows.first?.spaceShortageTexts,
-                       ["屏幕「LG HDR 4K」当前 Space 比预设少 1 个，多出的窗口将合并"])
+                       ["屏幕「LG HDR 4K」当前比预设少 1 个桌面，多出的窗口将合并"])
 
         model.selectDisplay("BUILTIN")
         XCTAssertEqual(model.detail(presetID: work.id)?.displays.map(\.name), ["内置"])
@@ -304,12 +305,12 @@ final class PresetManagerModelTests: XCTestCase {
         model.selectDisplay("BUILTIN")
         model.selectTopology(office.identity.key)
         XCTAssertEqual(model.detail(presetID: work.id)?.displays.count, 2)
-        XCTAssertEqual(model.state.selected?.rows.first?.spaceShortageTexts, [], "非当前拓扑不提示")
+        XCTAssertEqual(model.state.selected?.rows.first?.spaceShortageTexts, [], "Disconnected topology has no live warning")
     }
 
-    // MARK: 拓扑页 `⋯` 菜单与「保存当前布局…」（ui-refactor 票 04）
+    // MARK: Row menu and Save Current Layout (ui-refactor 04)
 
-    /// `⋯` 菜单项分派到同一套行操作：改名 / 删除（确认）/ 覆盖（确认流程）；覆盖在非当前拓扑不可用 → 无动作
+    /// Menu actions dispatch to shared rename/delete/overwrite operations; disconnected overwrite does nothing.
     func testMenuItemsRouteToRowOperations() throws {
         let work = try save("工作", on: office)
         let away = try save("出差", on: laptop)
@@ -327,16 +328,16 @@ final class PresetManagerModelTests: XCTestCase {
         dialogs.deleteAnswers = [false]
         model.perform(.delete, presetID: work.id)
         XCTAssertEqual(dialogs.deletePrompts, ["上班"])
-        XCTAssertEqual(rowNames(model), ["上班"], "取消确认不删")
+        XCTAssertEqual(rowNames(model), ["上班"], "Cancelled confirmation does not delete")
 
         model.selectTopology(laptop.identity.key)
         dialogs.overwriteAnswers = [true]
         model.perform(.overwrite, presetID: away.id)
         XCTAssertEqual(store.topology(key: laptop.identity.key)?.presets.first?.snapshot.spaces.first?.fullscreenAppBundleID,
-                       "old", "非当前拓扑覆盖不可用")
+                       "old", "Overwrite is unavailable for disconnected topology")
     }
 
-    /// 「保存当前布局…」走注入的保存入口（生产 = 菜单同一流程）；仅当前拓扑且可用
+    /// Save Current Layout uses the injected shared action only when current and available.
     func testSavePresetOnlyOnCurrentTopologyWhenAvailable() throws {
         try save("出差", on: laptop)
         var saves = 0
@@ -348,15 +349,15 @@ final class PresetManagerModelTests: XCTestCase {
         availability = .restoring
         model.reload()
         model.savePreset()
-        XCTAssertEqual(saves, 1, "不可用时无动作")
+        XCTAssertEqual(saves, 1, "Unavailable action does nothing")
 
         availability = .available
         model.selectTopology(laptop.identity.key)
         model.savePreset()
-        XCTAssertEqual(saves, 1, "非当前拓扑无动作")
+        XCTAssertEqual(saves, 1, "Disconnected topology action does nothing")
     }
 
-    /// 存储写失败（预设已被别处删除）：报错并刷新
+    /// A write after external deletion reports failure and refreshes state.
     func testStoreErrorIsShownAndStateRefreshed() throws {
         let work = try save("工作", on: office)
         let model = makeModel()
@@ -378,6 +379,31 @@ final class PresetManagerModelTests: XCTestCase {
         model.deleteTopology()
         XCTAssertNil(store.topology(key: laptop.identity.key))
         XCTAssertEqual(model.state.selectedKey, office.identity.key)
+    }
+
+    func testRenameDeleteAndDraftPresentationAcrossLanguages() throws {
+        let preset = try editablePreset()
+        for (language, emptyMessage, renameTitle) in [(Language.english, "Name cannot be empty", "Rename…"),
+                (.simplifiedChinese, "名称不能为空", "改名…"), (.traditionalChinese, "名稱不得為空白", "重新命名…")] {
+            let model = makeModel(localization: Localization(language: language))
+            dialogs.renameAnswers = [" ", "User \(language.rawValue)"]
+            model.rename(presetID: preset.id)
+            XCTAssertEqual(dialogs.renamePrompts.last?.message, emptyMessage)
+            XCTAssertEqual(model.state.selected?.rows.first?.name, "User \(language.rawValue)")
+            XCTAssertTrue(model.state.selected?.rows.first?.menuItems.contains(.action(.rename, title: renameTitle, isEnabled: true)) == true)
+            XCTAssertTrue(model.moveApp(drag(model, preset), toDisplay: "BUILTIN", spaceIndex: 2, presetID: preset.id))
+            XCTAssertTrue(model.hasChanges(presetID: preset.id))
+            XCTAssertEqual(store.topology(key: office.identity.key)?.presets.first?.snapshot, preset.snapshot)
+            model.discardChanges(presetID: preset.id)
+            XCTAssertFalse(model.hasChanges(presetID: preset.id))
+            dialogs.deleteAnswers = [false]
+            model.delete(presetID: preset.id)
+            XCTAssertNotNil(model.detail(presetID: preset.id))
+        }
+        let model = makeModel(localization: Localization(language: .traditionalChinese))
+        dialogs.deleteAnswers = [true]
+        model.delete(presetID: preset.id)
+        XCTAssertNil(store.topology(key: office.identity.key))
     }
 
     private func editablePreset() throws -> Preset {
@@ -411,10 +437,10 @@ final class PresetManagerModelTests: XCTestCase {
         session.begin(item: drag(model, preset), app: app)
         session.enter(target, isFullscreen: false)
         XCTAssertEqual(session.target, target)
-        XCTAssertFalse(model.hasChanges(presetID: preset.id), "经过桌面只预览，不改草稿")
+        XCTAssertFalse(model.hasChanges(presetID: preset.id), "Hover previews without changing the draft")
         XCTAssertEqual(model.detail(presetID: preset.id), detail)
         session.leave(.init(displayUUID: "BUILTIN", spaceIndex: 99))
-        XCTAssertEqual(session.target, target, "旧落点的退出回调不能清掉新落点")
+        XCTAssertEqual(session.target, target, "Leaving the old target must not clear the new target")
         session.end()
         XCTAssertNil(session.item)
         XCTAssertNil(session.app)
@@ -430,7 +456,7 @@ final class PresetManagerModelTests: XCTestCase {
         session.begin(item: drag(model, preset), app: app)
         let source = PresetDragSession.Target(displayUUID: "BUILTIN", spaceIndex: 1)
         session.enter(source, isFullscreen: false)
-        XCTAssertEqual(session.target, source, "原桌面也应显示悬停占位")
+        XCTAssertEqual(session.target, source, "The source desktop also shows a hover placeholder")
         for (target, fullscreen) in [(PresetDragSession.Target(displayUUID: "LG-1", spaceIndex: 2), false),
                                      (.init(displayUUID: "BUILTIN", spaceIndex: 3), true)] {
             session.enter(target, isFullscreen: fullscreen)
@@ -496,7 +522,7 @@ final class PresetManagerModelTests: XCTestCase {
         model.restore(presetID: preset.id)
         XCTAssertTrue(restored.isEmpty)
         model.reload()
-        XCTAssertTrue(model.hasChanges(presetID: preset.id), "窗口重新激活不能丢草稿")
+        XCTAssertTrue(model.hasChanges(presetID: preset.id), "Reactivation preserves drafts")
         model.selectTopology(laptop.identity.key)
         model.selectTopology(office.identity.key)
         XCTAssertTrue(model.hasChanges(presetID: preset.id))
@@ -530,7 +556,7 @@ final class PresetManagerModelTests: XCTestCase {
         XCTAssertFalse(model.hasChanges(presetID: preset.id))
         XCTAssertTrue(model.moveApp(item, toDisplay: "BUILTIN", spaceIndex: 2, presetID: preset.id))
         XCTAssertTrue(model.moveApp(drag(model, preset, from: 2), toDisplay: "BUILTIN", spaceIndex: 1, presetID: preset.id))
-        XCTAssertFalse(model.hasChanges(presetID: preset.id), "移回原处即无变更")
+        XCTAssertFalse(model.hasChanges(presetID: preset.id), "Returning to the original location clears changes")
     }
 
     func testFailedSaveRetainsDraftAndDoesNotOverwriteNewSnapshot() throws {
@@ -547,7 +573,7 @@ final class PresetManagerModelTests: XCTestCase {
         XCTAssertFalse(model.hasChanges(presetID: preset.id))
     }
 
-    // MARK: 工具
+    // MARK: Helpers
 
     private func rowNames(_ model: PresetManagerModel) -> [String] {
         model.state.selected?.rows.map(\.name) ?? []
@@ -565,13 +591,13 @@ final class PresetManagerModelTests: XCTestCase {
                  windows: [])
     }
 
-    private func makeModel(captureMarker: String = "new", save: @escaping () -> Void = {}) -> PresetManagerModel {
+    private func makeModel(captureMarker: String = "new", save: @escaping () -> Void = {}, localization: Localization = Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))) -> PresetManagerModel {
         let overwrite = OverwritePresetFlow(
             store: store,
             capture: { [unowned self] in LayoutCapture(snapshot: snapshot(marker: captureMarker), topology: current) },
             availability: { [unowned self] in availability },
             confirm: dialogs,
-            captureExecutor: { $0() },
+            localization: localization, captureExecutor: { $0() },
             mainExecutor: { $0() })
         return PresetManagerModel(store: store,
                                   topologyProvider: { [unowned self] in current },
@@ -581,7 +607,7 @@ final class PresetManagerModelTests: XCTestCase {
                                   dialogs: dialogs,
                                   currentSpaces: { [unowned self] in liveSpaces },
                                   appName: { ["com.apple.Terminal": "终端"][$0] },
-                                  timeZone: TimeZone(secondsFromGMT: 0)!)
+                                  timeZone: TimeZone(secondsFromGMT: 0)!, localization: localization)
     }
 
     private func topology(_ screens: [(String, String, Double)]) -> ObservedTopology {

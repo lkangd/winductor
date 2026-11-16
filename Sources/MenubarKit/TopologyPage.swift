@@ -1,15 +1,13 @@
+import Localization
 import AppKit
 import Core
 import SwiftUI
 
-// TopologyPage.swift — 主窗口的拓扑页（ui-refactor 票 04，spec §5.4；数值取原型 Prototypes/UIRefactor MainWindow.swift /
-// Style.swift 的 TopologyPage、ArrangementDiagram、ScreenTile、PresetBlock、MoreButton）。
-// 薄视图：只读 PresetManagerModel.state / expandedDetails、只调 model 方法；说明文案、可用性、摘要、`⋯` 菜单项见
-// PresetManagerState，排列图几何见 DisplayArrangementLayout，详情卡片见 PresetDetailView。自上而下：
-//   标题区：拓扑名（别名优先，22pt bold）+ 笔形改名按钮（别名对话框）；说明（当前 / 未连接）
-//   排列图：高 150 的极淡容器；屏幕块 = 控件底色面板 + 1pt 次要描边 + 顶部 6pt 菜单栏条（内置屏居中刘海），不用渐变；
-//     小屏块缩小字号，仍显示屏名和分辨率；非当前拓扑整体 60% 不透明；点屏筛选详情
-//   预设：标题 +「保存当前布局…」（仅当前拓扑）；预设块（块间 Divider）；末尾「自动恢复」说明
+// Topology page (ui-refactor §5.4), following Prototypes/UIRefactor layout. Render model state and dispatch
+// model actions; state owns text/availability, DisplayArrangementLayout owns geometry and PresetDetailView
+// owns details. The heading shows alias/default name and rename action. A 150pt diagram shows display
+// names/resolutions with smaller fonts for small tiles; disconnected tiles use 60% opacity. Preset blocks
+// follow, with a current-topology save action and Auto Restore explanation.
 
 struct TopologyPage: View {
     @ObservedObject var model: PresetManagerModel
@@ -23,9 +21,9 @@ struct TopologyPage: View {
                                    onSelect: model.selectDisplay)
                     .padding(.top, 16)
                 SectionDivider()
-                SectionHeader(title: "预设") {
+                SectionHeader(title: model.localization.text("presets", table: "Presets")) {
                     if selected.showsSavePreset {
-                        Button("保存当前布局…", action: model.savePreset)
+                        Button(model.localization.text("save.action", table: "Presets"), action: model.savePreset)
                             .contentButtonStyle()
                             .disabled(!selected.canSavePreset)
                     }
@@ -38,17 +36,17 @@ struct TopologyPage: View {
                     PresetBlock(model: model, row: row)
                 }
                 Divider()
-                Caption(text: SelectedTopologyState.autoRestoreNote).padding(.top, 12)
+                Caption(text: SelectedTopologyState.autoRestoreNote(localization: model.localization)).padding(.top, 12)
             }
         } else {
-            Caption(text: PresetManagerState.noTopologyText)
+            Caption(text: PresetManagerState.noTopologyText(localization: model.localization))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .safeAreaInset(edge: .top, spacing: 0) { MainWindowHeader() }
         }
     }
 }
 
-// MARK: - 标题区
+// MARK: Title
 
 private struct TopologyTitle: View {
     let selected: SelectedTopologyState
@@ -77,8 +75,8 @@ private struct TopologyTitle: View {
                     .buttonStyle(.borderless)
                     .onHover { isDeleteHovered = $0 }
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isDeleteHovered)
-                    .help("删除屏幕排列及其预设")
-                    .accessibilityLabel("删除屏幕排列")
+                    .help(selected.localization.text("deleteArrangement.help", table: "Presets"))
+                    .accessibilityLabel(selected.localization.text("deleteArrangement", table: "Presets"))
                 }
             }
             Caption(text: selected.subtitle)
@@ -86,21 +84,21 @@ private struct TopologyTitle: View {
     }
 }
 
-// MARK: - 排列图
+// MARK: Arrangement diagram
 
 struct ArrangementDiagram: View {
-    /// 点选的屏与悬停说明（PresetManagerState.selectedDisplayUUID / displayTileHelp）
+    /// Selected display and hover explanations from PresetManagerState.
     let state: PresetManagerState
     let displays: [TopologyDisplayInfo]
     let isDimmed: Bool
     let onSelect: (String?) -> Void
 
-    /// 相邻屏之间留的缝（每块各内缩一半）
+    /// Gap between adjacent displays; inset each tile by half.
     private let gap: CGFloat = 6
 
     var body: some View {
         GeometryReader { proxy in
-            let arranged = DisplayArrangementLayout.layout(displays, in: proxy.size, padding: 16)
+            let arranged = DisplayArrangementLayout.layout(displays, in: proxy.size, padding: 16, localization: state.localization)
             ZStack(alignment: .topLeading) {
                 ForEach(arranged) { display in
                     let rect = display.rect.insetBy(dx: gap / 2, dy: gap / 2)
@@ -112,10 +110,10 @@ struct ArrangementDiagram: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("\(display.name)，\(display.resolutionText)")
+                    .accessibilityLabel(state.localization.format("display.accessibility", table: "Presets", display.name, display.resolutionText))
                     .accessibilityIdentifier(display.uuid)
                     .help(state.displayTileHelp(uuid: display.uuid))
-                    // position 会把外层布局框扩到整幅画布：交互区域必须先限定在屏幕块内。
+                    // position expands the outer layout frame to the canvas; constrain hit testing to the tile first.
                     .position(x: rect.midX, y: rect.midY)
                 }
             }
@@ -126,7 +124,8 @@ struct ArrangementDiagram: View {
     }
 }
 
-/// 屏幕块：控件底色面板 + 1pt 次要描边（选中 = 2pt 强调色）+ 顶部 6pt 菜单栏条；内置屏顶部居中刘海；不用渐变
+/// Display tile: control background, secondary 1pt border (2pt accent when selected), 6pt menu strip,
+/// centered built-in notch, no gradients.
 private struct ScreenTile: View {
     let display: ArrangedDisplay
     let isCompact: Bool
@@ -160,7 +159,7 @@ private struct ScreenTile: View {
     }
 }
 
-// MARK: - 预设块
+// MARK: Preset block
 
 private struct PresetBlock: View {
     @ObservedObject var model: PresetManagerModel
@@ -182,31 +181,31 @@ private struct PresetBlock: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         FieldLabel(text: row.name)
-                        if row.isLastRestored { CapsuleTag(text: "最近恢复") }
+                        if row.isLastRestored { CapsuleTag(text: model.localization.text("restored", table: "Presets")) }
                     }
                     Caption(text: row.summaryText)
                 }
                 Spacer(minLength: 16)
                 HStack(spacing: 6) {
-                    Text("自动恢复").font(.system(size: 12))
-                    Toggle("自动恢复", isOn: Binding(get: { row.isAuto },
+                    Text(model.localization.text("auto", table: "Presets")).font(.system(size: 12))
+                    Toggle(model.localization.text("auto", table: "Presets"), isOn: Binding(get: { row.isAuto },
                                                  set: { model.setAuto($0, presetID: row.id) }))
                         .toggleStyle(.checkbox)
                         .labelsHidden()
                 }
-                .help("屏幕排列切换到这里时直接恢复；每个屏幕排列至多一个")
+                .help(model.localization.text("auto.help", table: "Presets"))
                 HStack(spacing: 8) {
                     if model.hasChanges(presetID: row.id) {
-                        Button("撤销变更") { model.discardChanges(presetID: row.id) }
+                        Button(model.localization.text("discard", table: "Presets")) { model.discardChanges(presetID: row.id) }
                             .contentButtonStyle()
-                        Button("保存变更") { model.saveChanges(presetID: row.id) }
+                        Button(model.localization.text("saveChanges", table: "Presets")) { model.saveChanges(presetID: row.id) }
                             .contentButtonStyle()
                     } else {
-                        Button("恢复") { model.restore(presetID: row.id) }
+                        Button(model.localization.text("restore", table: "Presets")) { model.restore(presetID: row.id) }
                             .contentButtonStyle()
                             .disabled(!row.canRestore)
                     }
-                    MoreMenuButton(items: menuItems) { model.perform($0, presetID: row.id) }
+                    MoreMenuButton(items: menuItems, localization: model.localization) { model.perform($0, presetID: row.id) }
                 }
             }
             ForEach(row.spaceShortageTexts, id: \.self) { text in
@@ -231,7 +230,7 @@ private struct PresetBlock: View {
     }
 }
 
-/// 胶囊标签（「最近恢复」）：10pt semibold 次要色，12% 同色底
+/// Last Restored tag: secondary 10pt semibold text with a 12% matching background.
 private struct CapsuleTag: View {
     let text: String
 
@@ -243,9 +242,11 @@ private struct CapsuleTag: View {
     }
 }
 
-/// `⋯` 按钮：与相邻「恢复」同为 .bordered、等高；点击在指针处弹原生 NSMenu（项与可用性取自 PresetRowState.menuItems）
+/// More button matches the adjacent Restore button height/style. Open a native NSMenu at the pointer, using
+/// row-derived items and availability.
 private struct MoreMenuButton: View {
     let items: [PresetRowMenuItem]
+    var localization: Localization = L10n.current
     let onSelect: (PresetRowAction) -> Void
 
     var body: some View {
@@ -253,7 +254,7 @@ private struct MoreMenuButton: View {
             Image(systemName: "ellipsis").frame(width: 16, height: 16)
         }
         .contentButtonStyle()
-        .help("更多")
+        .help(localization.text("more", table: "Presets"))
     }
 
     private func popUp() {
@@ -267,7 +268,7 @@ private struct MoreMenuButton: View {
                 let carrier = ActionCarrier { onSelect(action) }
                 let menuItem = NSMenuItem(title: title, action: #selector(ActionCarrier.fire), keyEquivalent: "")
                 menuItem.target = carrier
-                menuItem.representedObject = carrier  // NSMenuItem.target 是弱引用：挂在 representedObject 上保活
+                menuItem.representedObject = carrier  // NSMenuItem.target is weak; retain the carrier through representedObject.
                 menuItem.isEnabled = isEnabled
                 menu.addItem(menuItem)
             }

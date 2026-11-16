@@ -1,36 +1,34 @@
+import Localization
 import Foundation
+import Core
 
-// MainWindowState.swift — 统一主窗口的呈现状态（ui-refactor 票 03，spec §5.2/§5.5/§5.6）。纯函数，无 IO。
-// 输入：拓扑列表（PresetManagerState.entries：当前拓扑置顶、其余按最近保存倒序，标题已推导）+ 用户请求的页 + 就绪态。
-// 输出：
-//   sections —— 侧栏分组：当前排列（当前拓扑一项）/ 其他排列（其余拓扑）/ 应用（通用、关于）；拓扑组为空则整组不显示；
-//     行图标单屏 macbook、多屏 rectangle.on.rectangle、通用 gearshape、关于 info.circle（线条风格）；未就绪时通用行尾状态点。
-//   selection —— 请求页有效则用之（通用/关于总有效；拓扑页仅当该拓扑仍在列表中），否则当前拓扑 → 第一项拓扑 → 通用。
-//     拓扑页内容的选中拓扑仍由 PresetManagerModel 管（同一回落口径），本层只决定侧栏高亮与内容区显示哪一页。
-//   aboutStatsText —— 关于页「N 个屏幕排列 · M 个预设」（与侧栏同源）。
-// GeneralPageState：通用页的权限状态点 / 说明 / 登录项现状 / 共享撤销可用性与数据目录说明。
+// Pure main-window presentation state (ui-refactor §5.2/§5.5/§5.6). Group current/other arrangements and App
+// pages, omitting empty topology groups. Use a single-display or multi-display symbol, and a status dot on
+// General when not ready. Retain a valid requested page; otherwise choose current topology, first topology,
+// then General. PresetManagerModel owns the matching content selection. About statistics use the same
+// entries. GeneralPageState derives permissions, login-item status, shared undo availability and data paths.
 
-/// 主窗口的页
+/// A main-window page.
 public enum MainWindowPage: Hashable {
-    /// 某个屏幕排列（拓扑键）
+    /// Display arrangement identified by topology key.
     case topology(String)
     case general
     case about
 }
 
-/// 侧栏一行
+/// One sidebar row.
 public struct SidebarRow: Equatable, Identifiable {
     public var id: MainWindowPage { page }
     public let page: MainWindowPage
-    /// 行文字（过长尾部截断，悬停显示全名）
+    /// Row title; truncate long text and show its full value on hover.
     public let title: String
-    /// SF Symbol 名（单色，统一装进 16×16 框）
+    /// Monochrome SF Symbol in a 16×16 frame.
     public let symbolName: String
-    /// 行尾黄色状态点（通用项在未就绪时）
+    /// Yellow trailing status dot on General when not ready.
     public let showsStatusDot: Bool
 }
 
-/// 侧栏一组
+/// A sidebar section.
 public struct SidebarSection: Equatable, Identifiable {
     public enum Kind: Hashable {
         case current
@@ -40,7 +38,7 @@ public struct SidebarSection: Equatable, Identifiable {
 
     public var id: Kind { kind }
     public let kind: Kind
-    /// 组名（11pt semibold 次要色）
+    /// Section title in secondary 11pt semibold text.
     public let title: String
     public let rows: [SidebarRow]
 }
@@ -48,16 +46,16 @@ public struct SidebarSection: Equatable, Identifiable {
 public struct MainWindowState: Equatable {
     public let sections: [SidebarSection]
     public let selection: MainWindowPage
-    /// 关于页统计行「N 个屏幕排列 · M 个预设」
+    /// About-page arrangement and preset statistics.
     public let aboutStatsText: String
 
     public static let empty = make(entries: [], requested: nil, isReady: true)
 
     /// - Parameters:
-    ///   - entries: PresetManagerState.entries（当前拓扑至多一项且置顶）
-    ///   - requested: 用户最近点选的页（nil = 默认：当前拓扑）
-    ///   - isReady: 权限就绪（PermissionMonitor.Status.isReady）；未就绪时通用项带状态点
-    public static func make(entries: [TopologyListEntry], requested: MainWindowPage?, isReady: Bool) -> MainWindowState {
+    /// - entries: PresetManagerState entries; at most one current topology, placed first.
+    /// - requested: Last selected page; nil prefers the current topology.
+    /// - isReady: Permission readiness; General displays a status dot when false.
+    public static func make(entries: [TopologyListEntry], requested: MainWindowPage?, isReady: Bool, localization: Localization = L10n.current) -> MainWindowState {
         func row(_ entry: TopologyListEntry) -> SidebarRow {
             SidebarRow(page: .topology(entry.key), title: entry.title,
                        symbolName: entry.displayCount == 1 ? "macbook" : "rectangle.on.rectangle",
@@ -66,11 +64,11 @@ public struct MainWindowState: Equatable {
         let current = entries.filter(\.isCurrent).map(row)
         let others = entries.filter { !$0.isCurrent }.map(row)
         var sections: [SidebarSection] = []
-        if !current.isEmpty { sections.append(SidebarSection(kind: .current, title: "当前排列", rows: current)) }
-        if !others.isEmpty { sections.append(SidebarSection(kind: .others, title: "其他排列", rows: others)) }
-        sections.append(SidebarSection(kind: .app, title: "应用", rows: [
-            SidebarRow(page: .general, title: "通用", symbolName: "gearshape", showsStatusDot: !isReady),
-            SidebarRow(page: .about, title: "关于", symbolName: "info.circle", showsStatusDot: false),
+        if !current.isEmpty { sections.append(SidebarSection(kind: .current, title: localization.text("arrangement.current", table: "Presets"), rows: current)) }
+        if !others.isEmpty { sections.append(SidebarSection(kind: .others, title: localization.text("arrangement.others", table: "Presets"), rows: others)) }
+        sections.append(SidebarSection(kind: .app, title: localization.text("app", table: "Presets"), rows: [
+            SidebarRow(page: .general, title: localization.text("general", table: "Presets"), symbolName: "gearshape", showsStatusDot: !isReady),
+            SidebarRow(page: .about, title: localization.text("about", table: "Presets"), symbolName: "info.circle", showsStatusDot: false),
         ]))
 
         let selection: MainWindowPage
@@ -86,55 +84,55 @@ public struct MainWindowState: Equatable {
 
         let presetCount = entries.reduce(0) { $0 + $1.presetCount }
         return MainWindowState(sections: sections, selection: selection,
-                               aboutStatsText: "\(entries.count) 个屏幕排列 · \(presetCount) 个预设")
+                               aboutStatsText: localization.format("about.stats", table: "Presets", PresetText.count(entries.count, kind: "arrangement", localization: localization), PresetText.count(presetCount, kind: "preset", localization: localization)))
     }
 }
 
-/// 通用页（spec §5.5）：系统 / 恢复 / 数据三分区的状态
+/// State for General's System, Restore and Data sections (spec §5.5).
 public struct GeneralPageState: Equatable {
-    /// 辅助功能状态点（绿 = 已授权，黄 = 未授权）
+    /// Accessibility status dot: green when granted, yellow otherwise.
     public let accessibilityGranted: Bool
-    /// 录屏与系统录音状态点（重确认中按未授权）
+    /// Screen Recording status; pending reconfirmation is not granted.
     public let screenCaptureGranted: Bool
-    /// 两项状态行名称：与授权窗同源，按系统版本取（票 09：macOS 27 起第一项称「设备控制和数据访问」）
+    /// System-version-specific names shared with permission guidance; macOS 27 renamed the Accessibility pane.
     public let accessibilityName: String
     public let screenCaptureName: String
-    /// 系统分区权限行的说明（随就绪态切换）
+    /// Permission explanation selected by readiness.
     public let permissionCaption: String
-    /// 「登录时启动」勾选态（登录项 adapter 的现状）
+    /// Launch-at-login selection from the login-item adapter.
     public let loginLaunchChecked: Bool
-    /// 「撤销」可用（LastRestoreUndo 的即时读数；不可撤销时置灰）
+    /// Live shared undo availability; disable the action when unavailable.
     public let canUndo: Bool
-    /// 数据分区说明（目录路径，家目录缩写为 ~）
+    /// Data directory explanation, abbreviating the home directory as ~.
     public let dataCaption: String
 
-    static let readyCaption = "两项权限已就绪。Winductor 只在本机读取和移动窗口，不上传任何数据。"
-    static let notReadyCaption = "缺少权限时无法保存或恢复布局。打开授权引导按步骤开启。"
+    static let readyCaption = L10n.current.text("permission.ready", table: "Presets")
+    static let notReadyCaption = L10n.current.text("permission.missing", table: "Presets")
 
-    /// 状态点悬停说明：「已授权」与授权窗逐项同词；缺项称「待授权」（GLOSSARY「未就绪」条 _Avoid_ 未授权）
-    static func permissionDotHelp(granted: Bool) -> String {
-        granted ? "已授权" : "待授权"
+    /// Permission status tooltip, consistent with the permission guide and glossary.
+    static func permissionDotHelp(granted: Bool, localization: Localization = L10n.current) -> String {
+        granted ? localization.text("permission.granted", table: "Presets") : localization.text("permission.pending", table: "Presets")
     }
 
     public static func make(status: PermissionMonitor.Status, loginLaunchChecked: Bool, canUndo: Bool,
                             presetsFolder: URL, logsFolder: URL,
-                            paneNames: SystemSettingsPaneNames = .current) -> GeneralPageState {
+                            paneNames: SystemSettingsPaneNames = .current, localization: Localization = L10n.current) -> GeneralPageState {
         GeneralPageState(accessibilityGranted: status.accessibilityGranted,
                          screenCaptureGranted: status.screenCaptureEffectivelyGranted,
                          accessibilityName: paneNames.name(of: .accessibility),
                          screenCaptureName: paneNames.name(of: .screenCapture),
-                         permissionCaption: status.isReady ? readyCaption : notReadyCaption,
+                         permissionCaption: localization.text(status.isReady ? "permission.ready" : "permission.missing", table: "Presets"),
                          loginLaunchChecked: loginLaunchChecked,
                          canUndo: canUndo,
-                         dataCaption: dataCaption(presetsFolder: presetsFolder, logsFolder: logsFolder))
+                         dataCaption: dataCaption(presetsFolder: presetsFolder, logsFolder: logsFolder, localization: localization))
     }
 
-    private static func dataCaption(presetsFolder: URL, logsFolder: URL) -> String {
+    private static func dataCaption(presetsFolder: URL, logsFolder: URL, localization: Localization) -> String {
         func display(_ url: URL) -> String { (url.standardizedFileURL.path as NSString).abbreviatingWithTildeInPath }
         let presetsParent = presetsFolder.standardizedFileURL.deletingLastPathComponent()
         if presetsParent == logsFolder.standardizedFileURL.deletingLastPathComponent() {
-            return "预设与日志保存在 \(display(presetsParent))。"
+            return localization.format("data.shared", table: "Presets", display(presetsParent))
         }
-        return "预设保存在 \(display(presetsFolder))，日志保存在 \(display(logsFolder))。"
+        return localization.format("data.separate", table: "Presets", display(presetsFolder), display(logsFolder))
     }
 }

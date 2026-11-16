@@ -1,38 +1,39 @@
+import Localization
 import Core
 import Foundation
 import SnapshotEngine
 
-// LayoutCaptureSupport.swift — 「保存当前布局为预设…」与「用当前布局覆盖」共用的拍快照部件
-// （display-presets 票 03/07 评审修复：两条流程原各有一份）。
-// 可用性三态、一次性拍快照装配（本应用自身窗口不入快照）、拍快照结果的不可用判定、两段执行器 + 在途守卫。
+// Shared save/overwrite capture support: availability, one-shot snapshot assembly excluding this app's
+// windows, result classification, two executors and an in-flight guard (display-presets 03/07).
 
-/// 拍快照入口（保存 / 覆盖）可用性（spec §4.3 禁用三态；两入口同口径）
+/// Capture availability shared by save and overwrite (spec §4.3).
 public enum LayoutCaptureAvailability: Equatable {
     case available
-    /// 两项授权未齐（未就绪门控）
+    /// Both required permissions are not yet ready.
     case notReady
-    /// 任一屏处于镜像集合（spec §3.3）
+    /// At least one display belongs to a mirrored set (spec §3.3).
     case mirrored
-    /// 恢复/撤销管线进行中
+    /// Restore or undo is in progress.
     case restoring
 }
 
-/// 一次拍快照的判定：拿到可写的布局，或流程已有定论
+/// Capture result: a writable layout or a terminal decision.
 enum LayoutCaptureCheck {
     case captured(LayoutCapture)
-    /// 门后才发现的恢复进行中 / 镜像中（入口本应置灰，防御）
+    /// Restore/mirroring discovered after the initial gate; defend even if UI actions should already be disabled.
     case unavailable(LayoutCaptureAvailability)
-    /// 拍快照失败（用户文案）
+    /// Capture failure with a localized explanation.
     case failed(String)
 
-    /// - action: 日志 action= 字段（save / overwrite）
-    static func check(_ result: Result<LayoutCapture, Error>, action: String, log: LogWriting?) -> LayoutCaptureCheck {
+    /// - action: Stable diagnostic action field: save or overwrite.
+    static func check(_ result: Result<LayoutCapture, Error>, action: String, log: LogWriting?, localization: Localization = L10n.current) -> LayoutCaptureCheck {
         switch result {
         case .failure(SnapshotCaptureError.restoreInProgress):
             log?.write("[preset] action=\(action) result=skip detail=unavailable=restoring")
             return .unavailable(.restoring)
         case .failure(let error):
-            return .failed("拍快照失败：\(describe(error))")
+            log?.write("[preset] action=\(action) result=fail detail=capture-failed error=\(String(describing: error))")
+            return .failed(localization.format("error.capture", table: "Presets", describe(error, localization: localization)))
         case .success(let captured) where captured.topology.isMirrored:
             log?.write("[preset] action=\(action) result=skip detail=unavailable=mirrored")
             return .unavailable(.mirrored)
@@ -41,22 +42,22 @@ enum LayoutCaptureCheck {
         }
     }
 
-    static func describe(_ error: Error) -> String {
+    static func describe(_ error: Error, localization: Localization = L10n.current) -> String {
         switch error as? SnapshotCaptureError {
-        case .noActiveDisplay?: return "无活动显示器"
-        case .topologyChangedWhileComposing?: return "拍快照期间屏幕排列发生变化，请稍后重试"
-        case .restoreInProgress?: return "恢复进行中"
-        case nil: return String(describing: error)
+        case .noActiveDisplay?: return localization.text("capture.noDisplay", table: "Presets")
+        case .topologyChangedWhileComposing?: return localization.text("capture.changed", table: "Presets")
+        case .restoreInProgress?: return localization.text("capture.restoring", table: "Presets")
+        case nil: return (error as? PresetStoreError)?.message(localization: localization) ?? String(describing: error)
         }
     }
 }
 
-/// 两段执行器 + 单轮在途守卫：拍快照经 captureExecutor 离开主线程（SLS/AX 读，遇无响应应用可达数秒），
-/// 后续（输入框 / 写盘）与 completion 经 mainExecutor 回到主线程。只在主线程调用。
+/// Run capture off the main thread: SLS/AX reads may take seconds for unresponsive apps. Process dialogs,
+/// writes and completion on mainExecutor. Call this coordinator only on the main thread.
 final class CaptureRound {
     private let captureExecutor: (@escaping () -> Void) -> Void
     private let mainExecutor: (@escaping () -> Void) -> Void
-    /// 一轮进行中（受理 → 拍快照 → 后续处理）；只在主线程读写
+    /// One accepted capture/process round; read and write only on the main thread.
     private var isRunning = false
 
     init(captureExecutor: @escaping (@escaping () -> Void) -> Void,
@@ -65,20 +66,21 @@ final class CaptureRound {
         self.mainExecutor = mainExecutor
     }
 
-    /// 受理新一轮；上一轮未结束返回 false（调用方记 in-flight 日志、不回调）
+    /// Begin a round; reject an unfinished round without calling completion. The caller records an
+    /// in-flight diagnostic.
     func begin() -> Bool {
         guard !isRunning else { return false }
         isRunning = true
         return true
     }
 
-    /// 未进入拍快照即有定论（门 / 确认框取消）：结束本轮
+    /// End a round before capture, after a gate refusal or cancelled confirmation.
     func end() {
         isRunning = false
     }
 
-    /// 拍快照离主线程，结果回主线程交 process（仍在本轮内：输入框开着时不受理新一轮），
-    /// 之后结束本轮再回调 completion
+    /// Capture off the main thread, process on mainExecutor while retaining the in-flight guard, then
+    /// end the round before completion.
     func capture<Outcome>(_ capture: @escaping () -> Result<LayoutCapture, Error>,
                           process: @escaping (Result<LayoutCapture, Error>) -> Outcome,
                           completion: @escaping (Outcome) -> Void) {
@@ -94,8 +96,8 @@ final class CaptureRound {
 }
 
 extension RuntimeAssembly {
-    /// 保存与覆盖共用的一次性拍快照：SnapshotEngine（spaces 注入 Space 归属；与恢复管线同一 session 独占、
-    /// 同一延迟几何覆盖），本应用自身窗口（开着的主窗口等）不入快照
+    /// Shared SnapshotEngine assembly uses the same Space provider, exclusive session and deferred
+    /// geometry as restore. Exclude this app's windows, including its open main window.
     static func makeLayoutCapture(spaces: SpaceProviding?,
                                   session: SkyLightSession,
                                   deferredGeometry: DeferredGeometryPort?,
@@ -104,7 +106,7 @@ extension RuntimeAssembly {
         return layoutCapture(excludingWindowsOf: Bundle.main.bundleIdentifier) { try engine.capture() }
     }
 
-    /// 包一层拍快照：去掉 ownBundleID 的窗口（nil = 不过滤），拓扑原样
+    /// Remove windows owned by ownBundleID; nil disables filtering. Preserve topology data.
     static func layoutCapture(excludingWindowsOf ownBundleID: String?,
                               _ capture: @escaping () throws -> LayoutCapture) -> () throws -> LayoutCapture {
         guard let ownBundleID else { return capture }

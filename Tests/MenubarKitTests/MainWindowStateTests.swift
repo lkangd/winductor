@@ -1,12 +1,24 @@
 import Foundation
+import Localization
 import XCTest
 @testable import MenubarKit
 
-// ui-refactor 票 03：统一主窗口的侧栏与选中态推导（ui-refactor spec §5.1/§5.2/§5.5/§5.6）。
-// 接缝：MainWindowState.make(entries:requested:isReady:) —— 拓扑列表（PresetManagerState.entries）+ 用户请求的页
-// + 就绪态 → 侧栏分组（当前排列 / 其他排列 / 应用，空组不显示）、选中页、关于页统计行；
-// GeneralPageState.make(...) —— 权限现状 + 菜单同源快照态 → 通用页状态点 / 说明 / 可用性。纯函数。
+// Public MainWindowState.make and GeneralPageState.make derive sidebar groups, selection, About totals,
+// permission status, captions and action availability from explicit inputs (ui-refactor
+// §5.1/§5.2/§5.5/§5.6).
 final class MainWindowStateTests: XCTestCase {
+    func testSidebarUsesSelectedLanguageAndPreservesArrangementAliases() {
+        for (language, label, stats) in [(Language.english, "Current Arrangement", "1 arrangement · 2 presets"),
+                                         (.simplifiedChinese, "当前排列", "1 个屏幕排列 · 2 个预设"),
+                                         (.traditionalChinese, "目前排列", "1 個螢幕排列 · 2 個預設組合")] {
+            let state = MainWindowState.make(entries: [office], requested: nil, isReady: true,
+                                             localization: Localization(language: language))
+            XCTAssertEqual(state.sections.first?.title, label)
+            XCTAssertEqual(state.sections.first?.rows.first?.title, office.title)
+            XCTAssertEqual(state.aboutStatsText, stats)
+        }
+    }
+
     private let office = TopologyListEntry(key: "office", title: "内置 + DELL U2723QE ×2",
                                            isCurrent: true, displayCount: 3, presetCount: 2)
     private let home = TopologyListEntry(key: "home", title: "家里",
@@ -14,11 +26,11 @@ final class MainWindowStateTests: XCTestCase {
     private let laptop = TopologyListEntry(key: "laptop", title: "内置视网膜显示器",
                                            isCurrent: false, displayCount: 1, presetCount: 1)
 
-    // MARK: 侧栏分组
+    // MARK: Sidebar groups
 
-    /// 三组：当前排列（当前拓扑一项）/ 其他排列（其余，按给定顺序）/ 应用（通用、关于）
+    /// Current Arrangement, ordered Other Arrangements, then App with General/About.
     func testSidebarGroupsCurrentOthersAndApp() {
-        let state = MainWindowState.make(entries: [office, home, laptop], requested: nil, isReady: true)
+        let state = MainWindowState.make(entries: [office, home, laptop], requested: nil, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
 
         XCTAssertEqual(state.sections.map(\.kind), [.current, .others, .app])
         XCTAssertEqual(state.sections.map(\.title), ["当前排列", "其他排列", "应用"])
@@ -28,115 +40,116 @@ final class MainWindowStateTests: XCTestCase {
         XCTAssertEqual(state.sections[2].rows.map(\.title), ["通用", "关于"])
     }
 
-    /// 没有其他拓扑：「其他排列」组不显示
+    /// Hide Other Arrangements when empty.
     func testOthersGroupHiddenWhenEmpty() {
-        let state = MainWindowState.make(entries: [office], requested: nil, isReady: true)
+        let state = MainWindowState.make(entries: [office], requested: nil, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
 
         XCTAssertEqual(state.sections.map(\.kind), [.current, .app])
     }
 
-    /// 无当前拓扑（镜像中 / 无屏）：「当前排列」组不显示；全无拓扑时只剩「应用」
+    /// Mirroring/no displays omits Current Arrangement; no topologies leaves only App.
     func testCurrentGroupHiddenWithoutCurrentTopology() {
-        let mirrored = MainWindowState.make(entries: [home], requested: nil, isReady: true)
+        let mirrored = MainWindowState.make(entries: [home], requested: nil, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
         XCTAssertEqual(mirrored.sections.map(\.kind), [.others, .app])
 
-        let none = MainWindowState.make(entries: [], requested: nil, isReady: true)
+        let none = MainWindowState.make(entries: [], requested: nil, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
         XCTAssertEqual(none.sections.map(\.kind), [.app])
     }
 
-    /// 行：标题 = 拓扑标题（别名优先，PresetManagerState 已推导）；图标 单屏 macbook / 多屏 rectangle.on.rectangle；
-    /// 通用 gearshape、关于 info.circle（线条风格）
+    /// Preserve derived topology titles. Use macbook/rectangle.on.rectangle for displays, gearshape for
+    /// General and info.circle for About.
     func testRowTitlesAndSymbols() {
-        let state = MainWindowState.make(entries: [office, laptop], requested: nil, isReady: true)
+        let state = MainWindowState.make(entries: [office, laptop], requested: nil, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
         let rows = state.sections.flatMap(\.rows)
 
         XCTAssertEqual(rows.map(\.title), ["内置 + DELL U2723QE ×2", "内置视网膜显示器", "通用", "关于"])
         XCTAssertEqual(rows.map(\.symbolName), ["rectangle.on.rectangle", "macbook", "gearshape", "info.circle"])
     }
 
-    // MARK: 选中
+    // MARK: Selection
 
-    /// 默认选中当前拓扑
+    /// Prefer current topology by default.
     func testDefaultSelectionIsCurrentTopology() {
         let state = MainWindowState.make(entries: [home, office, laptop].sorted { $0.isCurrent && !$1.isCurrent },
-                                         requested: nil, isReady: true)
+                                         requested: nil, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
 
         XCTAssertEqual(state.selection, .topology("office"))
     }
 
-    /// 无当前拓扑：落在第一项拓扑；全无拓扑：落在通用
+    /// Without current topology, use first entry; without any topology, use General.
     func testDefaultSelectionFallsBack() {
-        XCTAssertEqual(MainWindowState.make(entries: [home, laptop], requested: nil, isReady: true).selection,
+        XCTAssertEqual(MainWindowState.make(entries: [home, laptop], requested: nil, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))).selection,
                        .topology("home"))
-        XCTAssertEqual(MainWindowState.make(entries: [], requested: nil, isReady: true).selection, .general)
+        XCTAssertEqual(MainWindowState.make(entries: [], requested: nil, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))).selection, .general)
     }
 
-    /// 请求页：通用/关于总有效；拓扑页仅当该拓扑仍在列表中，否则回落当前拓扑
+    /// General/About requests are always valid. Missing requested topology falls back to current.
     func testRequestedPageIsHonouredWhileValid() {
         let entries = [office, home]
-        XCTAssertEqual(MainWindowState.make(entries: entries, requested: .about, isReady: true).selection, .about)
-        XCTAssertEqual(MainWindowState.make(entries: entries, requested: .general, isReady: true).selection, .general)
-        XCTAssertEqual(MainWindowState.make(entries: entries, requested: .topology("home"), isReady: true).selection,
+        XCTAssertEqual(MainWindowState.make(entries: entries, requested: .about, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))).selection, .about)
+        XCTAssertEqual(MainWindowState.make(entries: entries, requested: .general, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))).selection, .general)
+        XCTAssertEqual(MainWindowState.make(entries: entries, requested: .topology("home"), isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))).selection,
                        .topology("home"))
-        XCTAssertEqual(MainWindowState.make(entries: entries, requested: .topology("gone"), isReady: true).selection,
+        XCTAssertEqual(MainWindowState.make(entries: entries, requested: .topology("gone"), isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))).selection,
                        .topology("office"), "拓扑消失回落当前拓扑")
     }
 
-    // MARK: 状态点
+    // MARK: Status dots
 
-    /// 未就绪：通用项行尾状态点；就绪不显示；其他行恒无
+    /// Only General shows a dot when not ready; no dots when ready.
     func testNotReadyShowsStatusDotOnGeneralOnly() {
-        let notReady = MainWindowState.make(entries: [office, home], requested: nil, isReady: false)
+        let notReady = MainWindowState.make(entries: [office, home], requested: nil, isReady: false, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
         let dotted = notReady.sections.flatMap(\.rows).filter(\.showsStatusDot).map(\.page)
         XCTAssertEqual(dotted, [.general])
 
-        let ready = MainWindowState.make(entries: [office, home], requested: nil, isReady: true)
+        let ready = MainWindowState.make(entries: [office, home], requested: nil, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
         XCTAssertTrue(ready.sections.flatMap(\.rows).allSatisfy { !$0.showsStatusDot })
     }
 
-    // MARK: 关于页统计
+    // MARK: About statistics
 
-    /// 「N 个屏幕排列 · M 个预设」：N = 侧栏拓扑数，M = 预设总数
+    /// Arrangement count equals sidebar topology count; preset count is the total across entries.
     func testAboutStatsText() {
-        XCTAssertEqual(MainWindowState.make(entries: [office, home, laptop], requested: nil, isReady: true).aboutStatsText,
+        XCTAssertEqual(MainWindowState.make(entries: [office, home, laptop], requested: nil, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))).aboutStatsText,
                        "3 个屏幕排列 · 6 个预设")
-        XCTAssertEqual(MainWindowState.make(entries: [], requested: nil, isReady: true).aboutStatsText,
+        XCTAssertEqual(MainWindowState.make(entries: [], requested: nil, isReady: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))).aboutStatsText,
                        "0 个屏幕排列 · 0 个预设")
     }
 
-    // MARK: 通用页
+    // MARK: General page
 
-    /// 状态点逐项跟权限现状：屏幕录制重确认中也算未授权；说明随就绪态切换
+    /// Permission dots follow current status, treating pending Screen Recording reconfirmation as not
+    /// granted; caption follows readiness.
     func testGeneralPagePermissionDotsAndCaption() {
         let ready = GeneralPageState.make(status: status(ax: true, sc: true), loginLaunchChecked: true, canUndo: false,
-                                          presetsFolder: folder("presets"), logsFolder: folder("logs"))
+                                          presetsFolder: folder("presets"), logsFolder: folder("logs"), localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
         XCTAssertTrue(ready.accessibilityGranted)
         XCTAssertTrue(ready.screenCaptureGranted)
-        XCTAssertEqual(ready.permissionCaption, GeneralPageState.readyCaption)
+        XCTAssertEqual(ready.permissionCaption, "两项权限已就绪。Winductor 只在本机读取和移动窗口，不上传任何数据。")
         XCTAssertTrue(ready.loginLaunchChecked)
         XCTAssertFalse(ready.canUndo)
 
         let missing = GeneralPageState.make(status: status(ax: true, sc: false), loginLaunchChecked: false, canUndo: true,
-                                            presetsFolder: folder("presets"), logsFolder: folder("logs"))
+                                            presetsFolder: folder("presets"), logsFolder: folder("logs"), localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
         XCTAssertTrue(missing.accessibilityGranted)
         XCTAssertFalse(missing.screenCaptureGranted)
-        XCTAssertEqual(missing.permissionCaption, GeneralPageState.notReadyCaption)
+        XCTAssertEqual(missing.permissionCaption, "缺少权限时无法保存或恢复布局。打开授权引导按步骤开启。")
         XCTAssertTrue(missing.canUndo)
 
         let reconfirm = GeneralPageState.make(status: status(ax: true, sc: true, reconfirm: true),
                                               loginLaunchChecked: false, canUndo: false,
-                                              presetsFolder: folder("presets"), logsFolder: folder("logs"))
-        XCTAssertFalse(reconfirm.screenCaptureGranted, "重确认中：屏幕录制按未授权显示")
-        XCTAssertEqual(reconfirm.permissionCaption, GeneralPageState.notReadyCaption)
+                                              presetsFolder: folder("presets"), logsFolder: folder("logs"), localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
+        XCTAssertFalse(reconfirm.screenCaptureGranted, "Pending reconfirmation displays Screen Recording as not granted")
+        XCTAssertEqual(reconfirm.permissionCaption, "缺少权限时无法保存或恢复布局。打开授权引导按步骤开启。")
     }
 
-    /// 状态行名称与授权窗同源、按系统版本（票 09）：macOS 27 起第一项称「设备控制和数据访问」
+    /// Pane names match permission guidance and system version, including the macOS 27 Accessibility rename.
     func testGeneralPagePermissionNamesFollowSystemVersion() {
         func make(_ major: Int) -> GeneralPageState {
             GeneralPageState.make(status: status(ax: true, sc: true), loginLaunchChecked: false, canUndo: false,
                                   presetsFolder: folder("presets"), logsFolder: folder("logs"),
                                   paneNames: .forSystem(OperatingSystemVersion(majorVersion: major, minorVersion: 0,
-                                                                               patchVersion: 0)))
+                                                                               patchVersion: 0)), localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
         }
         XCTAssertEqual(make(15).accessibilityName, "辅助功能")
         XCTAssertEqual(make(15).screenCaptureName, "录屏与系统录音")
@@ -144,25 +157,25 @@ final class MainWindowStateTests: XCTestCase {
         XCTAssertEqual(make(27).screenCaptureName, "录屏与系统录音")
     }
 
-    /// 状态点悬停说明：已授权「已授权」（与授权窗逐项同词）；缺项「待授权」（GLOSSARY「未就绪」_Avoid_ 未授权）
+    /// Permission tooltip wording matches guidance and glossary terminology.
     func testPermissionDotHelp() {
-        XCTAssertEqual(GeneralPageState.permissionDotHelp(granted: true), "已授权")
-        XCTAssertEqual(GeneralPageState.permissionDotHelp(granted: false), "待授权")
+        XCTAssertEqual(GeneralPageState.permissionDotHelp(granted: true, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))), "已授权")
+        XCTAssertEqual(GeneralPageState.permissionDotHelp(granted: false, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))), "待授权")
     }
 
-    /// 数据说明：两目录同在一个父目录 → 合并说父目录（家目录缩写为 ~）
+    /// Shared-parent data directories use one parent path; abbreviate home as ~.
     func testGeneralPageDataCaptionAbbreviatesHome() {
         let state = GeneralPageState.make(status: status(ax: true, sc: true), loginLaunchChecked: false, canUndo: false,
-                                          presetsFolder: folder("presets"), logsFolder: folder("logs"))
+                                          presetsFolder: folder("presets"), logsFolder: folder("logs"), localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
         XCTAssertEqual(state.dataCaption, "预设与日志保存在 ~/Library/Application Support/Winductor。")
 
         let split = GeneralPageState.make(status: status(ax: true, sc: true), loginLaunchChecked: false, canUndo: false,
                                           presetsFolder: URL(fileURLWithPath: "/tmp/a/presets"),
-                                          logsFolder: URL(fileURLWithPath: "/tmp/b/logs"))
+                                          logsFolder: URL(fileURLWithPath: "/tmp/b/logs"), localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
         XCTAssertEqual(split.dataCaption, "预设保存在 /tmp/a/presets，日志保存在 /tmp/b/logs。")
     }
 
-    // MARK: 辅助
+    // MARK: Helpers
 
     private func status(ax: Bool, sc: Bool, reconfirm: Bool = false) -> PermissionMonitor.Status {
         PermissionMonitor.Status(accessibilityGranted: ax, screenCaptureGranted: sc, screenCaptureNeedsReconfirm: reconfirm)

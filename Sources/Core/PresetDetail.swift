@@ -1,84 +1,87 @@
 import Foundation
+import Localization
 
-// PresetDetail.swift — 预设详情「屏幕 → Space → 应用」三层树推导（display-presets 票 08；ui-refactor spec §5.4 展开详情）。
-// 纯函数，主窗口拓扑页展开预设块时渲染（Space 不足提示不在此，见 PresetManagerState 预设块）；屏顺序与命名与恢复提示同源（TopologyNaming.orderedDisplays）。
-// 口径：
-//   - Space 按 index 升序；用户桌面按该屏用户桌面的序数称「桌面 N」（与调度中心一致，全屏 Space 不占号）
-//   - 全屏 Space 小标题「全屏」，其应用（快照由 Space 携带、不进 windows）作为一行、计 1 个窗口（ui-refactor 票 04）
-//   - Space 下按 bundleID 聚合窗口：窗口数含最小化窗口，另注「其中 N 个最小化」
-//   - 快照未记录的 spaceIndex（理论上不出现）仍按其 index 列出，窗口不丢
+// Derive the Display → Space → App tree for expanded presets (display-presets 08; ui-refactor §5.4). Pure
+// computation shares display ordering/naming with restore summaries. Spaces sort by index; only user
+// desktops consume ordinals. Fullscreen apps come from Space records and count as one window. Group other
+// windows by bundle ID, including minimized windows; retain unrecorded Space indices so no windows
+// disappear.
 
-/// Space 下的一个应用
+/// An app within a Space.
 public struct PresetDetailApp: Equatable, Sendable {
+    var presentation = PresetLocalization()
+    private var localization: Localization { presentation.value }
     public let bundleID: String
     public let name: String
-    /// 窗口数（含最小化）
+    /// Window count, including minimized windows.
     public let windowCount: Int
     public let minimizedCount: Int
 
-    /// 「终端（2 个窗口）」/「终端（3 个窗口，其中 2 个最小化）」
+    /// App name and localized window/minimized counts.
     public var text: String {
-        let minimized = minimizedCount > 0 ? "，其中 \(minimizedCount) 个最小化" : ""
-        return "\(name)（\(windowCount) 个窗口\(minimized)）"
+        let minimized = minimizedCount > 0 ? localization.format("detail.minimized", table: "Presets", PresetText.count(minimizedCount, kind: "minimized", localization: localization)) : ""
+        return localization.format("detail.app", table: "Presets", name, PresetText.count(windowCount, kind: "window", localization: localization), minimized)
     }
 
-    /// 详情卡片应用行的窗口数「×N」（N>1；单窗口不显示）
+    /// Compact window count; omitted for a single window.
     public var windowCountText: String? {
-        windowCount > 1 ? "×\(windowCount)" : nil
+        windowCount > 1 ? "×\(localization.number(Double(windowCount)))" : nil
     }
 
-    /// 详情卡片应用行的「N 个最小化」（无最小化不显示）
+    /// Minimized count; omitted when zero.
     public var minimizedText: String? {
-        minimizedCount > 0 ? "\(minimizedCount) 个最小化" : nil
+        minimizedCount > 0 ? PresetText.count(minimizedCount, kind: "minimized", localization: localization) : nil
     }
 }
 
-/// 屏下的一个 Space
+/// A Space on a display.
 public struct PresetDetailSpace: Equatable, Sendable {
+    var presentation = PresetLocalization()
+    private var localization: Localization { presentation.value }
     public let index: Int
     public let isFullscreen: Bool
-    /// 「桌面 1」/「全屏」
+    /// Localized Desktop ordinal or Fullscreen App heading.
     public let title: String
     public let apps: [PresetDetailApp]
 
-    /// 无应用的用户桌面显示「空桌面」；全屏 Space 只有小标题（缺 bundleID 时）不显示
+    /// Empty user desktops display a placeholder; fullscreen Spaces without an app do not.
     public var emptyText: String? {
-        apps.isEmpty && !isFullscreen ? "空桌面" : nil
+        apps.isEmpty && !isFullscreen ? localization.text("empty.desktop", table: "Presets") : nil
     }
 }
 
-/// 一块屏
+/// One display.
 public struct PresetDetailDisplay: Equatable, Sendable {
     public let uuid: String
     public let name: String
-    /// 内置屏（展示数据 isBuiltin；旧数据缺省按外接屏）——详情卡片头的屏图标
+    /// Built-in display icon; old records without this field default to external.
     public let isBuiltin: Bool
     public let spaces: [PresetDetailSpace]
 }
 
 public struct PresetDetail: Equatable, Sendable {
-    /// 屏自左而右
+    /// Displays ordered from left to right.
     public let displays: [PresetDetailDisplay]
 
     /// - Parameters:
-    ///   - displays: 拓扑展示数据（屏名）
-    ///   - displayFilter: 排列图点选的屏 UUID（nil = 全部屏）
-    ///   - appName: bundleID → 应用名（nil = 解析不到，回退 bundleID）
+    /// - displays: Display names from topology metadata.
+    /// - displayFilter: Selected display UUID; nil includes every display.
+    /// - appName: Resolve a bundle ID to an external app name; nil preserves the bundle ID.
     public static func make(snapshot: Snapshot, displays: [TopologyDisplayInfo], displayFilter: String?,
-                            appName: (String) -> String?) -> PresetDetail {
+                            appName: (String) -> String?, localization: Localization = L10n.current) -> PresetDetail {
         let shown: (String) -> Bool = { uuid in displayFilter == nil || displayFilter == uuid }
         let tree = TopologyNaming.orderedDisplays(of: snapshot, displays: displays)
             .filter { shown($0.uuid) }
             .map { uuid, name in
                 PresetDetailDisplay(uuid: uuid, name: name,
                                     isBuiltin: displays.first { $0.uuid == uuid }?.isBuiltin ?? false,
-                                    spaces: spaces(on: uuid, of: snapshot, appName: appName))
+                                    spaces: spaces(on: uuid, of: snapshot, appName: appName, localization: localization))
             }
         return PresetDetail(displays: tree)
     }
 
     private static func spaces(on uuid: String, of snapshot: Snapshot,
-                               appName: (String) -> String?) -> [PresetDetailSpace] {
+                               appName: (String) -> String?, localization: Localization) -> [PresetDetailSpace] {
         let windows = snapshot.windows.filter { $0.displayUUID == uuid }
         let indices = Set(snapshot.spaces.filter { $0.displayUUID == uuid }.map(\.index))
             .union(windows.map(\.spaceIndex)).sorted()
@@ -88,26 +91,27 @@ public struct PresetDetail: Equatable, Sendable {
             let title: String
             let isFullscreen = recorded?.kind == .fullscreen
             if isFullscreen {
-                title = "全屏"
+                title = localization.text("fullscreen", table: "Presets")
             } else {
                 desktopOrdinal += 1
-                title = "桌面 \(desktopOrdinal)"
+                title = localization.format("detail.desktop", table: "Presets", localization.number(Double(desktopOrdinal)))
             }
             let inSpace = windows.filter { $0.spaceIndex == index }
-            // 应用按快照中首次出现的顺序
+            // Apps retain their first appearance order in the snapshot.
             var order: [String] = []
             for window in inSpace where !order.contains(window.bundleID) { order.append(window.bundleID) }
             let windowApps = order.map { bundleID in
                 let own = inSpace.filter { $0.bundleID == bundleID }
-                return PresetDetailApp(bundleID: bundleID, name: appName(bundleID) ?? bundleID,
+                return PresetDetailApp(presentation: PresetLocalization(localization), bundleID: bundleID, name: appName(bundleID) ?? bundleID,
                                        windowCount: own.count, minimizedCount: own.filter(\.minimized).count)
             }
-            // 全屏应用由 Space 携带、不进 windows（§7.3）：作为该 Space 首行；缺 bundleID 时只有小标题
+            // Fullscreen apps live in Space records, not windows (§7.3). Insert one first row;
+            // missing bundle IDs leave only the heading.
             let fullscreenApp = isFullscreen ? recorded?.fullscreenAppBundleID.map { bundleID in
-                PresetDetailApp(bundleID: bundleID, name: appName(bundleID) ?? bundleID, windowCount: 1, minimizedCount: 0)
+                PresetDetailApp(presentation: PresetLocalization(localization), bundleID: bundleID, name: appName(bundleID) ?? bundleID, windowCount: 1, minimizedCount: 0)
             } : nil
             let apps = (fullscreenApp.map { [$0] } ?? []) + windowApps
-            return PresetDetailSpace(index: index, isFullscreen: isFullscreen, title: title, apps: apps)
+            return PresetDetailSpace(presentation: PresetLocalization(localization), index: index, isFullscreen: isFullscreen, title: title, apps: apps)
         }
     }
 }

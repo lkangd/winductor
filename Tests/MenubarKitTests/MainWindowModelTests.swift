@@ -1,3 +1,4 @@
+import Localization
 import AppKit
 import Core
 import Foundation
@@ -5,10 +6,9 @@ import SnapshotEngine
 import XCTest
 @testable import MenubarKit
 
-// ui-refactor 票 03：统一主窗口的编排（MainWindowModel）与窗口宿主生命周期（MainWindowController）。
-// 接缝：MainWindowModel 公共接口（reload / select / selectCurrentTopology / updatePermissionStatus / 通用页动作）
-// 与其 state、general；MainWindowController（show / showCurrentTopology / reloadIfVisible / 屏幕参数变化刷新）。
-// 存储用真实 PresetStore（临时目录）；当前拓扑经注入闭包（调用计数 = 重读次数）；通用页使用真实撤销 module 与外部 adapter。
+// MainWindowModel public actions/state and MainWindowController lifecycle (ui-refactor 03). Use real
+// temporary storage, injected current topology (count reads), shared undo and external adapters for General
+// actions.
 final class MainWindowModelTests: XCTestCase {
     private final class NoDialogs: PresetManagerDialogs, PresetOverwriteConfirming {
         func promptRename(currentName: String, message: String?) -> String? { nil }
@@ -50,14 +50,15 @@ final class MainWindowModelTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
     }
 
-    // MARK: 选中
+    // MARK: Selection
 
-    /// 打开即落在当前拓扑（无预设也是）；点通用/关于切页；点其他拓扑同步拓扑页内容的选中拓扑
+    /// Initially select current topology even without presets. General/About switch pages; another
+    /// topology also updates content selection.
     func testSelectionDefaultsToCurrentTopologyAndFollowsClicks() throws {
         try save("家", on: home)
         let model = makeModel()
 
-        XCTAssertEqual(model.state.selection, .topology(office.identity.key), "当前拓扑尚无预设也选中它")
+        XCTAssertEqual(model.state.selection, .topology(office.identity.key), "Select current topology even without presets")
         XCTAssertEqual(model.state.sections.map(\.kind), [.current, .others, .app])
 
         model.select(.about)
@@ -65,10 +66,10 @@ final class MainWindowModelTests: XCTestCase {
 
         model.select(.topology(home.identity.key))
         XCTAssertEqual(model.state.selection, .topology(home.identity.key))
-        XCTAssertEqual(model.presets.state.selectedKey, home.identity.key, "拓扑页内容跟随侧栏")
+        XCTAssertEqual(model.presets.state.selectedKey, home.identity.key, "Content follows sidebar selection")
     }
 
-    /// 菜单「管理预设…」入口：不论之前停在哪页 / 哪个拓扑，回到当前拓扑
+    /// Manage Presets always returns to current topology regardless of the previous page.
     func testSelectCurrentTopologyResetsSelection() throws {
         try save("家", on: home)
         let model = makeModel()
@@ -83,7 +84,7 @@ final class MainWindowModelTests: XCTestCase {
         XCTAssertEqual(model.state.selection, .topology(office.identity.key))
     }
 
-    /// 拓扑变化（reload 重读）后侧栏分组跟随：新当前拓扑进「当前排列」
+    /// Reload updates sidebar groups when the current topology changes.
     func testReloadFollowsTopologyChange() throws {
         try save("工作", on: office)
         let model = makeModel()
@@ -96,9 +97,9 @@ final class MainWindowModelTests: XCTestCase {
         XCTAssertEqual(model.state.selection, .topology(home.identity.key))
     }
 
-    // MARK: 通用页
+    // MARK: General page
 
-    /// 权限现状推送 → 通用页状态点与侧栏状态点
+    /// Permission updates refresh both General and sidebar status dots.
     func testPermissionStatusDrivesDots() {
         let model = makeModel(status: status(ready: true))
         XCTAssertTrue(model.general.screenCaptureGranted)
@@ -110,13 +111,13 @@ final class MainWindowModelTests: XCTestCase {
         XCTAssertEqual(model.state.sections.flatMap(\.rows).filter(\.showsStatusDot).map(\.page), [.general])
     }
 
-    /// 通用页不构建菜单；共享撤销与登录项、目录动作均经真实 module 执行。
+    /// General does not construct menus; undo, login-item and folder actions use their shared modules.
     func testGeneralActionsUseUndoAndPageOwnedDependencies() {
         let model = makeModel()
         XCTAssertFalse(model.general.canUndo)
 
         model.undoLastRestore()
-        XCTAssertEqual(actions, [], "不可撤销时不调用")
+        XCTAssertEqual(actions, [], "Do not invoke unavailable undo")
 
         canUndo = true
         login.enabled = true
@@ -165,7 +166,7 @@ final class MainWindowModelTests: XCTestCase {
         XCTAssertTrue(model.general.canUndo)
         canUndo = false
         model.undoLastRestore()
-        XCTAssertTrue(actions.isEmpty, "显示可用后失效：点击应静默拒绝")
+        XCTAssertTrue(actions.isEmpty, "Silently refuse undo that became unavailable after presentation")
         canUndo = true
         model.undoLastRestore()
         XCTAssertEqual(actions, ["undo"])
@@ -194,19 +195,19 @@ final class MainWindowModelTests: XCTestCase {
         XCTAssertFalse(model.general.loginLaunchChecked)
         login.failure = LoginFailure()
         model.toggleLoginLaunch()
-        XCTAssertFalse(model.general.loginLaunchChecked, "失败保持真实登录项状态")
-        XCTAssertEqual(generalRefreshes, 3, "成功与失败都要刷新")
+        XCTAssertFalse(model.general.loginLaunchChecked, "Failure preserves actual login-item status")
+        XCTAssertEqual(generalRefreshes, 3, "Refresh after success and failure")
         XCTAssertEqual(log.lines, ["[login-item] toggle failed error=login-failure"])
     }
 
-    // MARK: 窗口宿主
+    // MARK: Window host
 
-    /// 单实例：再次打开复用同一窗口；关闭即隐藏（不释放），再开仍是它
+    /// Reuse a single window; closing hides it without releasing it, and reopening retains it.
     func testDockVisibilityFollowsWindowLifetime() throws {
         var visibility: [Bool] = []
         let controller = MainWindowController(model: makeModel(), settleDelay: 2,
                                                setDockVisible: { visibility.append($0) }) { window in
-            XCTAssertEqual(visibility.last, true, "呈现前先显示 Dock 图标")
+            XCTAssertEqual(visibility.last, true, "Show Dock icon before presentation")
             window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
             window.orderFront(nil)
         }
@@ -259,7 +260,7 @@ final class MainWindowModelTests: XCTestCase {
         XCTAssertTrue(controller.window === window)
     }
 
-    /// Swish 式外观：全尺寸内容、透明隐藏标题栏、可缩放、最小约 720×520
+    /// Full-size content, transparent hidden title bar, resizable, minimum approximately 720×520.
     func testWindowChrome() throws {
         let controller = makeController()
         controller.show()
@@ -273,7 +274,7 @@ final class MainWindowModelTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(window.contentMinSize.height, 520)
     }
 
-    /// LSUIElement 没有默认菜单栏的「关闭」菜单项，窗口自身必须响应 Cmd+W；关闭后仍复用窗口和页面。
+    /// An LSUIElement app has no default Close menu item: the window handles Cmd+W, then retains its instance and page.
     func testCommandWClosesAndReopensSameWindow() throws {
         let controller = makeController()
         controller.show()
@@ -290,17 +291,17 @@ final class MainWindowModelTests: XCTestCase {
         XCTAssertEqual(controller.model.state.selection, .about)
     }
 
-    /// 打开即重读；外部事件后 reloadIfVisible 仅在可见时重读
+    /// Opening reloads; external reloadIfVisible reloads only a visible window.
     func testReloadIfVisibleOnlyWhileVisible() throws {
         let controller = makeController()
         controller.reloadIfVisible()
         let beforeShow = topologyReads
 
         controller.reloadIfVisible()
-        XCTAssertEqual(topologyReads, beforeShow, "未打开：不重读")
+        XCTAssertEqual(topologyReads, beforeShow, "Do not reload before opening")
 
         controller.show()
-        XCTAssertEqual(topologyReads, beforeShow + 1, "打开即重读（一次）")
+        XCTAssertEqual(topologyReads, beforeShow + 1, "Reload once on open")
         try save("新", on: office)
         controller.reloadIfVisible()
         XCTAssertEqual(controller.model.presets.state.selected?.rows.map(\.name), ["新"])
@@ -308,71 +309,72 @@ final class MainWindowModelTests: XCTestCase {
         controller.window?.performClose(nil)
         let afterClose = topologyReads
         controller.reloadIfVisible()
-        XCTAssertEqual(topologyReads, afterClose, "已关闭（隐藏）：不重读")
+        XCTAssertEqual(topologyReads, afterClose, "Do not reload a hidden window")
     }
 
-    /// 打开只重读一次：呈现时窗口随即成为 key（生产 makeKeyAndOrderFront 同步发 windowDidBecomeKey）不再重读；
-    /// 此后再激活（切走再回来）照常重读（spec §5.1 打开/激活时刷新）
+    /// Opening reloads once even when presentation synchronously makes the window key. Later
+    /// reactivation reloads normally (spec §5.1).
     func testOpeningReloadsOnceEvenWhenWindowBecomesKey() throws {
         let controller = makeController(becomesKeyOnPresent: true)
         let before = topologyReads
 
         controller.show()
-        XCTAssertEqual(topologyReads, before + 1, "打开只重读一次")
+        XCTAssertEqual(topologyReads, before + 1, "Reload only once on open")
 
         let window = try XCTUnwrap(controller.window)
         controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
-        XCTAssertEqual(topologyReads, before + 2, "再激活重读")
+        XCTAssertEqual(topologyReads, before + 2, "Reload on reactivation")
 
-        controller.show()  // 关窗前再打开（呈现再次成为 key）
-        XCTAssertEqual(topologyReads, before + 3, "再打开仍只重读一次")
+        controller.show()  // Reopen before closing; presentation makes it key again.
+        XCTAssertEqual(topologyReads, before + 3, "Reload only once when reopening")
         controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
-        XCTAssertEqual(topologyReads, before + 4, "其后的激活不被吞")
+        XCTAssertEqual(topologyReads, before + 4, "Preserve subsequent activation events")
     }
 
-    /// 屏幕参数变化：可见时立即重读一次，settleDelay 后再补一次
+    /// Screen changes reload a visible window immediately and once more after settleDelay.
     func testScreenParametersChangeReloadsNowAndAfterSettle() throws {
         let controller = makeController(settleDelay: 0.05)
         controller.show()
         let before = topologyReads
 
         NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        XCTAssertEqual(topologyReads, before + 1, "立即重读")
+        XCTAssertEqual(topologyReads, before + 1, "Reload immediately")
 
         let settled = expectation(description: "settle reload")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { settled.fulfill() }
         wait(for: [settled], timeout: 2)
-        XCTAssertEqual(topologyReads, before + 2, "稳定后补刷一次")
+        XCTAssertEqual(topologyReads, before + 2, "Reload once more after settling")
     }
 
-    // MARK: 红绿灯（ui-refactor 票 10）
+    // MARK: Traffic lights (ui-refactor 10)
 
-    /// 真窗口的红绿灯：垂直中心与 header 标题中心对齐（距窗顶 25），关闭按钮左缘 = 侧栏菜单行高亮底左缘；
-    /// 缩放、AppKit 布局复位（系统把按钮放回默认位）、失焦/激活、关闭后重新打开都保持
+    /// Native controls align with the header's vertical center (25pt below top); close-button left edge
+    /// aligns with sidebar row highlights. Preserve placement through resize, AppKit resets, focus
+    /// changes and reopen.
     func testTrafficLightsAlignWithHeaderTitleAndSidebarRows() throws {
         XCTAssertEqual(MainWindowMetrics.headerHeight, 50)
-        XCTAssertEqual(MainWindowMetrics.sidebarRowInset, 10, "侧栏行左右内缩 10（行高亮底左缘）")
+        XCTAssertEqual(MainWindowMetrics.sidebarRowInset, 10, "Sidebar row insets are 10pt")
         let controller = makeController()
         controller.show()
         let window = try XCTUnwrap(controller.window)
-        assertTrafficLights(in: window, "打开")
+        assertTrafficLights(in: window, "Opened")
 
         window.setContentSize(NSSize(width: 1000, height: 720))
-        assertTrafficLights(in: window, "放大")
+        assertTrafficLights(in: window, "Enlarged")
         window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: 740, height: 560)), display: true)
-        assertTrafficLights(in: window, "缩小")
+        assertTrafficLights(in: window, "Shrunk")
 
         let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
-        close.setFrameOrigin(NSPoint(x: 9, y: 9))  // 模拟 AppKit 布局把按钮放回系统默认位
-        assertTrafficLights(in: window, "布局复位后")
+        close.setFrameOrigin(NSPoint(x: 9, y: 9))  // Simulate AppKit restoring the default button position.
+        assertTrafficLights(in: window, "After layout reset")
 
         NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
-        assertTrafficLights(in: window, "失焦再激活")
+        assertTrafficLights(in: window, "Reactivated")
 
         window.performClose(nil)
         controller.show()
-        assertTrafficLights(in: window, "关闭后重新打开")
+        assertTrafficLights(in: window, "Reopened")
     }
 
     private func assertTrafficLights(in window: NSWindow, _ when: String, file: StaticString = #filePath,
@@ -380,23 +382,23 @@ final class MainWindowModelTests: XCTestCase {
         let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
             .compactMap { window.standardWindowButton($0) }
         XCTAssertEqual(buttons.count, 3, file: file, line: line)
-        let rects = buttons.map { $0.convert($0.bounds, to: nil) }  // 窗口坐标（原点在窗口左下）
+        let rects = buttons.map { $0.convert($0.bounds, to: nil) }  // Window coordinates, origin at bottom left.
         for rect in rects {
-            XCTAssertEqual(window.frame.height - rect.midY, 25, accuracy: 0.5, "\(when)：中心距窗顶", file: file, line: line)
+            XCTAssertEqual(window.frame.height - rect.midY, 25, accuracy: 0.5, "\(when): vertical center below window top", file: file, line: line)
         }
-        XCTAssertEqual(rects[0].minX, MainWindowMetrics.sidebarRowInset, accuracy: 0.5, "\(when)：关闭按钮左缘",
+        XCTAssertEqual(rects[0].minX, MainWindowMetrics.sidebarRowInset, accuracy: 0.5, "\(when): close-button left edge",
                        file: file, line: line)
-        XCTAssertLessThan(rects[0].maxX, rects[1].minX, "\(when)：按钮不重叠", file: file, line: line)
-        XCTAssertLessThan(rects[1].maxX, rects[2].minX, "\(when)：按钮不重叠", file: file, line: line)
-        // 按钮整个落在标题栏容器内（否则超出部分点不中）
+        XCTAssertLessThan(rects[0].maxX, rects[1].minX, "\(when): controls do not overlap", file: file, line: line)
+        XCTAssertLessThan(rects[1].maxX, rects[2].minX, "\(when): controls do not overlap", file: file, line: line)
+        // Keep every control inside its title-bar container so its entire area is clickable.
         for (button, rect) in zip(buttons, rects) {
-            guard let container = button.superview?.superview else { return XCTFail("无标题栏容器", file: file, line: line) }
-            XCTAssertTrue(container.convert(container.bounds, to: nil).contains(rect), "\(when)：按钮在标题栏容器内",
+            guard let container = button.superview?.superview else { return XCTFail("Missing title-bar container", file: file, line: line) }
+            XCTAssertTrue(container.convert(container.bounds, to: nil).contains(rect), "\(when): controls fit inside title-bar container",
                           file: file, line: line)
         }
     }
 
-    // MARK: 辅助
+    // MARK: Helpers
 
     private func status(ready: Bool) -> PermissionMonitor.Status {
         PermissionMonitor.Status(accessibilityGranted: true, screenCaptureGranted: ready,
@@ -410,14 +412,14 @@ final class MainWindowModelTests: XCTestCase {
             capture: { [unowned self] in LayoutCapture(snapshot: snapshot(), topology: current) },
             availability: { [unowned self] in captureAvailability },
             confirm: dialogs,
-            captureExecutor: { $0() },
+            localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")), captureExecutor: { $0() },
             mainExecutor: { $0() })
         let presets = PresetManagerModel(store: store,
                                          topologyProvider: { [unowned self] in topologyReads += 1; return current },
                                          overwrite: overwrite,
                                          restore: { [unowned self] _, _ in actions.append("restore") },
                                          save: { [unowned self] in actions.append("save") },
-                                         dialogs: dialogs)
+                                         dialogs: dialogs, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
         let performer = TestUndoPerformer()
         performer.availability = { [unowned self] in canUndo }
         performer.onUndo = { [unowned self] in actions.append("undo") }
@@ -439,12 +441,12 @@ final class MainWindowModelTests: XCTestCase {
                                },
                                refreshPresentations: { [unowned self] in generalRefreshes += 1 },
                                log: log,
-                               version: "9.9.9")
+                               version: "9.9.9", localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
     }
 
-    /// - Parameter becomesKeyOnPresent: 模拟生产呈现（makeKeyAndOrderFront）在呈现中同步发 windowDidBecomeKey
+    /// - Parameter becomesKeyOnPresent: Simulate presentation synchronously sending windowDidBecomeKey.
     private func makeController(settleDelay: TimeInterval = 2, becomesKeyOnPresent: Bool = false) -> MainWindowController {
-        // 离屏呈现：不激活本进程、窗口挪到屏幕外（测试期不闪窗）
+        // Present off-screen without activating this process or flashing test windows.
         let controller = MainWindowController(model: makeModel(), settleDelay: settleDelay) { window in
             window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
             window.orderFront(nil)

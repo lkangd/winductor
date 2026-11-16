@@ -1,14 +1,14 @@
 import Core
 import Foundation
+import Localization
 import SnapshotEngine
 import XCTest
 @testable import MenubarKit
 
-// SavePresetFlowTests — 「保存当前布局为预设…」流程（display-presets 票 03，spec §4.3）。
-// 接缝：SavePresetFlow 公共接口（availability() / run()）；拍快照经注入闭包（fake 快照 + 观测拓扑），
-// 输入框经 PresetNamePrompting（fake 按脚本应答），存储用真实 PresetStore（临时目录）。
+// Public SavePresetFlow availability/run behavior (display-presets §4.3): injected snapshot/topology
+// capture, scripted name prompts and real temporary storage.
 final class SavePresetFlowTests: XCTestCase {
-    /// 输入框假件：按脚本依次应答（nil = 取消），记录每次弹出的默认名与提示
+    /// Scripted responses, with nil for cancellation; record every proposed name and validation message.
     private final class ScriptedPrompt: PresetNamePrompting {
         var answers: [String?]
         private(set) var asked: [(defaultName: String, message: String?)] = []
@@ -16,6 +16,20 @@ final class SavePresetFlowTests: XCTestCase {
         func promptPresetName(defaultName: String, message: String?) -> String? {
             asked.append((defaultName, message))
             return answers.isEmpty ? nil : answers.removeFirst()
+        }
+    }
+
+    func testSaveValidationLocalizesWithoutChangingUserNames() throws {
+        for (language, message) in [(Language.english, "Name cannot be empty"),
+                                   (.simplifiedChinese, "名称不能为空"), (.traditionalChinese, "名稱不得為空白")] {
+            let prompt = ScriptedPrompt([" ", "User \(language.rawValue)"])
+            let flow = SavePresetFlow(store: store, capture: { self.capture }, prompt: prompt,
+                                      isReady: { true }, isMirrored: { false }, isRestoring: { false },
+                                      now: { Date(timeIntervalSince1970: 0) }, timeZone: TimeZone(identifier: "UTC")!,
+                                      localization: Localization(language: language, region: Locale(identifier: "de_DE")))
+            XCTAssertEqual(flow.run(), .saved(name: "User \(language.rawValue)", topologyKey: capture.topology.identity.key))
+            XCTAssertEqual(prompt.asked.first?.defaultName, "01.01.1970, 00:00")
+            XCTAssertEqual(prompt.asked.last?.message, message)
         }
     }
 
@@ -32,23 +46,23 @@ final class SavePresetFlowTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
     }
 
-    /// 默认名 = 时间「MM-dd HH:mm」；确认后存入拍快照时的拓扑，拓扑首个预设默认自动
+    /// Suggest a regional date name; save the submitted name under captured topology and make its first preset Auto.
     func testSaveWithDefaultNameStoresPresetUnderCapturedTopologyAsAuto() throws {
         let prompt = ScriptedPrompt(["11-08 14:30"])
         let flow = makeFlow(prompt: prompt)
 
         let outcome = flow.run()
 
-        XCTAssertEqual(prompt.asked.map(\.defaultName), ["11-08 14:30"])
+        XCTAssertEqual(prompt.asked.map(\.defaultName), ["2026年11月8日 14:30"])
         XCTAssertNil(prompt.asked.first?.message)
         let saved = try XCTUnwrap(store.topology(key: capture.topology.identity.key))
         XCTAssertEqual(saved.presets.map(\.name), ["11-08 14:30"])
-        XCTAssertEqual(saved.presets.map(\.isAuto), [true], "拓扑下首个预设默认自动（spec §4.2）")
+        XCTAssertEqual(saved.presets.map(\.isAuto), [true], "The first preset becomes Auto")
         XCTAssertEqual(saved.presets.first?.snapshot, capture.snapshot)
         XCTAssertEqual(outcome, .saved(name: "11-08 14:30", topologyKey: capture.topology.identity.key))
     }
 
-    /// 取消：不写任何东西
+    /// Cancellation writes nothing.
     func testCancelSavesNothing() {
         let flow = makeFlow(prompt: ScriptedPrompt([nil]))
 
@@ -56,7 +70,7 @@ final class SavePresetFlowTests: XCTestCase {
         XCTAssertEqual(store.topologies(), [])
     }
 
-    /// 撞名：提示改名并预填刚输入的名称，改名后存入；已有预设的拓扑里新预设不自动
+    /// Duplicate names re-prompt with the entered value; a later preset never becomes Auto implicitly.
     func testDuplicateNameRepromptsUntilUniqueName() throws {
         try store.addPreset(name: "工作", snapshot: capture.snapshot, topology: capture.topology)
         let prompt = ScriptedPrompt([" 工作 ", "工作 2"])
@@ -72,7 +86,7 @@ final class SavePresetFlowTests: XCTestCase {
         XCTAssertEqual(presets.map(\.isAuto), [true, false])
     }
 
-    /// 撞名后取消：不写
+    /// Cancelling after a duplicate writes nothing.
     func testCancelAfterDuplicatePromptSavesNothing() throws {
         try store.addPreset(name: "工作", snapshot: capture.snapshot, topology: capture.topology)
         let flow = makeFlow(prompt: ScriptedPrompt(["工作", nil]))
@@ -81,16 +95,16 @@ final class SavePresetFlowTests: XCTestCase {
         XCTAssertEqual(store.topology(key: capture.topology.identity.key)?.presets.map(\.name), ["工作"])
     }
 
-    /// 空白名：提示后重新输入
+    /// Whitespace-only names re-prompt.
     func testBlankNameReprompts() throws {
         let prompt = ScriptedPrompt(["   ", "家"])
         XCTAssertEqual(makeFlow(prompt: prompt).run(), .saved(name: "家", topologyKey: capture.topology.identity.key))
         XCTAssertEqual(prompt.asked.map(\.message), [nil, "名称不能为空"])
     }
 
-    // MARK: 禁用（spec §4.3：未就绪 / 镜像中 / 恢复进行中）
+    // MARK: Unavailable states (§4.3)
 
-    /// 可用性判定：三种禁用各自成立；全不成立 = 可用
+    /// Each gate independently disables; otherwise available.
     func testAvailabilityReportsEachDisabledState() {
         let prompt = ScriptedPrompt([])
         XCTAssertEqual(makeFlow(prompt: prompt).availability(), .available)
@@ -99,7 +113,7 @@ final class SavePresetFlowTests: XCTestCase {
         XCTAssertEqual(makeFlow(prompt: prompt, isRestoring: { true }).availability(), .restoring)
     }
 
-    /// 禁用态下被调用（菜单项本应置灰，防御）：不拍快照、不弹框、不写
+    /// Defend calls while unavailable: no capture, prompt or write.
     func testRunWhileDisabledDoesNothing() {
         final class Counter { var captures = 0 }
         for (state, flow) in [
@@ -113,13 +127,13 @@ final class SavePresetFlowTests: XCTestCase {
             let fixture = capture
             let outcome = flow(prompt, { counter.captures += 1; return fixture }).run()
             XCTAssertEqual(outcome, .unavailable(state))
-            XCTAssertEqual(counter.captures, 0, "\(state)：不拍快照")
-            XCTAssertTrue(prompt.asked.isEmpty, "\(state)：不弹输入框")
+            XCTAssertEqual(counter.captures, 0, "\(state): no capture")
+            XCTAssertTrue(prompt.asked.isEmpty, "\(state): no prompt")
         }
         XCTAssertEqual(store.topologies(), [])
     }
 
-    /// 门判定之后才开始的恢复 / 才出现的镜像（拍快照时发现）：同禁用处理，不弹框
+    /// Restore/mirroring discovered after gating also prevents prompting.
     func testRestoreOrMirrorDiscoveredAtCaptureIsUnavailable() {
         let restoringPrompt = ScriptedPrompt(["名"])
         let restoring = makeFlow(prompt: restoringPrompt, capture: { throw SnapshotCaptureError.restoreInProgress })
@@ -138,7 +152,7 @@ final class SavePresetFlowTests: XCTestCase {
         XCTAssertEqual(store.topologies(), [])
     }
 
-    /// 拍快照失败（采样期间拓扑变化）：通知用户、不弹框、不写
+    /// Topology changes during capture notify without prompting or writing.
     func testCaptureFailureNotifiesAndSavesNothing() {
         final class Notifier: SystemNotifying {
             var deliveries: [(String, String)] = []
@@ -149,18 +163,18 @@ final class SavePresetFlowTests: XCTestCase {
         let flow = SavePresetFlow(store: store,
                                   capture: { throw SnapshotCaptureError.topologyChangedWhileComposing },
                                   prompt: prompt, isReady: { true }, isMirrored: { false }, isRestoring: { false },
-                                  notifier: notifier)
+                                  notifier: notifier, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
 
-        guard case .failed = flow.run() else { return XCTFail("应为失败") }
+        guard case .failed = flow.run() else { return XCTFail("Expected failure") }
         XCTAssertEqual(notifier.deliveries.map(\.0), ["保存预设失败"])
         XCTAssertEqual(notifier.deliveries.map(\.1), ["拍快照失败：拍快照期间屏幕排列发生变化，请稍后重试"])
         XCTAssertTrue(prompt.asked.isEmpty)
         XCTAssertEqual(store.topologies(), [])
     }
 
-    // MARK: 菜单路径（display-presets 票 06）：拍快照离开主线程，输入框与写盘回到主线程
+    // MARK: Async menu path: background capture, main-thread prompt/write
 
-    /// 拍快照经后台执行器，输入框与写盘经主线程执行器，完成回调带结果
+    /// Executors control capture and prompt/write; completion receives the result.
     func testRunAsyncCapturesInBackgroundThenPromptsOnMain() throws {
         let background = ManualExecutor(), main = ManualExecutor()
         let prompt = ScriptedPrompt(["家"])
@@ -172,11 +186,11 @@ final class SavePresetFlowTests: XCTestCase {
         var outcomes: [SavePresetOutcome] = []
 
         XCTAssertTrue(flow.runAsync { outcomes.append($0) })
-        XCTAssertEqual(counter.captures, 0, "拍快照不在调用线程（主线程）执行")
+        XCTAssertEqual(counter.captures, 0, "Capture does not run on the calling main thread")
 
         background.drain()
         XCTAssertEqual(counter.captures, 1)
-        XCTAssertTrue(prompt.asked.isEmpty, "输入框不在后台线程弹")
+        XCTAssertTrue(prompt.asked.isEmpty, "Do not prompt on the background thread")
 
         main.drain()
         XCTAssertEqual(prompt.asked.count, 1)
@@ -184,23 +198,23 @@ final class SavePresetFlowTests: XCTestCase {
         XCTAssertEqual(store.topology(key: capture.topology.identity.key)?.presets.map(\.name), ["家"])
     }
 
-    /// 进行中再次点击：不受理（不二拍、不二弹）；结束后可再次受理
+    /// Reject a second click during a round; accept again after completion.
     func testRunAsyncRejectsReentryWhileInFlight() {
         let background = ManualExecutor(), main = ManualExecutor()
         let flow = makeFlow(prompt: ScriptedPrompt([nil, nil]), background: background, main: main)
         var outcomes: [SavePresetOutcome] = []
 
         XCTAssertTrue(flow.runAsync { outcomes.append($0) })
-        XCTAssertFalse(flow.runAsync { outcomes.append($0) }, "拍快照/输入中不受理第二次")
+        XCTAssertFalse(flow.runAsync { outcomes.append($0) }, "Reject another request during capture or prompting")
         background.drain()
         XCTAssertFalse(flow.runAsync { outcomes.append($0) })
         main.drain()
         XCTAssertEqual(outcomes, [.cancelled])
 
-        XCTAssertTrue(flow.runAsync { outcomes.append($0) }, "上一轮结束后恢复受理")
+        XCTAssertTrue(flow.runAsync { outcomes.append($0) }, "Accept a new request after completion")
     }
 
-    /// 禁用态：不派发拍快照，完成回调立即给出不可用
+    /// Unavailable state completes immediately without scheduling capture.
     func testRunAsyncWhileDisabledCompletesImmediately() {
         let background = ManualExecutor(), main = ManualExecutor()
         let flow = makeFlow(prompt: ScriptedPrompt(["名"]), isMirrored: { true }, background: background, main: main)
@@ -213,7 +227,7 @@ final class SavePresetFlowTests: XCTestCase {
     }
 }
 
-/// 手动驱动的执行器（测试控制「后台 / 主线程」两段的推进时机）
+/// Manually advanced executor for deterministic background/main sequencing.
 final class ManualExecutor {
     private var pending: [() -> Void] = []
     var isEmpty: Bool { pending.isEmpty }
@@ -223,7 +237,7 @@ final class ManualExecutor {
     }
 }
 
-// MARK: - 工具
+// MARK: Helpers
 
 extension SavePresetFlowTests {
     /// 2026-11-08 14:30:59 UTC
@@ -257,7 +271,7 @@ extension SavePresetFlowTests {
                               isRestoring: isRestoring,
                               now: { [fixedNow] in fixedNow },
                               timeZone: TimeZone(secondsFromGMT: 0)!,
-                              captureExecutor: { work in (background ?? ManualExecutor()).enqueue(work) },
+                              localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")), captureExecutor: { work in (background ?? ManualExecutor()).enqueue(work) },
                               mainExecutor: { work in (main ?? ManualExecutor()).enqueue(work) })
     }
 }
