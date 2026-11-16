@@ -1,10 +1,11 @@
 import CoreGraphics
 import XCTest
+import Localization
 @testable import Core
 
-// TopologyIdentityTests — 拓扑身份验收（spec §3.1/§3.2/§3.3，ADR 0002）。
-// 接缝：ObservedTopology(screens:)（纯函数：屏列表 → 拓扑身份 + 展示数据 + 镜像标记）。
-// 坐标口径同 CGDisplayBounds：主屏左上角为原点、y 向下的 point 坐标。
+// TopologyIdentityTests — topology identity acceptance (spec §3.1/§3.2/§3.3, ADR 0002).
+// Seam: ObservedTopology(screens:) (pure: display list → identity + presentation data + mirroring flag).
+// CGDisplayBounds coordinates: origin at main display's top-left, points with y increasing downward.
 final class TopologyIdentityTests: XCTestCase {
     private let main = "11111111-1111-1111-1111-111111111111"
     private let laptop = "22222222-2222-2222-2222-222222222222"
@@ -22,14 +23,28 @@ final class TopologyIdentityTests: XCTestCase {
         ObservedTopology(screens: screens).identity.key
     }
 
-    /// 基准三屏：内置屏在左、中屏为主屏、右侧竖屏（旋转 90）
+    func testDisplayNameLocalizesOnlyMissingExternalNames() {
+        let cases: [(Language, String)] = [
+            (.english, "Display 42"),
+            (.simplifiedChinese, "屏幕 42"),
+            (.traditionalChinese, "螢幕 42")
+        ]
+        for (language, expected) in cases {
+            let localization = Localization(language: language, region: Locale(identifier: "ar_EG"))
+            XCTAssertEqual(Displays.localizedName(for: 42, localization: localization, nameProvider: { _ in nil }), expected)
+            XCTAssertEqual(Displays.localizedName(for: 42, localization: localization,
+                                                  nameProvider: { _ in "外接螢幕 — Studio" }), "外接螢幕 — Studio")
+        }
+    }
+
+    /// Baseline three displays: built-in on left, main in middle, portrait on right (rotation 90).
     private func home() -> [TopologyScreen] {
         [screen(laptop, -1512, 400, 1512, 982),
          screen(main, 0, 0, 2560, 1440),
          screen(side, 2560, -200, 1440, 2560, rotation: 90)]
     }
 
-    // MARK: 枚举顺序无关
+    // MARK: Enumeration order independence
 
     func testKeyIsIndependentOfEnumerationOrder() {
         let screens = home()
@@ -39,23 +54,23 @@ final class TopologyIdentityTests: XCTestCase {
                        ObservedTopology(screens: screens.reversed()).identity.canonicalDescription)
     }
 
-    // MARK: spec §3.1 场景校验
+    // MARK: spec §3.1 scenarios
 
-    /// 右侧竖屏拖到左边（内置屏左侧）→ 另一拓扑
+    /// Drag right portrait display to the left (left of built-in) → different topology.
     func testMovingScreenToAnotherEdgeChangesKey() {
         var moved = home()
         moved[2] = screen(side, -1512 - 1440, -100, 1440, 2560, rotation: 90)
         XCTAssertNotEqual(key(home()), key(moved))
     }
 
-    /// 右侧竖屏在系统设置里往上拖一点（沿边偏移变化）→ 同一拓扑
+    /// Drag right portrait display slightly upward in System Settings (edge offset changes) → same topology.
     func testNudgingAlongSameEdgeKeepsKey() {
         var nudged = home()
         nudged[2] = screen(side, 2560, -600, 1440, 2560, rotation: 90)
         XCTAssertEqual(key(home()), key(nudged))
     }
 
-    /// 中屏分辨率 4K → 1440p：中屏 point 尺寸变化，右屏原点随之漂移 → 同一拓扑
+    /// Middle display resolution 4K → 1440p: point size changes, right display origin shifts → same topology.
     func testChangingResolutionKeepsKey() {
         let changed = [screen(laptop, -1512, 400, 1512, 982),
                        screen(main, 0, 0, 3840, 2160, pixels: (3840, 2160)),
@@ -63,7 +78,7 @@ final class TopologyIdentityTests: XCTestCase {
         XCTAssertEqual(key(home()), key(changed))
     }
 
-    /// 换主屏（内置屏成为原点）：全部 frame 整体平移 → 同一拓扑
+    /// Change main display (built-in becomes origin): translate all frames together → same topology.
     func testChangingPrimaryKeepsKey() {
         let shifted = home().map {
             screen($0.uuid, $0.frame.minX + 1512, $0.frame.minY - 400, $0.frame.width, $0.frame.height,
@@ -72,14 +87,14 @@ final class TopologyIdentityTests: XCTestCase {
         XCTAssertEqual(key(home()), key(shifted))
     }
 
-    /// 竖屏转回横屏 → 另一拓扑
+    /// Rotate portrait back to landscape → different topology.
     func testRotationChangesKey() {
         var rotated = home()
         rotated[2] = screen(side, 2560, 0, 2560, 1440, rotation: 0)
         XCTAssertNotEqual(key(home()), key(rotated))
     }
 
-    /// 改分辨率导致其他屏原点漂移：整体平移 + 缩放仍同键
+    /// Resolution changes shift other origins: translation + scaling retain the same key.
     func testWholeLayoutTranslatedAndScaledKeepsKey() {
         let drifted = home().map {
             screen($0.uuid, $0.frame.minX * 1.5 - 300, $0.frame.minY * 1.5 + 77,
@@ -88,7 +103,7 @@ final class TopologyIdentityTests: XCTestCase {
         XCTAssertEqual(key(home()), key(drifted))
     }
 
-    /// 贴合容差：点坐标取整误差（缝隙/重叠 1pt）不影响邻接判定
+    /// Contact tolerance: coordinate rounding (1pt gap/overlap) does not affect adjacency.
     func testAdjacencyToleratesRoundingError() {
         let jittered = [screen(laptop, -1513, 400, 1512, 982),
                         screen(main, 0, 0, 2560, 1440),
@@ -96,14 +111,14 @@ final class TopologyIdentityTests: XCTestCase {
         XCTAssertEqual(key(home()), key(jittered))
     }
 
-    /// UUID 集合不同 → 另一拓扑（同排列换一块屏）
+    /// Different UUID set → different topology (replace one display with the same arrangement).
     func testDifferentDisplaySetChangesKey() {
         var swapped = home()
         swapped[0] = screen("44444444-4444-4444-4444-444444444444", -1512, 400, 1512, 982)
         XCTAssertNotEqual(key(home()), key(swapped))
     }
 
-    // MARK: 屏数与排列形态
+    // MARK: Display count and arrangement
 
     func testSingleScreenKeyIgnoresResolutionAndOrigin() {
         XCTAssertEqual(key([screen(laptop, 0, 0, 1512, 982)]),
@@ -112,14 +127,14 @@ final class TopologyIdentityTests: XCTestCase {
                           key([screen(main, 0, 0, 1512, 982)]))
     }
 
-    /// 两屏左右互换 → 另一拓扑
+    /// Swap two displays left/right → different topology.
     func testTwoScreensSwappingSidesChangesKey() {
         let a = [screen(laptop, -1512, 200, 1512, 982), screen(main, 0, 0, 2560, 1440)]
         let b = [screen(laptop, 2560, 200, 1512, 982), screen(main, 0, 0, 2560, 1440)]
         XCTAssertNotEqual(key(a), key(b))
     }
 
-    /// 上下堆叠：上下互换异键；左右错开偏移同键
+    /// Vertical stack: swapping top/bottom changes key; horizontal offset preserves key.
     func testStackedVertically() {
         let stacked = [screen(main, 0, 0, 2560, 1440), screen(laptop, 500, 1440, 1512, 982)]
         let offset = [screen(main, 0, 0, 2560, 1440), screen(laptop, 0, 1440, 1512, 982)]
@@ -127,10 +142,10 @@ final class TopologyIdentityTests: XCTestCase {
         XCTAssertEqual(key(stacked), key(offset))
         XCTAssertNotEqual(key(stacked), key(flipped))
         XCTAssertNotEqual(key(stacked), key([screen(main, 0, 0, 2560, 1440), screen(laptop, 2560, 0, 1512, 982)]),
-                          "下方 vs 右侧是不同的边")
+                          "Below and right are different edges")
     }
 
-    /// L 形：A 右接 B、下接 C；把 C 挪到 B 下方 → 另一拓扑
+    /// L shape: B right of A, C below A; move C below B → different topology.
     func testLShape() {
         let a = main, b = laptop, c = side
         let lShape = [screen(a, 0, 0, 1920, 1080), screen(b, 1920, 0, 1920, 1080), screen(c, 0, 1080, 1920, 1080)]
@@ -139,8 +154,8 @@ final class TopologyIdentityTests: XCTestCase {
         XCTAssertEqual(key(lShape), key(lShape.reversed()))
     }
 
-    /// 四屏：主屏上方两块屏（沿边先后）+ 右侧一块。上方两块之间留缝（彼此不相邻），
-    /// 先后仍参与身份：互换 → 另一拓扑
+    /// Four displays: two above main (edge order) + one right. Leave a gap between the top two (not adjacent to each other);
+    /// order still contributes to identity: swap them → different topology.
     func testFourScreensOrderAlongSharedEdge() {
         let t1 = "55555555-5555-5555-5555-555555555555", t2 = "66666666-6666-6666-6666-666666666666"
         let base = [screen(main, 0, 0, 3840, 2160),
@@ -151,12 +166,12 @@ final class TopologyIdentityTests: XCTestCase {
                        screen(t2, 200, -900, 1600, 900),
                        screen(t1, 2000, -900, 1600, 900),
                        screen(side, 3840, 0, 1440, 2560, rotation: 90)]
-        // 各自沿边偏移（两块仍不相触）、右屏上移
+        // Offset each along its edge (still not touching); move right display upward.
         let shifted = [screen(main, 0, 0, 3840, 2160),
                        screen(t1, 0, -900, 1600, 900),
                        screen(t2, 2100, -900, 1600, 900),
                        screen(side, 3840, -300, 1440, 2560, rotation: 90)]
-        // 上方两块挪到彼此贴合 → 新增邻接对，按 spec §3.1 属另一拓扑
+        // Move top displays into contact → new adjacency pair, hence different topology per spec §3.1.
         let touching = [screen(main, 0, 0, 3840, 2160),
                         screen(t1, 200, -900, 1600, 900),
                         screen(t2, 1800, -900, 1600, 900),
@@ -167,7 +182,7 @@ final class TopologyIdentityTests: XCTestCase {
         XCTAssertEqual(key(base), key([base[3], base[1], base[0], base[2]]))
     }
 
-    // MARK: 镜像（spec §3.3）
+    // MARK: Mirroring (spec §3.3)
 
     func testAnyScreenInMirrorSetMarksTopologyMirrored() {
         XCTAssertFalse(ObservedTopology(screens: home()).isMirrored)
@@ -176,7 +191,7 @@ final class TopologyIdentityTests: XCTestCase {
         XCTAssertTrue(ObservedTopology(screens: mirrored).isMirrored)
     }
 
-    // MARK: 展示数据（spec §3.2，不参与身份）
+    // MARK: Presentation data (spec §3.2, excluded from identity)
 
     func testDisplayDataCarriesNameFrameResolutionAndRotation() {
         let observed = ObservedTopology(screens: [
@@ -190,7 +205,7 @@ final class TopologyIdentityTests: XCTestCase {
             TopologyDisplayInfo(uuid: main, name: "DELL U2723QE",
                                 frame: SnapshotDisplayFrame(x: 0, y: 0, w: 2560, h: 1440),
                                 pixelWidth: 5120, pixelHeight: 2880, rotation: 0),
-        ], "按从左到右（再自上而下）排列")
+        ], "Sort left to right, then top to bottom")
         XCTAssertEqual(observed.identity.displayUUIDs, [laptop, main].sorted())
     }
 
@@ -200,9 +215,9 @@ final class TopologyIdentityTests: XCTestCase {
         XCTAssertEqual(key(home()), key(renamed))
     }
 
-    // MARK: 是否内置屏（ui-refactor 票 04：排列图刘海；展示数据，不参与身份）
+    // MARK: Built-in flag (ui-refactor ticket 04: arrangement diagram notch; presentation only, excluded from identity)
 
-    /// 观测时带上是否内置屏，随展示数据落盘；不参与拓扑键
+    /// Observation carries built-in status into persisted presentation data; excluded from topology key.
     func testBuiltinFlagCarriedIntoDisplayDataButNotIdentity() {
         var flagged = home()
         flagged[0] = TopologyScreen(uuid: laptop, name: "内置", frame: CGRect(x: -1512, y: 400, width: 1512, height: 982),
@@ -216,7 +231,7 @@ final class TopologyIdentityTests: XCTestCase {
         XCTAssertEqual(observed.identity.key, key(home()))
     }
 
-    /// 旧数据（topology.json 无 isBuiltin 键）解码为 nil；有值时往返不丢；nil 不写键
+    /// Old data (topology.json without isBuiltin) decodes to nil; present values round-trip; nil omits the key.
     func testBuiltinFlagDecodesMissingKeyAsNilAndRoundTrips() throws {
         let legacy = Data(#"{"uuid":"U","name":"内置","frame":{"x":0,"y":0,"w":1512,"h":982},"pixelWidth":3024,"pixelHeight":1964,"rotation":0}"#.utf8)
         let decoded = try JSONDecoder().decode(TopologyDisplayInfo.self, from: legacy)
@@ -230,9 +245,9 @@ final class TopologyIdentityTests: XCTestCase {
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(decoded), as: UTF8.self).contains("isBuiltin"))
     }
 
-    // MARK: 拓扑键格式
+    // MARK: Topology key format
 
-    /// 拓扑键可作文件/目录名：仅小写十六进制、定长 32，与屏数和 UUID 长度无关
+    /// Topology keys are safe file/directory names: lowercase hex only, fixed length 32, independent of display count and UUID length.
     func testKeyIsFileNameSafeAndBounded() {
         let many = (0..<8).map { i in
             screen(String(repeating: "\(i)", count: 8) + "-AAAA-BBBB-CCCC-DDDDDDDDDDDD/:", CGFloat(i) * 1920, 0, 1920, 1080)
@@ -243,9 +258,9 @@ final class TopologyIdentityTests: XCTestCase {
         }
     }
 
-    // MARK: Displays.Info 直算（恢复引擎回滚快照键用）
+    // MARK: Direct Displays.Info calculation (restore engine Undo Snapshot key)
 
-    /// 由活动屏信息 + 旋转直算身份：与同几何/旋转的 TopologyScreen 观测一致；无 UUID 的屏不参与
+    /// Compute identity directly from active display info + rotation: same as TopologyScreen with matching geometry/rotation; exclude displays without UUIDs.
     func testIdentityFromDisplayInfosMatchesObservedTopology() {
         let infos = [Displays.Info(id: 1, bounds: CGRect(x: -1512, y: 400, width: 1512, height: 982), uuid: laptop),
                      Displays.Info(id: 2, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440), uuid: main),

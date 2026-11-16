@@ -2,21 +2,21 @@ import Foundation
 import XCTest
 @testable import Core
 
-// SkyLightSessionTests — 恢复/撤销管线独占 SkyLight 的并发语义。
-// 接缝：SkyLightSession.exclusive / shared / shouldYield。
+// SkyLightSessionTests — concurrency semantics for exclusive SkyLight access by restore/undo pipelines.
+// Seams: SkyLightSession.exclusive / shared / shouldYield.
 final class SkyLightSessionTests: XCTestCase {
     func testSharedRunsWhenIdleAndIsSkippedWhileExclusiveHeld() {
         let session = SkyLightSession()
-        XCTAssertEqual(session.shared { 1 }, 1, "无独占：照常执行")
+        XCTAssertEqual(session.shared { 1 }, 1, "No exclusive access: execute normally")
         session.exclusive("restore") {
-            XCTAssertNil(session.shared { 1 }, "独占期间：跳过、不执行")
+            XCTAssertNil(session.shared { 1 }, "During exclusive access: skip without executing")
             XCTAssertTrue(session.shouldYield)
         }
-        XCTAssertEqual(session.shared { 2 }, 2, "独占结束：恢复执行")
+        XCTAssertEqual(session.shared { 2 }, 2, "After exclusive access: resume execution")
         XCTAssertFalse(session.shouldYield)
     }
 
-    /// 撤销与自动恢复可在不同队列同时开跑：后到的独占等前一条结束，且前一条结束不提前放行 shared
+    /// Undo and auto restore may start on different queues: later exclusive waits for the earlier one; completion must not release shared work prematurely.
     func testExclusiveCallsSerialize() {
         let session = SkyLightSession()
         let firstEntered = DispatchSemaphore(value: 0), releaseFirst = DispatchSemaphore(value: 0)
@@ -34,19 +34,19 @@ final class SkyLightSessionTests: XCTestCase {
         DispatchQueue.global().async {
             session.exclusive("restore") {
                 order.append("restore-start")
-                XCTAssertNil(session.shared { 1 }, "第二条独占期间 shared 仍被拦")
+                XCTAssertNil(session.shared { 1 }, "Shared work remains blocked during the second exclusive operation")
             }
             secondDone.fulfill()
         }
         Thread.sleep(forTimeInterval: 0.2)
-        XCTAssertEqual(order.items, ["undo-start"], "第一条未结束，第二条不得进入")
+        XCTAssertEqual(order.items, ["undo-start"], "Second operation cannot enter before the first completes")
         releaseFirst.signal()
         wait(for: [secondDone], timeout: 2)
         XCTAssertEqual(order.items, ["undo-start", "undo-end", "restore-start"])
     }
 
-    /// 管线开始时正在跑的 shared（写盘 compose / 补写批次）：等它结束再进独占；
-    /// 等待期间 shouldYield 已置位（补写批次据此让出），新 shared 一律跳过
+    /// Shared work in flight when a pipeline starts (persistence composition / pending batch) must finish before exclusive entry;
+    /// shouldYield is already set while waiting (pending batches yield), and all new shared work skips.
     func testExclusiveWaitsForInFlightSharedToDrain() {
         let session = SkyLightSession()
         let sharedEntered = DispatchSemaphore(value: 0), releaseShared = DispatchSemaphore(value: 0)
@@ -65,15 +65,15 @@ final class SkyLightSessionTests: XCTestCase {
             exclusiveDone.fulfill()
         }
         Thread.sleep(forTimeInterval: 0.2)
-        XCTAssertEqual(order.items, [], "在途 shared 未结束，独占不得进入")
-        XCTAssertTrue(session.shouldYield, "等待独占期间即要求让出")
-        XCTAssertNil(session.shared { 1 }, "等待独占期间新 shared 跳过")
+        XCTAssertEqual(order.items, [], "Exclusive access cannot enter before in-flight shared work finishes")
+        XCTAssertTrue(session.shouldYield, "Yield requested while exclusive access is waiting")
+        XCTAssertNil(session.shared { 1 }, "New shared work skips while exclusive access is waiting")
         releaseShared.signal()
         wait(for: [exclusiveDone], timeout: 2)
         XCTAssertEqual(order.items, ["shared-end", "restore-start"])
     }
 
-    /// 在途 shared 卡死（SLS 楔死）：等到上限即照常开始并记一行，不让管线无限阻塞
+    /// Stalled in-flight shared work (wedged SLS): start after the drain bound and log once; never block the pipeline indefinitely.
     func testExclusiveProceedsAfterDrainTimeoutAndLogs() {
         let log = LockedLog()
         let session = SkyLightSession(drainTimeout: 0.1, log: log)
@@ -88,13 +88,13 @@ final class SkyLightSessionTests: XCTestCase {
         var entered = false
         session.exclusive("undo") { entered = true }
         releaseShared.signal()
-        XCTAssertTrue(entered, "超过排空上限仍进入独占")
+        XCTAssertTrue(entered, "Enter exclusive access after the drain timeout")
         XCTAssertEqual(log.items.count, 1)
         XCTAssertTrue(log.items[0].hasPrefix("[undo] action=exclusive-drain result=timeout detail=shared-in-flight=1"),
-                      "实际：\(log.items)")
+                      "Actual: \(log.items)")
     }
 
-    /// 两个 shared（写盘 compose / pending 补写）可同时运行，但 SLS 读段互斥：后进者等前者读完
+    /// Two shared operations (persistence composition / pending writes) may overlap, but SLS read sections exclude each other: second waits for first read.
     func testConcurrentSharedSerializeOnlyTheirSLSReads() {
         let session = SkyLightSession()
         let firstReading = DispatchSemaphore(value: 0), releaseFirst = DispatchSemaphore(value: 0)
@@ -118,7 +118,7 @@ final class SkyLightSessionTests: XCTestCase {
             secondDone.fulfill()
         }
         Thread.sleep(forTimeInterval: 0.2)
-        XCTAssertEqual(order.items, ["second-body"], "shared 体照常并发，SLS 读段等前者")
+        XCTAssertEqual(order.items, ["second-body"], "Shared bodies remain concurrent; SLS read waits for its predecessor")
         releaseFirst.signal()
         wait(for: [secondDone], timeout: 2)
         XCTAssertEqual(order.items, ["second-body", "first-read-end", "second-read"])
@@ -134,21 +134,21 @@ final class SkyLightSessionTests: XCTestCase {
         XCTAssertEqual(base.heldDuringReads.items, ["held", "held", "held"])
     }
 
-    /// 每次独占请求代次 +1（在途 AX 写返回后据此判过期）；shared 不改代次
+    /// Each exclusive request increments generation (detect stale in-flight AX writes after return); shared work does not change it.
     func testExclusiveGenerationAdvancesPerExclusiveRequest() {
         let session = SkyLightSession()
         let start = session.exclusiveGeneration
         _ = session.shared { 1 }
         XCTAssertEqual(session.exclusiveGeneration, start)
         session.exclusive("restore") {
-            XCTAssertEqual(session.exclusiveGeneration, start + 1, "进入独占即已递增（排队期间也算）")
+            XCTAssertEqual(session.exclusiveGeneration, start + 1, "Generation already increments on exclusive entry (including queued requests)")
         }
         session.exclusive("undo") {}
         XCTAssertEqual(session.exclusiveGeneration, start + 2)
     }
 }
 
-/// 读时探测 SLS 读锁是否被持有：另一线程的 slsRead 0.1s 内进不来 = 本次读在锁内
+/// Probe whether the SLS read lock is held: another thread cannot enter slsRead within 0.1s = current read is under lock.
 private final class ReadLockProbe: SpaceProviding, @unchecked Sendable {
     let session: SkyLightSession
     let heldDuringReads = LockedLog()
