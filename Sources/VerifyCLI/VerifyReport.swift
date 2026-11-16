@@ -70,12 +70,12 @@ struct VerifyReport {
         emit(String(repeating: "-", count: 72))
         let matchedLive = Set(results.compactMap(\.liveWindowID))
         let unmatchedLive = liveWindows.filter { !matchedLive.contains($0.cgWindowID) }
-        emit("\(text("outsideSnapshot")): \(unmatchedLive.count)")
+        emit("\(text("outsideSnapshot")): \(localization.number(Double(unmatchedLive.count)))")
         for live in unmatchedLive.prefix(5) {
             emit("  · wid=\(live.cgWindowID) app=\(live.bundleID) \(text("title"))=「\(live.title)」")
         }
         if unmatchedLive.count > 5 {
-            emit("  … \(text("remaining")) \(unmatchedLive.count - 5) \(text("omitted"))")
+            emit("  … \(text("remaining")) \(localization.number(Double(unmatchedLive.count - 5))) \(text("omitted"))")
         }
         emit("\(text("summary")) \(text("snapshotEntries")) \(snapshot.windows.count) = PASS \(pass) + FAIL \(fail) + SKIP \(skip)")
         return output

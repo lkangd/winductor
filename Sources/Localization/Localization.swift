@@ -127,3 +127,14 @@ public enum L10n {
         current.formatted(key, table: table, arguments: arguments)
     }
 }
+
+/// Recognizes only the standalone resource probe, optionally accompanied by Foundation's
+/// process-local system-language override. Command and option values are never inspected.
+public enum LocalizationProbe {
+    public static func isInvocation(_ arguments: [String]) -> Bool {
+        if arguments == ["--localization-check"] { return true }
+        guard arguments.count == 3 else { return false }
+        return (arguments[0] == "--localization-check" && arguments[1] == "-AppleLanguages")
+            || (arguments[0] == "-AppleLanguages" && arguments[2] == "--localization-check")
+    }
+}

@@ -7,6 +7,13 @@ import XCTest
 @testable import DebugCLI
 
 final class DebugCLITests: XCTestCase {
+    func testLocalizationProbeDoesNotInterceptPresetName() throws {
+        let result = try invoke(["snapshot-now", "--name", "--localization-check", "--invalid"], preference: .english)
+        XCTAssertEqual(result.status, 2)
+        XCTAssertTrue(result.output.contains("usage: swift run DebugCLI snapshot-now"), result.output)
+        XCTAssertFalse(result.output.contains("Winductor_Localization.bundle"))
+    }
+
     func testHelpLocalizesDescriptionsButPreservesCommandsAndOptions() throws {
         for (selection, expected) in [(LanguagePreference.english, "Capture a snapshot"),
                                       (.simplifiedChinese, "拍摄快照"),

@@ -3,6 +3,17 @@ import Localization
 import XCTest
 
 final class VerifyProcessTests: XCTestCase {
+    func testLocalizationProbeDoesNotInterceptPresetNameOrSnapshotPath() throws {
+        let domain = "test.winductor.verify-probe.\(UUID().uuidString)"
+        defer { UserDefaults().removePersistentDomain(forName: domain) }
+        for option in ["--preset", "--snapshot"] {
+            let result = try run([option, "--localization-check", "--invalid"], domain: domain)
+            XCTAssertEqual(result.status, 2)
+            XCTAssertEqual(result.output, "")
+            XCTAssertTrue(result.error.contains("--invalid"), result.error)
+        }
+    }
+
     func testHelpAndInvalidArgumentsUseIsolatedSavedLanguageWithoutPermissions() throws {
         let domain = "test.winductor.verify.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
