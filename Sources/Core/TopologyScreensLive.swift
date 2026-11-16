@@ -2,12 +2,13 @@ import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
+import Localization
 
-// TopologyScreensLive.swift — 拓扑身份的实况输入（公开 API 读屏）。纯判定在 TopologyIdentity.swift。
-// 无稳定 UUID 的屏不参与拓扑（与快照/恢复的屏归属口径一致）。
+// TopologyScreensLive.swift — live topology inputs (public display APIs). Pure logic lives in TopologyIdentity.swift.
+// Displays without stable UUIDs do not participate (same Display Ownership rules as snapshot/restore).
 
 extension Displays {
-    /// 当前活动屏 → 拓扑输入（UUID、名称、frame、像素分辨率、旋转、是否在镜像集合、是否内置屏）
+    /// Current active displays → topology input (UUID, name, frame, pixel resolution, rotation, mirrored, built-in).
     public static func topologyScreens(_ infos: [Info] = active()) -> [TopologyScreen] {
         infos.compactMap { info in
             guard let uuid = info.uuid, !uuid.isEmpty else { return nil }
@@ -24,8 +25,8 @@ extension Displays {
         }
     }
 
-    /// 活动屏信息 → 拓扑身份（只取身份要素：UUID、frame、旋转；不读屏名/分辨率）。
-    /// 无稳定 UUID 的屏不参与。rotation 可注入（恢复引擎测试桩）。
+    /// Active display info → topology identity (only UUID, frame, rotation; no display-name/resolution reads).
+    /// Displays without stable UUIDs do not participate. rotation is injectable (restore engine test stubs).
     public static func topologyIdentity(of infos: [Info],
                                         rotation: (CGDirectDisplayID) -> Int = Displays.rotation(for:)) -> TopologyIdentity {
         TopologyIdentity(screens: infos.compactMap { info in
@@ -35,11 +36,20 @@ extension Displays {
         })
     }
 
-    /// 屏幕名：NSScreen.localizedName（按 deviceDescription["NSScreenNumber"] 配 CGDirectDisplayID）；
-    /// 取不到再 dlsym CGDisplayGetName，仍失败回退 "Display <id>"（诊断 acceptance4 R6：
-    /// CGDisplayGetName 实测 dlsym 失败，名称全是 "Display N"，违背 spec §3.2「默认显示屏幕名组合」）
-    public static func localizedName(for id: CGDirectDisplayID) -> String {
-        screenName(for: id) ?? displayNameFn(id) as String? ?? "Display \(id)"
+    /// Display name: NSScreen.localizedName (match deviceDescription["NSScreenNumber"] to CGDirectDisplayID);
+    /// fall back to dlsym CGDisplayGetName, then "Display <id>" if unavailable (acceptance4 R6 diagnosis:
+    /// CGDisplayGetName failed to resolve via dlsym, producing only "Display N", contrary to spec §3.2's default combination of display names).
+    /// External display names are preserved verbatim; only the missing-name fallback follows the application language.
+    /// nameProvider replaces native name lookup for callers with an existing external name source.
+    public static func localizedName(for id: CGDirectDisplayID, localization: Localization = L10n.current,
+                                     nameProvider: ((CGDirectDisplayID) -> String?)? = nil) -> String {
+        let name: String?
+        if let nameProvider {
+            name = nameProvider(id)
+        } else {
+            name = screenName(for: id) ?? displayNameFn(id) as String?
+        }
+        return name ?? localization.format("display.fallback", table: "Runtime", String(id))
     }
 
     private static func screenName(for id: CGDirectDisplayID) -> String? {
@@ -59,7 +69,7 @@ extension Displays {
 }
 
 extension ObservedTopology {
-    /// 当前实况拓扑
+    /// Current live topology.
     public static func current() -> ObservedTopology {
         ObservedTopology(screens: Displays.topologyScreens())
     }

@@ -1,17 +1,18 @@
-// StatusLineState.swift — 菜单状态行四态（display-presets 票 06，spec §6.1；取代票 19 的现势快照三态）。
-// 「N 屏 · M 个预设（自动：X）」／「N 屏 · M 个预设」／「N 屏 · 无预设」／「镜像中」——
-// 按当前观测拓扑（屏数、镜像态）与该拓扑的预设记录判定。N、M 用阿拉伯数字。
-// 未就绪态不经此处（占位骨架 + 引导，见 PlaceholderMenu / ScreenCaptureReconfirmGuide）。
+import Localization
+// Menu status states (display-presets 06, spec §6.1), replacing the former current-snapshot status.
+// Present preset counts with optional Auto Preset, no presets, or mirroring.
+// Derive from observed display count, mirroring, and the topology's saved presets; format counts using the region.
+// Not Ready is presented separately through PlaceholderMenu and ScreenCaptureReconfirmGuide.
 
 public enum StatusLineState: Equatable {
-    /// 当前拓扑有预设；autoPresetName = 自动预设名（无自动为 nil）
+    /// Current topology has presets; autoPresetName is nil when none is automatic.
     case presets(displayCount: Int, count: Int, autoPresetName: String?)
-    /// 当前拓扑无预设
+    /// Current topology has no presets.
     case noPresets(displayCount: Int)
-    /// 任一屏处于镜像集合（spec §3.3：整体禁用）
+    /// Any mirrored display disables the arrangement (spec §3.3).
     case mirrored
 
-    /// 判定入口（菜单构建时调用；镜像优先于预设态）
+    /// Derive state during menu construction; mirroring takes priority.
     public static func state(displayCount: Int, isMirrored: Bool,
                              presetCount: Int, autoPresetName: String?) -> StatusLineState {
         if isMirrored { return .mirrored }
@@ -19,24 +20,26 @@ public enum StatusLineState: Equatable {
         return .presets(displayCount: displayCount, count: presetCount, autoPresetName: autoPresetName)
     }
 
-    /// 菜单状态行标题（spec §6.1 逐字措辞）
-    public var title: String {
+    /// Localized menu status title.
+    public var title: String { title(localization: L10n.current) }
+
+    public func title(localization: Localization) -> String {
         switch self {
         case .mirrored:
-            return "镜像中"
+            return localization.text("status.mirrored", table: "Shell")
         case .noPresets(let displays):
-            return "\(displays) 屏 · 无预设"
+            return localization.format("status.empty", table: "Shell", localization.number(Double(displays)))
         case .presets(let displays, let count, let autoName?):
-            return "\(displays) 屏 · \(count) 个预设（自动：\(autoName)）"
+            return localization.format("status.auto", table: "Shell", localization.number(Double(displays)), localization.number(Double(count)), autoName)
         case .presets(let displays, let count, nil):
-            return "\(displays) 屏 · \(count) 个预设"
+            return localization.format("status.presets", table: "Shell", localization.number(Double(displays)), localization.number(Double(count)))
         }
     }
 
-    /// 静态便捷入口（判定 + 标题一步）
+    /// Convenience entry point combining state derivation and title formatting.
     public static func title(displayCount: Int, isMirrored: Bool,
-                             presetCount: Int, autoPresetName: String?) -> String {
+                             presetCount: Int, autoPresetName: String?, localization: Localization = L10n.current) -> String {
         state(displayCount: displayCount, isMirrored: isMirrored,
-              presetCount: presetCount, autoPresetName: autoPresetName).title
+              presetCount: presetCount, autoPresetName: autoPresetName).title(localization: localization)
     }
 }

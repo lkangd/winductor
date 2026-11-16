@@ -1,24 +1,24 @@
 import CoreGraphics
 import Foundation
 
-// LiveWindowLocator.swift — 实况窗口定位：屏归属 + Space + 屏内比例几何（spec §7.2）。
-// 快照组装、恢复实况收集、VerifyCLI 共用这一口径（GLOSSARY「屏归属」）。
-// 纯函数：不碰 SLS、不读 AX，Space 数据由调用方查好传入。
-// 屏归属：
-//   - 以窗口所属 Space 的屏为准：非可见 Space 后台窗的 frame 是过期值，按 frame 会归错屏
-//     （11-03 实测：内置屏后台窗被记到中屏，restore 据此移错）
-//   - 无 Space 归属（或其屏不在当前拓扑）：frame 交集面积最大者；完全在屏外：中心最近者
-//   - 归属屏无稳定 UUID 或尺寸为 0：丢弃该窗（无从记录/比对）
-// 比例几何：归属屏整块 bounds 上归一并夹 [0,1]（快照值是夹过的，比对两侧须同口径）。
+// LiveWindowLocator.swift — live-window location: Display Ownership + Space + display-relative proportional geometry (spec §7.2).
+// Shared by snapshot composition, restore live collection, and VerifyCLI (GLOSSARY: Display Ownership).
+// Pure functions: no SLS or AX reads; callers supply previously queried Space data.
+// Display Ownership:
+//   - Use the display of the window's Space: background windows on invisible Spaces have stale frames that can identify the wrong display
+//     (measured 11-03: a background window on the built-in display was recorded on the middle display and restored there incorrectly).
+//   - No Space ownership (or its display is absent from this topology): largest frame overlap; wholly offscreen: nearest center.
+//   - Owning display lacks a stable UUID or has zero size: discard the window (cannot record/compare it).
+// Proportional geometry: normalize to the owning display's full bounds and clamp to [0,1] (snapshot values are clamped; both comparison sides must agree).
 
-/// 定位后的实况窗口
+/// Located live window.
 public struct LocatedWindow: Equatable, Sendable {
     public let sample: CGWindowSample
-    /// 归属屏
+    /// Owning display.
     public let display: Displays.Info
-    /// 所属 Space；SLS 无归属（粘性/辅助窗）、Space 数据不可用或其所属屏不在当前拓扑时为 nil
+    /// Owning Space; nil when SLS has no ownership (sticky/auxiliary windows), Space data is unavailable, or its display is absent from this topology.
     public let space: SpaceEntry?
-    /// 归属屏整块 bounds 上的归一比例坐标（spec §7.2）
+    /// Proportional coordinates normalized to the owning display's full bounds (spec §7.2).
     public let x: Double, y: Double, w: Double, h: Double
 }
 
@@ -30,7 +30,7 @@ public enum LiveWindowLocator {
         return samples.compactMap { sample in
             let slsSpace = spaceIDByWindow[sample.windowID].flatMap { spaceByID[$0] }
             let spaceDisplay = slsSpace.flatMap { s in displays.first(where: { $0.uuid == s.displayUUID }) }
-            // Space 所属屏不在当前拓扑 = 陈旧归属：连 Space 一起丢弃，防「兜底屏 + 旧 Space index」错配
+            // A Space on a display absent from this topology has stale ownership: discard the Space too, avoiding a fallback display paired with an old Space index.
             let space = spaceDisplay == nil ? nil : slsSpace
             guard let display = spaceDisplay
                 ?? largestIntersection(sample.bounds, in: displays)
@@ -46,10 +46,10 @@ public enum LiveWindowLocator {
         }
     }
 
-    /// 比例几何夹 [0,1]：快照记录、实况定位、延迟补写共用同一口径
+    /// Clamp proportional geometry to [0,1]: shared by snapshot recording, live location, and deferred writes.
     public static func clampRatio(_ v: Double) -> Double { min(max(v, 0), 1) }
 
-    /// bounds 交集面积最大者（displays 已按左→右排序，同积取先者）
+    /// Largest bounds intersection (displays are sorted left to right; first wins equal-area ties).
     private static func largestIntersection(_ bounds: CGRect, in displays: [Displays.Info]) -> Displays.Info? {
         var best: (info: Displays.Info, area: Double)?
         for info in displays {
@@ -61,7 +61,7 @@ public enum LiveWindowLocator {
         return best?.info
     }
 
-    /// 窗口中心距屏中心最近者
+    /// Display whose center is nearest the window center.
     private static func nearestCenter(_ bounds: CGRect, in displays: [Displays.Info]) -> Displays.Info? {
         displays.min {
             hypot($0.bounds.midX - bounds.midX, $0.bounds.midY - bounds.midY)

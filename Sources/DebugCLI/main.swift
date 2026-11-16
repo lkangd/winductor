@@ -27,7 +27,7 @@ let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first, let entry = registry[command] else {
     // Missing or unknown commands and help list all registered command usage.
     let help = args.first.map { ["help", "--help", "-h"].contains($0) } ?? false
-    print(help ? L10n.tr("debugHelp", table: "Language") : "debug: no subcommand")
+    print(help ? L10n.tr("debugHelp", table: "Language") : debugText("missingCommand"))
     for name in registry.keys.sorted() { print("  \(registry[name]!.usage)") }
     exit(help ? 0 : 2)
 }

@@ -2,7 +2,7 @@ import Foundation
 @testable import MenubarKit
 @testable import RestoreEngine
 
-/// 撤销、主窗口与装配测试共用的外部 adapter；被测流程始终使用真实 LastRestoreUndo。
+/// Shared external adapter for Undo, Main Window, and assembly tests; tested flows use real LastRestoreUndo.
 final class TestUndoPerformer: UndoPerforming {
     var canUndoValue: Bool
     var availability: (() -> Bool)?

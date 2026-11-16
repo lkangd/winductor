@@ -1,10 +1,10 @@
 import XCTest
 @testable import Core
 
-// SchemaTests — 快照 schema v1 验收（spec §7.3 逐字段）。
-// 接缝：Snapshot.decode/encoded 与版本守卫（unknown higher version 拒用）。
+// SchemaTests — snapshot schema v1 acceptance (fields from spec §7.3).
+// Seams: Snapshot.decode/encoded and version guard (reject unknown higher versions).
 final class SchemaTests: XCTestCase {
-    /// spec §7.3 原文示例 JSON（capturedAt 带 +08:00 偏移，作为独立真值）
+    /// Original example JSON from spec §7.3 (capturedAt has +08:00 offset, serving as independent ground truth).
     private static let specExample = """
     {
       "version": 1,
@@ -47,7 +47,7 @@ final class SchemaTests: XCTestCase {
         XCTAssertEqual(snap.windows[0].minimized, false)
     }
 
-    /// 全字段编解码往返无损：任意合法快照 encode → decode → Equal
+    /// Lossless round trip for every field: any valid snapshot encode → decode → Equal.
     func testRoundTripLossless() throws {
         let snap = Snapshot(
             capturedAt: Date(timeIntervalSince1970: 1_761_783_000),
@@ -69,12 +69,12 @@ final class SchemaTests: XCTestCase {
             ])
         let round = try Snapshot.decode(from: snap.encoded())
         XCTAssertEqual(round, snap)
-        // 编码文本层面也必须可再次解码（JSON 合法性 + 时间戳稳定）
+        // Encoded text must decode again (valid JSON + stable timestamps).
         let twice = try Snapshot.decode(from: round.encoded())
         XCTAssertEqual(twice, snap)
     }
 
-    /// 未知更高 version：拒用并报 unsupportedVersion（不迁移，spec §7.3）
+    /// Unknown higher version: reject with unsupportedVersion (no migration, spec §7.3).
     func testUnknownHigherVersionRejected() {
         let json = Self.specExample.replacingOccurrences(of: "\"version\": 1", with: "\"version\": 2")
         XCTAssertThrowsError(try Snapshot.decode(from: Data(json.utf8))) { error in
@@ -82,7 +82,7 @@ final class SchemaTests: XCTestCase {
         }
     }
 
-    /// 低于 1 的 version 同样拒用（schema 只有 v1 存在）
+    /// Versions below 1 are also rejected (only schema v1 exists).
     func testInvalidLowerVersionRejected() {
         let json = Self.specExample.replacingOccurrences(of: "\"version\": 1", with: "\"version\": 0")
         XCTAssertThrowsError(try Snapshot.decode(from: Data(json.utf8))) { error in
@@ -90,11 +90,11 @@ final class SchemaTests: XCTestCase {
         }
     }
 
-    /// 缺 version 字段 = 解析失败（损坏路径，交由存储层隔离）
+    /// Missing version = parse failure (corruption path, storage quarantines).
     func testMissingVersionIsParseError() {
         let json = Self.specExample.replacingOccurrences(of: "\"version\": 1,", with: "")
         XCTAssertThrowsError(try Snapshot.decode(from: Data(json.utf8))) { error in
-            XCTAssertTrue(error is DecodingError, "缺 version 应表现为解析错误，实际 \(error)")
+            XCTAssertTrue(error is DecodingError, "Missing version must produce a decoding error; got \(error)")
         }
     }
 }

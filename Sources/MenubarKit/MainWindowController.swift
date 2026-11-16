@@ -1,33 +1,34 @@
+import Localization
 import AppKit
 import Core
 import SwiftUI
 
-// MainWindowController.swift — 统一主窗口的宿主（ui-refactor 票 03，spec §5.1；取代 display-presets §6.4 的旧窗口宿主）。
-// 单实例：首次 show() 建窗，之后再打开只前置（关闭 = 隐藏，不释放）。
-// Swish 式外观：.fullSizeContentView + 透明标题栏 + 隐藏标题，红绿灯落在侧栏顶部；可缩放，最小 720×520。
-// 红绿灯与内容区 header 标题垂直居中对齐、左缘对齐侧栏菜单行（ui-refactor 票 10，TrafficLightPositioner）。
-// 实时刷新（沿用旧窗口时机）：打开/激活时（打开只重读一次，见 skipsNextBecomeKeyReload）、屏幕参数变化时（立即一次 + 2s 后再一次，等拓扑稳定）、外部事件（恢复/保存/撤销完成，
-// 经 reloadIfVisible，装配方挂在菜单刷新同一处）重读存储、当前拓扑与菜单现状。
-// 对话框生产实现 AlertPresetManagerDialogs（NSAlert；菜单栏 agent 应用须先激活自身）。
+// Main Window host (ui-refactor 03, spec §5.1), replacing the older display-presets §6.4 host.
+// Single instance: first show creates the window; later shows bring it forward. Closing hides without releasing.
+// Full-size transparent title bar with hidden title and sidebar traffic lights; minimum resizable size 720×520.
+// TrafficLightPositioner aligns controls with the content header vertically and sidebar rows horizontally.
+// Reload storage, current topology, and menu state on open/focus, display changes (immediate and after 2s),
+// and external restore/save/undo completion through reloadIfVisible, alongside menu refreshes.
+// AlertPresetManagerDialogs supplies NSAlert dialogs; the menu bar agent activates itself first.
 
 public final class MainWindowController: NSObject, NSWindowDelegate {
-    /// 最小内容尺寸（spec §5.1「最小约 720×520」）
+    /// Minimum content size (spec §5.1).
     static let minimumSize = NSSize(width: 720, height: 520)
-    /// 首次打开的默认尺寸（原型同款）
+    /// Initial window size, matching the prototype.
     static let defaultSize = NSSize(width: 860, height: 640)
 
     public let model: MainWindowModel
     private(set) var window: NSWindow?
-    /// 红绿灯定位（随窗口常驻）
+    /// Traffic-light positioner retained for the window lifetime.
     private var trafficLights: TrafficLightPositioner?
     private var screenObserver: NSObjectProtocol?
-    /// 拓扑稳定后补刷一次的延迟（拔插时 didChangeScreenParameters 先于排列定型）
+    /// Reload again after topology settles; display-change notifications can precede the final arrangement.
     private let settleDelay: TimeInterval
-    /// 前置呈现（生产：激活本应用 + makeKeyAndOrderFront；测试注入离屏呈现）
+    /// Production activates and brings the window forward; tests inject offscreen presentation.
     private let present: (NSWindow) -> Void
     private let setDockVisible: (Bool) -> Void
-    /// show() 已重读、呈现随后让窗口成为 key：吞掉这一次 windowDidBecomeKey 的重读（打开只重读一次；
-    /// 激活可能异步，故按「下一次成为 key」而非呈现返回时清除；窗口本已是 key 则不会再收到，不置位）
+    /// show() already reloads: suppress the next become-key reload, since activation can be asynchronous.
+    /// Clear on the next become-key event rather than presentation return; do not set when already key.
     private var skipsNextBecomeKeyReload = false
 
     public convenience init(model: MainWindowModel) {
@@ -53,7 +54,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
     }
 
-    /// 打开或前置窗口，停在上次的页（主线程）
+    /// Open or bring forward on the last selected page, on the main thread.
     public func show() {
         model.reload()
         let window = self.window ?? makeWindow()
@@ -61,33 +62,33 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         skipsNextBecomeKeyReload = !window.isKeyWindow
         setDockVisible(true)
         present(window)
-        trafficLights?.apply()  // 重新显示兜底（复位本会经 frame 变化通知改回）
+        trafficLights?.apply()  // Reapply positioning when shown; frame notifications also restore it after changes.
     }
 
-    /// 打开或前置窗口并选中当前拓扑（菜单「管理预设…」；当前拓扑无预设也落在其页）
+    /// Open the current topology from Manage Presets, including when it contains no presets.
     public func showCurrentTopology() {
         model.selectCurrentTopology()
         show()
     }
 
-    /// 菜单「设置」始终选中「应用 > 通用」，复用同一主窗口。
+    /// Settings always selects General in the existing Main Window.
     public func showGeneral() {
         model.select(.general)
         show()
     }
 
-    /// 窗口可见时重读（外部事件后调用；主线程）
+    /// Reload a visible window after external events, on the main thread.
     public func reloadIfVisible() {
         guard window?.isVisible == true else { return }
         model.reload()
     }
 
-    /// 窗口形态：透明全尺寸标题栏，内容铺满整窗
+    /// Transparent full-size title bar; content fills the window.
     static let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
 
-    /// 窗口外观配置 + 装入宿主 + 红绿灯定位（离屏渲染 harness 复用，保证与真窗口同一几何）。返回的定位器须由调用方持有
+    /// Configure appearance, host, and traffic lights; the render harness shares this geometry. The caller retains the positioner.
     static func install(_ host: NSView, in window: NSWindow) -> TrafficLightPositioner {
-        window.title = "Winductor"  // 不显示；窗口菜单 / 调度中心 / 辅助功能用
+        window.title = "Winductor"  // Hidden visually, but used by window menus, Mission Control, and accessibility.
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
@@ -117,7 +118,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         return window
     }
 
-    /// 激活时重读（切回本窗口）；show() 刚重读过的那一次跳过
+    /// Reload on focus except for the event already covered by show().
     public func windowDidBecomeKey(_ notification: Notification) {
         guard !skipsNextBecomeKeyReload else {
             skipsNextBecomeKeyReload = false
@@ -126,7 +127,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         model.reload()
     }
 
-    /// 关闭 = 隐藏：呈现后从未成为 key 的跳过标记不留到下次
+    /// Closing hides the window; do not carry a pending become-key suppression into the next show.
     public func windowWillClose(_ notification: Notification) {
         skipsNextBecomeKeyReload = false
         model.presets.discardAllChanges()
@@ -134,8 +135,8 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     }
 }
 
-/// 菜单栏 agent 没有默认的「文件 > 关闭」菜单：由当前窗口处理标准关闭快捷键，
-/// 不装全局 event monitor，避免吞掉其他窗口或输入框的按键。
+/// The menu bar agent has no default File > Close menu; handle the standard shortcut in this window.
+/// Avoid a global event monitor that could consume keys from other windows or text fields.
 private final class MainAppWindow: NSWindow {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
@@ -147,28 +148,38 @@ private final class MainAppWindow: NSWindow {
     }
 }
 
-/// 生产对话框：NSAlert（改名/别名带单行文本框）
+/// Production NSAlert dialogs, with a text field for preset names and topology aliases.
 public final class AlertPresetManagerDialogs: PresetManagerDialogs {
-    public init() {}
+    private let localization: Localization
+    private let present: (NSAlert) -> NSApplication.ModalResponse
+
+    public init(localization: Localization = L10n.current,
+                present: @escaping (NSAlert) -> NSApplication.ModalResponse = { alert in
+                    NSApp.activate(ignoringOtherApps: true)
+                    return alert.runModal()
+                }) {
+        self.localization = localization
+        self.present = present
+    }
 
     public func promptRename(currentName: String, message: String?) -> String? {
-        promptText(title: "重命名预设", message: message ?? "同一屏幕排列下预设名称不能重复。",
-                   isWarning: message != nil, value: currentName, placeholder: nil, confirm: "重命名")
+        promptText(title: localization.text("dialog.renameTitle", table: "Shell"), message: message ?? localization.text("dialog.renameDetail", table: "Shell"),
+                   isWarning: message != nil, value: currentName, placeholder: nil, confirm: localization.text("dialog.rename", table: "Shell"))
     }
 
     public func promptAlias(currentAlias: String?, placeholder: String) -> String? {
-        promptText(title: "修改屏幕排列名称", message: "留空则显示默认名称「\(placeholder)」。",
-                   isWarning: false, value: currentAlias ?? "", placeholder: placeholder, confirm: "保存")
+        promptText(title: localization.text("dialog.aliasTitle", table: "Shell"), message: localization.format("dialog.aliasDetail", table: "Shell", placeholder),
+                   isWarning: false, value: currentAlias ?? "", placeholder: placeholder, confirm: localization.text("dialog.save", table: "Shell"))
     }
 
     public func confirmDelete(presetName: String) -> Bool {
-        confirmDeletion(title: "删除预设「\(presetName)」？",
-                        message: "此操作不可撤销。如果这是最后一个预设，所属屏幕排列的记录也会删除。")
+        confirmDeletion(title: localization.format("dialog.deletePreset", table: "Shell", presetName),
+                        message: localization.text("dialog.deletePresetDetail", table: "Shell"))
     }
 
     public func confirmDeleteTopology(name: String, presetCount: Int) -> Bool {
-        confirmDeletion(title: "删除屏幕排列「\(name)」？",
-                        message: "将一并删除其中的 \(presetCount) 个预设。此操作不可撤销。")
+        confirmDeletion(title: localization.format("dialog.deleteArrangement", table: "Shell", name),
+                        message: localization.format("dialog.deleteArrangementDetail", table: "Shell", localization.number(Double(presetCount))))
     }
 
     private func confirmDeletion(title: String, message: String) -> Bool {
@@ -176,20 +187,18 @@ public final class AlertPresetManagerDialogs: PresetManagerDialogs {
         alert.messageText = title
         alert.informativeText = message
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "删除")
-        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: localization.text("dialog.delete", table: "Shell"))
+        alert.addButton(withTitle: localization.text("dialog.cancel", table: "Shell"))
         alert.buttons.first?.hasDestructiveAction = true
-        NSApp.activate(ignoringOtherApps: true)
-        return alert.runModal() == .alertFirstButtonReturn
+        return present(alert) == .alertFirstButtonReturn
     }
 
     public func showError(_ message: String) {
         let alert = NSAlert()
         alert.messageText = message
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "好")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        alert.addButton(withTitle: localization.text("dialog.ok", table: "Shell"))
+        _ = present(alert)
     }
 
     private func promptText(title: String, message: String, isWarning: Bool, value: String,
@@ -199,14 +208,13 @@ public final class AlertPresetManagerDialogs: PresetManagerDialogs {
         alert.informativeText = message
         alert.alertStyle = isWarning ? .warning : .informational
         alert.addButton(withTitle: confirm)
-        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: localization.text("dialog.cancel", table: "Shell"))
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
         field.stringValue = value
         field.placeholderString = placeholder
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        guard present(alert) == .alertFirstButtonReturn else { return nil }
         return field.stringValue
     }
 }

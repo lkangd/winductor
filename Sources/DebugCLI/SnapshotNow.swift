@@ -3,18 +3,14 @@ import Foundation
 import SnapshotEngine
 import SpaceAdapter
 
-// SnapshotNow.swift — 调试子命令 snapshot-now（票 12；display-presets 票 03 起一次性拍快照；display-presets 票 09 起拍完即保存为当前拓扑的预设）。
-// 拍一次快照 → PresetStore.addPreset（拓扑无预设时默认自动，spec §4.2）；打印耗时、拓扑键、快照摘要与预设。
-// --out 另把快照写成文件（供 VerifyCLI --snapshot 使用）。Space 经 SpaceAdapter 实读（与菜单保存同口径）。
-// 用法：swift run DebugCLI snapshot-now [--name <名称>] [--out <文件>]
-//   --name  预设名（缺省「MM-dd HH:mm」，与菜单保存输入框默认名同口径）
-//   --out   快照另写一份到文件（原子写）
-// 退出码：0 = 已保存；1 = 拍快照/保存失败（含镜像中）；2 = 用法错误或名称不可用（撞名/空名）。
+// Capture once and save a Preset under the captured Display Arrangement. --name selects its name; the
+// default uses the same regional date format as SavePresetFlow. --out atomically writes an additional
+// snapshot file for VerifyCLI. Exit codes: 0 saved; 1 capture/write failure; 2 invalid usage, duplicate
+// or empty name.
 
 enum SnapshotNow {
-    static let usage = "usage: swift run DebugCLI snapshot-now [--name <名称>] [--out <文件>]"
+    static var usage: String { DebugPresentation.usage("snapshot-now", arguments: " [--name <name>] [--out <file>]") }
 
-    // args 已由 main.swift 去除子命令名（票 13 注册表约定）
     static func run(_ args: [String]) -> Int32 {
         var name: String?
         var outPath: String?
@@ -32,13 +28,13 @@ enum SnapshotNow {
         let log = FileLogSink(directory: SnapshotStore.defaultLogDirectory, fileName: "debug-snapshot.log")
         let engine = SnapshotEngine(spaces: SpaceAdapter(log: log), log: log)
 
-        _ = CGWindowListEnumerator().sample()  // warmup：首次调用含窗口服务连接建立，不入计时
+        _ = CGWindowListEnumerator().sample()  // Warm up the window-server connection before timing capture.
         let t0 = DispatchTime.now()
         let capture: LayoutCapture
         do {
             capture = try engine.capture()
         } catch {
-            print("snapshot=<未产出> \(error)")
+            print("snapshot=<" + debugText("captureAbsent") + "> " + DebugPresentation.error(error))
             return 1
         }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1_000_000
@@ -52,11 +48,11 @@ enum SnapshotNow {
             let url = URL(fileURLWithPath: outPath)
             do {
                 try SnapshotStore.atomicWrite(try snapshot.encoded(), to: url)
-                // 自解析：与 VerifyCLI 同一 Snapshot.decode 路径
+                // Validate through the same decoder used by VerifyCLI.
                 _ = try Snapshot.decode(from: Data(contentsOf: url))
                 print("out=\(url.path) parse=ok")
             } catch {
-                print("out=FAIL \(error)")
+                print("out=FAIL " + DebugPresentation.error(error))
                 return 1
             }
         }
@@ -65,25 +61,25 @@ enum SnapshotNow {
         do {
             let preset = try store.addPreset(name: name ?? defaultName(), snapshot: snapshot,
                                              topology: capture.topology)
-            print("preset 已保存：「\(preset.name)」 id=\(preset.id) auto=\(preset.isAuto) "
-                + "topology=\(capture.topology.identity.key)")
+            print(DebugPresentation.presetSaved(name: preset.name, id: preset.id, isAuto: preset.isAuto,
+                                                topology: capture.topology.identity.key))
             return 0
-        } catch PresetStoreError.duplicateName(let taken) {
-            print("FAIL: 当前拓扑已有名为「\(taken)」的预设，换个 --name")
-            return 2
-        } catch PresetStoreError.emptyName {
-            print("FAIL: 预设名不能为空")
-            return 2
-        } catch PresetStoreError.mirrored {
-            print("FAIL: 镜像中，无拓扑，不能保存预设（spec §3.3）")
-            return 1
+        } catch let error as PresetStoreError {
+            print("FAIL: " + DebugPresentation.error(error))
+            switch error {
+            case .duplicateName:
+                print(debugText("changeName"))
+                return 2
+            case .emptyName: return 2
+            default: return 1
+            }
         } catch {
-            print("FAIL: 保存预设失败：\(error)")
+            print("FAIL: " + debugText("saveFailed", DebugPresentation.error(error)))
             return 1
         }
     }
 
-    /// 缺省预设名（与 MenubarKit SavePresetFlow 输入框默认名同一定义）
+    /// Use the same regional default-name formatter as the Save Preset dialog.
     private static func defaultName() -> String {
         PresetDateFormat.defaultName.formatter().string(from: Date())
     }

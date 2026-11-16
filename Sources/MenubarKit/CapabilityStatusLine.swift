@@ -1,12 +1,13 @@
+import Localization
 import RestoreEngine
 import SpaceAdapter
 
-// CapabilityStatusLine.swift — 能力状态行（票 19，spec §8.5「降级呈现 = 能力状态行 + 通知附注」）。
-// 数据源 = SpaceAdapter.probeLayers()（启动探测 + FORCE_DEGRADED + 运行时 no-op 同一口径）；
-// 文案：「能力状态：全部可用」或「能力状态：以下恢复层不可用：<层名逐层列出>（详见日志）」。
-// 层名与恢复通知附注共用 RestoreNoticeLayers 词汇（Space 归属／全屏状态／最小化窗口归位）。
+// Capability status presentation (ticket 19, spec §8.5), shared with restore notification degradation notes.
+// SpaceAdapter.probeLayers() combines startup probes, FORCE_DEGRADED, and runtime no-op detection.
+// Show either all capabilities available or an ordered list of unavailable restore capabilities with a log hint.
+// Layer names share RestoreNoticeLayers vocabulary with restore notifications.
 
-/// 单层能力状态（MenubarKit 内的接缝值类型；生产由 SpaceAdapterCapabilityProbe 填充，测试用假值）
+/// Value seam for one layer; production uses SpaceAdapterCapabilityProbe and tests inject values.
 public struct CapabilityLayerStatus: Equatable, Sendable {
     public let layerNumber: Int
     public let displayName: String
@@ -18,24 +19,24 @@ public struct CapabilityLayerStatus: Equatable, Sendable {
         self.available = available
     }
 
-    /// 层号 → 层名（§8.5 词汇，与 RestoreNoticeLayers 通知附注同源）
-    public static func name(forLayerNumber layerNumber: Int) -> String {
-        RestoreNoticeLayers.name(forDegradeLayer: layerNumber)
+    /// Map a layer number to the shared restore-notification name (spec §8.5).
+    public static func name(forLayerNumber layerNumber: Int, localization: Localization = L10n.current) -> String {
+        RestoreNoticeLayers.name(forDegradeLayer: layerNumber, localization: localization)
     }
 }
 
 public enum CapabilityStatusLine {
-    /// 能力状态行标题（spec §8.5 逐字措辞；不可用层按传入顺序逐层列出、顿号连接）
-    public static func title(for layers: [CapabilityLayerStatus]) -> String {
+    /// List unavailable layers in input order using the localized list separator.
+    public static func title(for layers: [CapabilityLayerStatus], localization: Localization = L10n.current) -> String {
         let unavailable = layers.filter { !$0.available }
-        guard !unavailable.isEmpty else { return "能力状态：全部可用" }
-        let names = unavailable.map(\.displayName).joined(separator: "、")
-        return "能力状态：以下恢复层不可用：\(names)（详见日志）"
+        guard !unavailable.isEmpty else { return localization.text("capability.ready", table: "Shell") }
+        let names = unavailable.map { (2...4).contains($0.layerNumber) ? CapabilityLayerStatus.name(forLayerNumber: $0.layerNumber, localization: localization) : $0.displayName }.joined(separator: localization.text("list.separator", table: "Shell"))
+        return localization.format("capability.unavailable", table: "Shell", names)
     }
 }
 
-/// 生产探针：包装票 13 SpaceAdapter 的启动探测（app 入口 target 不能 import SpaceAdapter，
-/// 经 MenubarKit（RestoreEngine 传递依赖）在此适配为 CapabilityLayerStatus）
+/// Adapt SpaceAdapter's startup probe into MenubarKit's capability values.
+/// The app entry point accesses the adapter through MenubarKit's transitive RestoreEngine dependency.
 public struct SpaceAdapterCapabilityProbe {
     private let adapter: SpaceAdapter
 
@@ -43,7 +44,7 @@ public struct SpaceAdapterCapabilityProbe {
         self.adapter = adapter
     }
 
-    /// 全部层探测结果（菜单能力状态行数据源）
+    /// All probed layers, used by the menu capability line.
     public func probe() -> [CapabilityLayerStatus] {
         adapter.probeLayers().map { probe in
             CapabilityLayerStatus(

@@ -1,10 +1,10 @@
 import XCTest
 @testable import MenubarKit
 
-// 票 18：权限观察者状态机测试（spec §4.6/§8.3）。
-// 接缝：PermissionMonitor.checkNow()（公开检测入口，检测函数可注入）。
-// 独立事实来源：spec §4.6 —— 两项（辅助功能、屏幕与系统录音）齐备才算就绪；
-// 缺项引导顺序「辅助功能 → 屏幕与系统录音」；状态变化对外发回调（§8.3 每 2s 自动检测推进）。
+// Permission monitor state machine (ticket 18, spec §4.6/§8.3).
+// Seam: checkNow with injectable probes.
+// Ready requires both Accessibility and Screen Recording (spec §4.6).
+// Missing items retain guide order; callbacks report state changes on the 2s polling path (spec §8.3).
 final class PermissionMonitorTests: XCTestCase {
     private var accessibilityGranted = false
     private var screenCaptureGranted = false
@@ -21,7 +21,7 @@ final class PermissionMonitorTests: XCTestCase {
         return monitor
     }
 
-    /// 两项全缺 = 未就绪；缺失项按引导顺序（辅助功能 → 屏幕录音）
+    /// Both missing means Not Ready, with Accessibility before Screen Recording.
     func testBothMissingIsNotReadyWithMissingInGuideOrder() {
         accessibilityGranted = false
         screenCaptureGranted = false
@@ -30,7 +30,7 @@ final class PermissionMonitorTests: XCTestCase {
         XCTAssertEqual(status.missing, [.accessibility, .screenCapture])
     }
 
-    /// 只缺辅助功能：缺失列表只含辅助功能（顺序事实来源：spec §4.6「顺序辅助功能 → 屏幕与系统录音」）
+    /// Only missing Accessibility appears in the missing list.
     func testAccessibilityMissingAlone() {
         accessibilityGranted = false
         screenCaptureGranted = true
@@ -39,7 +39,7 @@ final class PermissionMonitorTests: XCTestCase {
         XCTAssertEqual(status.missing, [.accessibility])
     }
 
-    /// 屏幕录制「实际已授权」= 预检通过且无重确认信号（§8.4）；通用页状态点与授权窗逐项同用这一口径
+    /// Effective capture permission requires preflight success without reconfirmation, shared by General and guide rows.
     func testScreenCaptureEffectivelyGrantedExcludesReconfirm() {
         func status(_ granted: Bool, reconfirm: Bool) -> PermissionMonitor.Status {
             PermissionMonitor.Status(accessibilityGranted: true, screenCaptureGranted: granted,
@@ -50,7 +50,7 @@ final class PermissionMonitorTests: XCTestCase {
         XCTAssertFalse(status(false, reconfirm: false).screenCaptureEffectivelyGranted)
     }
 
-    /// 只缺屏幕录制：缺失列表只含屏幕录制
+    /// Only missing Screen Recording appears in the missing list.
     func testScreenCaptureMissingAlone() {
         accessibilityGranted = true
         screenCaptureGranted = false
@@ -59,14 +59,14 @@ final class PermissionMonitorTests: XCTestCase {
         XCTAssertEqual(status.missing, [.screenCapture])
     }
 
-    /// 两项齐备 = ready；从未就绪到齐备对外发一次变化回调（§8.3「检测推进」）
+    /// Granting both transitions to ready and emits one change callback.
     func testBothGrantedBecomesReadyAndFiresChangeCallback() {
         accessibilityGranted = false
         screenCaptureGranted = false
         let monitor = makeMonitor()
         let initial = monitor.checkNow()
         XCTAssertFalse(initial.isReady)
-        XCTAssertEqual(statusChanges.count, 1, "首次检测即建立基线状态，也应通知一次")
+        XCTAssertEqual(statusChanges.count, 1, "The first probe must notify once to establish the baseline")
 
         accessibilityGranted = true
         screenCaptureGranted = true
@@ -77,7 +77,7 @@ final class PermissionMonitorTests: XCTestCase {
         XCTAssertEqual(monitor.status, ready)
     }
 
-    /// 追加观察者（主窗口通用页，ui-refactor 票 03）：与 onStatusChange 同时机收到同一现状，不替换门控接线
+    /// Additional General observers receive the same state without replacing the readiness gate callback.
     func testAddedStatusObserverFiresAlongsideCallback() {
         var observed: [PermissionMonitor.Status] = []
         let monitor = makeMonitor()
@@ -93,7 +93,7 @@ final class PermissionMonitorTests: XCTestCase {
         XCTAssertEqual(observed.map(\.isReady), [false, true])
     }
 
-    /// 状态无变化不重复回调（每 2s 轮询的幂等性）
+    /// Unchanged status does not repeat callbacks, preserving polling idempotence.
     func testUnchangedStatusDoesNotFireCallbackAgain() {
         accessibilityGranted = true
         screenCaptureGranted = true
@@ -103,9 +103,9 @@ final class PermissionMonitorTests: XCTestCase {
         XCTAssertEqual(statusChanges.count, 1)
     }
 
-    // MARK: §8.4 屏幕录制定期重确认（前后对比：之前可读 → 现在有窗口但标题全空）
+    // MARK: Screen Recording reconfirmation compares previously readable titles with current empty titles (spec §8.4).
 
-    /// 就绪运行中标题全空 → 降回未就绪 + 重确认信号 + 一次回调（§8.4 自动降级）
+    /// Runtime title loss produces Not Ready, reconfirmation, and one callback.
     func testRuntimeTitleLossDemotesToReconfirmNotReady() {
         accessibilityGranted = true
         screenCaptureGranted = true
@@ -122,7 +122,7 @@ final class PermissionMonitorTests: XCTestCase {
         XCTAssertEqual(statusChanges, [status])
     }
 
-    /// 首样本就全空不判降级（无「之前可读」基线；首启未就绪由预检探针说话）
+    /// An empty first sample has no readable baseline; initial readiness comes from permission probes.
     func testFirstSampleAllEmptyDoesNotLapse() {
         accessibilityGranted = true
         screenCaptureGranted = true
@@ -132,7 +132,7 @@ final class PermissionMonitorTests: XCTestCase {
         XCTAssertFalse(status.screenCaptureNeedsReconfirm)
     }
 
-    /// 标题重新可读且预检通过 → 重确认解除、恢复就绪
+    /// Readable titles plus successful preflight clear reconfirmation and restore readiness.
     func testReconfirmClearsWhenTitlesReadableAndPreflightTrue() {
         accessibilityGranted = true
         screenCaptureGranted = true
@@ -148,7 +148,7 @@ final class PermissionMonitorTests: XCTestCase {
         XCTAssertFalse(status.screenCaptureNeedsReconfirm)
     }
 
-    /// TCC 收回后标题持续不可读：预检变 false 也不抹掉重确认信号（保持 §8.4 未就绪）
+    /// Preflight failure after TCC revocation must not clear an existing reconfirmation signal.
     func testStaysReconfirmWhileTitlesUnreadableEvenIfPreflightFlipsFalse() {
         accessibilityGranted = true
         screenCaptureGranted = true

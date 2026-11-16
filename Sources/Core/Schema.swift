@@ -1,20 +1,20 @@
 import Foundation
 
-// Schema.swift — 快照 schema v1（spec §7.3 逐字段）。票 11 拥有本文件。
-// 命名约定：SnapshotSpace 是落盘持久化形态，与 Seams.SpaceEntry（票 12/13 运行时接缝）
-// 刻意区分两个名字，避免「同一概念两种拼写」反向发生——持久化与运行时不混用。
-// 字段口径（后续票 12/14 落盘/恢复沿用，勿擅改）：
-//   - 全屏应用由 kind=fullscreen 的 Space 携带 fullscreenAppBundleID，不进 windows（spec §7.3）
-//   - minimized 窗口照常记 spaceIndex（L4 恢复要用）；不存应用隐藏状态
-//   - Space 按 index 引用（SLS Space ID 重启即变，不落盘）
-//   - x/y/w/h 为所属屏 CGDisplayBounds 归一比例坐标（spec §7.2）
+// Schema.swift — snapshot schema v1 (fields from spec §7.3). Owned by ticket 11.
+// Naming: SnapshotSpace is the persisted representation, deliberately distinct from Seams.SpaceEntry (runtime seam, tickets 12/13)
+// to avoid conflating persistence with runtime representations under one concept's name.
+// Field rules (used by later tickets 12/14 for persistence/restore; do not change without coordination):
+//   - Fullscreen apps are carried by kind=fullscreen Spaces in fullscreenAppBundleID, not windows (spec §7.3).
+//   - Minimized windows still record spaceIndex (needed for L4 restore); app hidden state is not persisted.
+//   - Refer to Spaces by index (SLS Space IDs change on restart and are not persisted).
+//   - x/y/w/h are proportions normalized to the owning display's CGDisplayBounds (spec §7.2).
 
 public let snapshotSchemaVersion = 1
 
 public enum SnapshotSchemaError: Error, Equatable {
-    /// 未知更高 version：拒用 + 日志，不写迁移（spec §7.3）
+    /// Unknown higher version: reject and log, without migration (spec §7.3).
     case unsupportedVersion(found: Int, supported: Int)
-    /// version < 1：schema 里不存在的版本，同样拒用
+    /// version < 1: nonexistent schema version; also reject.
     case invalidVersion(found: Int)
 }
 
@@ -46,7 +46,7 @@ public struct TopologyDisplay: Codable, Equatable, Sendable {
     }
 }
 
-/// 显示器 frame（spec §7.3 示例字段 x/y/w/h；绝对点坐标）
+/// Display frame (spec §7.3 example fields x/y/w/h; absolute point coordinates).
 public struct SnapshotDisplayFrame: Codable, Equatable, Sendable {
     public var x: Double, y: Double, w: Double, h: Double
     public init(x: Double, y: Double, w: Double, h: Double) {
@@ -65,7 +65,7 @@ public struct SnapshotSpace: Codable, Equatable, Sendable {
     }
 }
 
-/// Space 类型（spec §7.3：user | fullscreen）
+/// Space kind (spec §7.3: user | fullscreen).
 public enum SnapshotSpaceKind: String, Codable, Equatable, Sendable {
     case user
     case fullscreen
@@ -89,8 +89,8 @@ public struct SnapshotWindow: Codable, Equatable, Sendable {
 }
 
 extension Snapshot {
-    /// 解码 + 版本守卫：先窥视 version，未知更高版本拒用不迁移（spec §7.3）。
-    /// 缺 version / 字段损坏抛 DecodingError，由调用方按「解析失败」处理（存储层隔离）。
+    /// Decode with version guard: inspect version first; reject unknown higher versions without migration (spec §7.3).
+    /// Missing version / damaged fields throw DecodingError; callers treat this as parse failure (storage quarantines the file).
     public static func decode(from data: Data) throws -> Snapshot {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -104,7 +104,7 @@ extension Snapshot {
         return try decoder.decode(Snapshot.self, from: data)
     }
 
-    /// 编码（schema 对外唯一编码口径：ISO8601 时间戳、pretty + 稳定键序，diff 友好）
+    /// Encode (the schema's single external encoding format: ISO8601 timestamps, pretty printing, stable key order for readable diffs).
     public func encoded() throws -> Data {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

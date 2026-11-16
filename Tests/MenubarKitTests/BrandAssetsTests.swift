@@ -2,11 +2,11 @@ import AppKit
 import XCTest
 @testable import MenubarKit
 
-// UI 重构票 01：品牌资源入口（ui-refactor spec §3）；票 08：应用图标改由透明底主体派生。
-// 接缝：BrandAssets 的公开加载入口——菜单栏三态倍率图、透明底主体、界面用白底圆角图标。
-// 独立事实来源：素材本体（菜单栏三态 21×22 / 42×44px RGBA；AppIconSubject.png 841×696 RGBA，已裁到 alpha 外接框），测试自带期望数值。
-// 资源位置两路：swift test / swift run（非 .app）读仓库 Resources/Brand；.app 内只读 Contents/Resources，
-// 不回落源码树（打包漏拷须暴露为加载失败）——用临时伪 .app 覆盖后一路。
+// Brand resource entry points (ui-refactor 01, spec §3); transparent subject supplies UI app icons from 08 onward.
+// Seams: loading three menu frame/scale pairs, transparent subject, and rounded white UI icon.
+// Expected dimensions come from the assets: 21×22 / 42×44 RGBA menu frames and 841×696 alpha-cropped subject.
+// Non-app execution reads Resources/Brand; packaged apps read only Contents/Resources.
+// A temporary app fixture verifies missing packaged resources fail instead of falling back to the checkout.
 final class BrandAssetsTests: XCTestCase {
     func testMenuBarFinalRepresentationsLoadAtBothScalesWithAlpha() throws {
         for art in BrandAssets.MenuBarArt.allCases {
@@ -23,10 +23,10 @@ final class BrandAssetsTests: XCTestCase {
         XCTAssertNotEqual(idle.representation(using: .png, properties: [:]), restoring.representation(using: .png, properties: [:]))
     }
 
-    // MARK: 应用图标
+    // MARK: App icon
 
-    /// 透明底主体：841×696 带 alpha，逻辑尺寸 = 像素尺寸；外接框外的白底已去除（四角透明），
-    /// 主体内部的白色元素保留不透明（领结、窗口圆点、脸）
+    /// Transparent 841×696 subject has pixel-equal logical size; outer white background is removed with transparent corners.
+    /// Internal white details remain opaque, including bow tie, window dots, and face.
     func testAppIconSubjectIsTransparentWithInteriorWhitesKept() throws {
         let image = try XCTUnwrap(BrandAssets.appIconSubject())
         XCTAssertEqual(image.size, NSSize(width: 841, height: 696))
@@ -34,35 +34,35 @@ final class BrandAssetsTests: XCTestCase {
         XCTAssertTrue(rep.hasAlpha)
         let last = (x: rep.pixelsWide - 1, y: rep.pixelsHigh - 1)
         for (x, y) in [(0, 0), (last.x, 0), (0, last.y), (last.x, last.y), (590, 40)] {
-            XCTAssertEqual(alpha(rep, x, y), 0, accuracy: 0.01, "(\(x),\(y)) 应是去掉的白底")
+            XCTAssertEqual(alpha(rep, x, y), 0, accuracy: 0.01, "(\(x),\(y)) must be removed background")
         }
-        for (x, y, what) in [(410, 600, "领结"), (65, 305, "绿窗圆点"), (400, 500, "脸")] {
+        for (x, y, what) in [(410, 600, "bow tie"), (65, 305, "green window dot"), (400, 500, "face")] {
             let color = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
-            XCTAssertEqual(color.alphaComponent, 1, accuracy: 0.01, "\(what)应不透明")
-            XCTAssertGreaterThan(color.brightnessComponent, 0.9, "\(what)应保留白色")
+            XCTAssertEqual(color.alphaComponent, 1, accuracy: 0.01, "\(what) must be opaque")
+            XCTAssertGreaterThan(color.brightnessComponent, 0.9, "\(what) must remain white")
         }
     }
 
-    /// 已裁到 alpha 外接框：四条边上都有不透明度 > 0 的像素（没有多余透明留白）
+    /// Alpha crop has nonzero pixels on every edge, with no extra transparent padding.
     func testAppIconSubjectIsTrimmedToAlphaBounds() throws {
         let rep = try XCTUnwrap(BrandAssets.appIconSubject()?.representations.first as? NSBitmapImageRep)
         let w = rep.pixelsWide, h = rep.pixelsHigh
         let edges: [(String, [(Int, Int)])] = [
-            ("上", (0 ..< w).map { ($0, 0) }), ("下", (0 ..< w).map { ($0, h - 1) }),
-            ("左", (0 ..< h).map { (0, $0) }), ("右", (0 ..< h).map { (w - 1, $0) }),
+            ("top", (0 ..< w).map { ($0, 0) }), ("bottom", (0 ..< w).map { ($0, h - 1) }),
+            ("left", (0 ..< h).map { (0, $0) }), ("right", (0 ..< h).map { (w - 1, $0) }),
         ]
         for (name, points) in edges {
-            XCTAssertTrue(points.contains { alpha(rep, $0.0, $0.1) > 0 }, "\(name)边全透明 = 未裁切")
+            XCTAssertTrue(points.contains { alpha(rep, $0.0, $0.1) > 0 }, "The \(name) edge is entirely transparent; the image is not cropped")
         }
     }
 
-    /// 同一资源目录只解码一次（缓存）
+    /// Decode once for each resource directory.
     func testAppIconSubjectIsCached() throws {
         let first = try XCTUnwrap(BrandAssets.appIconSubject())
         XCTAssertTrue(first === BrandAssets.appIconSubject())
     }
 
-    /// 按边长取图：关于页 36pt、授权窗 64pt（spec §3）——尺寸正好等于请求边长
+    /// Requested logical side length is honored for About and permission icons (spec §3).
     func testAppIconHasRequestedSide() throws {
         for side: CGFloat in [36, 64] {
             let image = try XCTUnwrap(BrandAssets.appIcon(side: side))
@@ -70,7 +70,7 @@ final class BrandAssetsTests: XCTestCase {
         }
     }
 
-    /// 裁圆角（半径 = 边长 × 0.225）、不描边：四角透明；中心与四边中点不透明且是白底（无深色描边、无内缩）
+    /// Continuous corners at side × 0.225 leave corners transparent; white center and edge midpoints have no outline or inset.
     func testAppIconIsClippedToRoundedCornersWithoutStroke() throws {
         let image = try XCTUnwrap(BrandAssets.appIcon(side: 36))
         let rep = render(image, scale: 2)
@@ -78,19 +78,19 @@ final class BrandAssetsTests: XCTestCase {
         XCTAssertEqual(rep.pixelsWide, 72)
 
         for (x, y) in [(1, 1), (last - 1, 1), (1, last - 1), (last - 1, last - 1)] {
-            XCTAssertEqual(alpha(rep, x, y), 0, accuracy: 0.01, "角 (\(x),\(y)) 应透明")
+            XCTAssertEqual(alpha(rep, x, y), 0, accuracy: 0.01, "Corner (\(x),\(y)) must be transparent")
         }
-        XCTAssertEqual(alpha(rep, 36, 36), 1, accuracy: 0.01, "中心应不透明")
+        XCTAssertEqual(alpha(rep, 36, 36), 1, accuracy: 0.01, "The center must be opaque")
         for (x, y) in [(36, 0), (36, last), (0, 36), (last, 36)] {
             let color = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
-            XCTAssertGreaterThan(color.alphaComponent, 0.9, "边中点 (\(x),\(y)) 应贴边不透明")
-            XCTAssertGreaterThan(color.brightnessComponent, 0.85, "边中点 (\(x),\(y)) 应是白底而非描边")
+            XCTAssertGreaterThan(color.alphaComponent, 0.9, "Edge midpoint (\(x),\(y)) must be opaque to the edge")
+            XCTAssertGreaterThan(color.brightnessComponent, 0.85, "Edge midpoint (\(x),\(y)) must be white background rather than an outline")
         }
     }
 
-    // MARK: .app 内的资源位置
+    // MARK: Packaged app resource locations
 
-    /// .app 内：从 Contents/Resources 读三态倍率 PNG 与 AppIconSubject.png（make-app.sh 的产物布局）
+    /// Load scale-specific menu PNGs and AppIconSubject.png from Contents/Resources, matching make-app.sh.
     func testInsideAppBundleLoadsFromContentsResources() throws {
         let app = try makeFakeApp(populated: true)
         let bundle = try XCTUnwrap(Bundle(url: app))
@@ -107,7 +107,7 @@ final class BrandAssetsTests: XCTestCase {
         XCTAssertEqual(icon.size, NSSize(width: 64, height: 64))
     }
 
-    /// .app 内缺资源 → 加载失败，不回落仓库源码树（否则开发机上会掩盖打包漏拷）
+    /// Missing packaged resources must fail without falling back to the source tree and hiding packaging omissions.
     func testInsideAppBundleDoesNotFallBackToSourceTree() throws {
         let app = try makeFakeApp(populated: false)
         let bundle = try XCTUnwrap(Bundle(url: app))
@@ -121,11 +121,11 @@ final class BrandAssetsTests: XCTestCase {
         XCTAssertNil(BrandAssets.appIcon(side: 36, bundle: bundle))
     }
 
-    /// 打包门禁：现代图标仍走 Composer；传统通知消费者有完整档位的独立 icns。
+    /// Packaging gate: modern icons use Composer; legacy notification consumers have a complete separate icns.
     /// WINDUCTOR_APP_BUNDLE_PATH=<app> swift test --filter testPackagedAppHasCompleteLegacyIcon
     func testPackagedAppHasCompleteLegacyIcon() throws {
         guard let path = ProcessInfo.processInfo.environment["WINDUCTOR_APP_BUNDLE_PATH"] else {
-            throw XCTSkip("未指定待验收 app")
+            throw XCTSkip("No app supplied for acceptance verification")
         }
         let bundle = try XCTUnwrap(Bundle(path: path))
         XCTAssertEqual(bundle.object(forInfoDictionaryKey: "CFBundleIconName") as? String, "AppIcon")
@@ -145,7 +145,7 @@ final class BrandAssetsTests: XCTestCase {
                 return color.alphaComponent > 0.9 && color.saturationComponent > 0.25
             }.count
         }
-        XCTAssertGreaterThan(colorful, 200, "必须含彩色品牌主体，不能是空白或通用网格占位图")
+        XCTAssertGreaterThan(colorful, 200, "Must contain the colorful brand subject, not an empty or generic grid image")
     }
 
     func testMissingRetinaFrameFailsRatherThanFallingBackToSourceTree() throws {
@@ -156,7 +156,7 @@ final class BrandAssetsTests: XCTestCase {
 
     func testPackagedAppContainsAllFinalMenuBarResources() throws {
         guard let path = ProcessInfo.processInfo.environment["WINDUCTOR_APP_BUNDLE_PATH"] else {
-            throw XCTSkip("未指定待验收 app")
+            throw XCTSkip("No app supplied for acceptance verification")
         }
         let bundle = try XCTUnwrap(Bundle(path: path))
         XCTAssertNotNil(MenuBarIconImages.make(bundle: bundle))
@@ -170,7 +170,7 @@ final class BrandAssetsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: bundle.resourceURL!.appendingPathComponent("MenuBarIdle_128px.png").path))
     }
 
-    // MARK: - 辅助
+    // MARK: - Helpers
 
     private func render(_ image: NSImage, scale: CGFloat) -> NSBitmapImageRep {
         let pixels = Int(image.size.width * scale)
@@ -189,7 +189,7 @@ final class BrandAssetsTests: XCTestCase {
         rep.colorAt(x: x, y: y)?.alphaComponent ?? -1
     }
 
-    /// 临时伪 .app：populated 时按 make-app.sh 布局放三态倍率 PNG 与透明底主体
+    /// Temporary app fixture optionally populated with make-app.sh's menu frames and transparent subject.
     private func makeFakeApp(populated: Bool) throws -> URL {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("BrandAssetsTests-\(UUID().uuidString)")

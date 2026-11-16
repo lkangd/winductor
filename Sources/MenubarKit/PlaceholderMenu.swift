@@ -1,17 +1,18 @@
+import Localization
 import AppKit
 
-// 未就绪菜单沿用完整菜单结构；只有设置与退出可用，不接保存/恢复回调。
+// The Not Ready menu retains the full structure; only Settings and Quit are actionable.
 
 public enum PlaceholderMenu {
-    /// 状态项菜单不显示标题，仅作标识
+    /// Status-menu title is an identifier and is not displayed.
     static let title = "Winductor"
 
-    /// 构建 §6.1 骨架的占位菜单
-    public static func build(onOpenSettings: (() -> Void)? = nil) -> NSMenu {
+    /// Build the safe placeholder menu from the spec §6.1 structure.
+    public static func build(onOpenSettings: (() -> Void)? = nil, localization: Localization = L10n.current) -> NSMenu {
         WiredMenuBuilder.build(WiredMenuContent(
-            statusLineTitle: "状态行（占位）", canSavePreset: false, restorePresets: [], canUndo: false,
-            capabilityTitle: "能力状态（占位）",
+            statusLineTitle: localization.text("menu.notReady", table: "Shell"), canSavePreset: false, restorePresets: [], canUndo: false,
+            capabilityTitle: localization.text("menu.permissionsRequired", table: "Shell"),
             onSavePreset: nil, onRestorePreset: nil, onUndo: {}, onManagePresets: nil,
-            onOpenSettings: onOpenSettings))
+            onOpenSettings: onOpenSettings), localization: localization)
     }
 }

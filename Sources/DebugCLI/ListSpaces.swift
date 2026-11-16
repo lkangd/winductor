@@ -2,11 +2,12 @@ import Core
 import Foundation
 import SpaceAdapter
 
-// ListSpaces — 只读枚举每屏 Space（spec §5.1；票 13 验收第 1 项）。
-// 输出：每屏稳定 UUID + Space 列表（每屏 1 起 index、kind 0=用户桌面 / 4=全屏）+ 当前 Space。
+// Read-only per-display Space listing. Display indices follow first occurrence in
+// SLSCopyManagedDisplaySpaces; Space indices start at one. Stable fields include UUID, id64, kind and
+// CURRENT.
 
 enum ListSpaces {
-    static let usage = "usage: swift run DebugCLI list-spaces"
+    static var usage: String { DebugPresentation.usage("list-spaces", arguments: "") }
 
     static func run(_ args: [String]) -> Int32 {
         guard args.isEmpty else { print(usage); return 2 }
@@ -14,7 +15,6 @@ enum ListSpaces {
         do {
             let spaces = try adapter.managedSpaces()
             let current = try adapter.currentSpaceIDs()
-            // 按首次出现顺序分组，保持 SLSCopyManagedDisplaySpaces 的显示器次序（dispIdx 引用它）
             var order: [String] = []
             var byDisplay: [String: [SpaceEntry]] = [:]
             for entry in spaces {
@@ -28,14 +28,14 @@ enum ListSpaces {
                 let cur = current[uuid].map(String.init) ?? "?"
                 print("display #\(dispIdx) uuid=\(uuid) current=\(cur)")
                 for entry in byDisplay[uuid] ?? [] {
-                    let kindName = SpaceKind.kindName(entry.kind)
+                    let kindDescription = DebugPresentation.spaceKind(entry.kind)
                     let marker = current[uuid] == entry.spaceID ? "  <== CURRENT" : ""
-                    print("  space #\(entry.index) id64=\(entry.spaceID) kind=\(entry.kind)(\(kindName))\(marker)")
+                    print("  space #\(entry.index) id64=\(entry.spaceID) kind=\(kindDescription)\(marker)")
                 }
             }
             return 0
         } catch {
-            print("FAIL list-spaces: \(error)")
+            print("FAIL list-spaces: " + DebugPresentation.error(error))
             return 1
         }
     }
