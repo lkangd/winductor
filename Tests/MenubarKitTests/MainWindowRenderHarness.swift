@@ -3,6 +3,7 @@ import Core
 import SnapshotEngine
 import SwiftUI
 import XCTest
+import Vision
 @testable import MenubarKit
 
 // MainWindowRenderHarness — 统一主窗口的离屏渲染（人工与原型 PNG 对照用，ui-refactor 票 03）。
@@ -90,6 +91,442 @@ final class MainWindowRenderHarness: XCTestCase {
         // 非当前拓扑「家里」（详情默认展开）
         model.select(.topology(fixture.homeKey))
         try render("other")
+    }
+
+    func testClosingWindowDiscardsAllPresetDraftsBeforeReopening() throws {
+        let fixture = try makeTopologyFixture()
+        let model = fixture.model.presets
+        let demoID = try XCTUnwrap(model.state.selected?.rows.first { $0.name == "演示" }?.id)
+        let controller = MainWindowController(model: fixture.model, settleDelay: 2, setDockVisible: { _ in }) { window in
+            window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+            window.orderFront(nil)
+        }
+        controller.show()
+        let window = try XCTUnwrap(controller.window)
+        defer { window.close() }
+        let originals = [fixture.workID, demoID].compactMap { model.detail(presetID: $0) }
+        XCTAssertEqual(originals.count, 2)
+        for (id, bundleID) in [(fixture.workID, "com.apple.dt.Xcode"), (demoID, "com.apple.finder")] {
+            let item = PresetAppDrag(sessionID: model.dragSessionID,
+                topologyKey: try XCTUnwrap(model.state.selectedKey), presetID: id,
+                displayUUID: "DELL-1", spaceIndex: 1, bundleID: bundleID)
+            XCTAssertTrue(model.moveApp(item, toDisplay: "DELL-1", spaceIndex: 2, presetID: id))
+        }
+        // 切页和刷新不是关闭：不能提前丢弃草稿。
+        controller.showGeneral()
+        controller.reloadIfVisible()
+        for id in [fixture.workID, demoID] { XCTAssertTrue(model.hasChanges(presetID: id)) }
+        window.performClose(nil)
+        for id in [fixture.workID, demoID] { XCTAssertFalse(model.hasChanges(presetID: id)) }
+        controller.showCurrentTopology()
+        XCTAssertTrue(controller.window === window)
+        XCTAssertEqual([fixture.workID, demoID].compactMap { model.detail(presetID: $0) }, originals)
+        for id in [fixture.workID, demoID] { XCTAssertFalse(model.hasChanges(presetID: id)) }
+    }
+
+    func testProductionWindowDragUsesSameSessionAtSourceAndDestination() throws {
+        let fixture = try makeTopologyFixture()
+        let model = fixture.model.presets
+        for row in model.state.selected?.rows ?? [] where row.id != fixture.workID {
+            if model.state.isDetailExpanded(presetID: row.id) { model.toggleExpanded(presetID: row.id) }
+        }
+        let host = NSHostingView(rootView: MainWindowView(model: fixture.model))
+        let window = KeyWindow(contentRect: NSRect(x: -3000, y: -3000, width: 1000, height: 900),
+                               styleMask: MainWindowController.styleMask, backing: .buffered, defer: false)
+        let lights = MainWindowController.install(host, in: window)
+        window.orderFront(nil)
+        defer { window.orderOut(nil); withExtendedLifetime(lights) {} }
+        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.4)) }
+        settle()
+        for targetIndex in [2, 1, 2, 1] {
+            let sources = descendants(host).compactMap { $0 as? PresetAppDragSource.DragSourceView }
+                .filter { $0.item?.bundleID == "com.apple.dt.Xcode" && $0.item?.presetID == fixture.workID }
+            XCTAssertEqual(sources.count, 1, "只读副本不能创建拖动源")
+            let source = try XCTUnwrap(sources.first)
+            let item = try XCTUnwrap(source.item)
+            source.onBegin?()
+            settle()
+            let targets = descendants(host).compactMap { $0 as? PresetDisplayDropTarget.DropTargetView }
+                .filter { $0.regions.first?.target.displayUUID == "DELL-1" }
+            XCTAssertEqual(targets.count, 1, "模糊背景的只读副本不能注册原生落点")
+            let target = try XCTUnwrap(targets.first)
+            XCTAssertEqual(target.session?.item, item, "实际窗口的接收端不能持有空的旧会话")
+            let region = try XCTUnwrap(target.regions.first { $0.target.spaceIndex == targetIndex })
+            let info = TestDraggingInfo(window: window, source: source,
+                location: target.convert(NSPoint(x: target.bounds.midX, y: region.frame.midY), to: nil),
+                payload: try JSONEncoder().encode(item))
+            XCTAssertEqual(target.draggingEntered(info), .move)
+            XCTAssertTrue(target.performDragOperation(info))
+            source.onEnd?()
+            settle()
+            let display = try XCTUnwrap(model.detail(presetID: fixture.workID)?.displays.first { $0.uuid == "DELL-1" })
+            XCTAssertEqual(display.spaces.filter { $0.apps.contains { $0.bundleID == "com.apple.dt.Xcode" } }.map(\.index),
+                           [targetIndex])
+        }
+        XCTAssertFalse(model.hasChanges(presetID: fixture.workID), "回到原布局后清除草稿")
+    }
+
+    func testPresetDropThroughNativeDestination() throws {
+        let fixture = try makeTopologyFixture()
+        let model = fixture.model.presets
+        let session = PresetDragSession()
+        let host = NSHostingView(rootView: DragInteractionPreview(model: model, presetID: fixture.workID, session: session))
+        let window = KeyWindow(contentRect: NSRect(x: -3000, y: -3000, width: 960, height: 440),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        window.layoutIfNeeded()
+        let rows = descendants(host).compactMap { $0 as? PresetAppDragSource.DragSourceView }
+        let source = try XCTUnwrap(rows.first { $0.item?.bundleID == "com.apple.dt.Xcode" })
+        let target = try XCTUnwrap(rows.first { $0.item?.bundleID == "com.tinyspeck.slackmacgap" })
+        let safari = try XCTUnwrap(rows.first { $0.item?.bundleID == "com.apple.Safari" })
+        let safariBefore = safari.convert(.zero, to: nil).y
+        let sourcePoint = source.convert(NSPoint(x: 20, y: source.bounds.midY), to: host.superview)
+        XCTAssertTrue(host.hitTest(sourcePoint) === source, "空闲时落点覆盖层必须允许抓取应用")
+        source.onBegin?()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertGreaterThan(safari.convert(.zero, to: nil).y - safariBefore, 18,
+                             "抓起后源桌面的其他应用必须上移填补空位")
+        let targetBefore = target.convert(.zero, to: nil).y
+        let info = TestDraggingInfo(window: window, source: source,
+                                    location: target.convert(NSPoint(x: 20, y: target.bounds.midY), to: nil),
+                                    payload: try JSONEncoder().encode(XCTUnwrap(source.item)))
+        var candidate: NSView? = host.hitTest(host.superview!.convert(info.draggingLocation, from: nil))
+        while let view = candidate, view.registeredDraggedTypes.isEmpty {
+            candidate = view.superview
+        }
+        let destination = try XCTUnwrap(candidate, "目标桌面必须注册原生拖放接收")
+        let operation = destination.draggingEntered(info)
+        XCTAssertEqual(operation, .move)
+        _ = destination.draggingUpdated(info)
+        XCTAssertEqual(session.target, .init(displayUUID: "DELL-1", spaceIndex: 2), "悬停必须进入目标桌面")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertGreaterThan(targetBefore - target.convert(.zero, to: nil).y, 18,
+                             "占位必须挤开目标桌面的现有应用")
+        XCTAssertFalse(model.hasChanges(presetID: fixture.workID), "预览期间不能写入草稿")
+        let previewPosition = target.convert(.zero, to: nil).y
+        XCTAssertTrue(destination.prepareForDragOperation(info))
+        XCTAssertTrue(destination.performDragOperation(info), "松手必须接受移动")
+        XCTAssertTrue(model.hasChanges(presetID: fixture.workID), "松手后必须生成草稿")
+        let display = try XCTUnwrap(model.detail(presetID: fixture.workID)?.displays.first { $0.uuid == "DELL-1" })
+        XCTAssertFalse(display.spaces[0].apps.contains { $0.bundleID == "com.apple.dt.Xcode" })
+        XCTAssertTrue(display.spaces[1].apps.contains { $0.bundleID == "com.apple.dt.Xcode" })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertEqual(target.convert(.zero, to: nil).y, previewPosition, accuracy: 1,
+                       "落点顺序必须与预览一致，松手后不能跳回原位")
+        XCTAssertNil(session.item)
+        XCTAssertNil(session.target)
+    }
+
+    func testHoverBackToSourceRestoresPlaceholderWithoutChangingPreset() throws {
+        let fixture = try makeTopologyFixture()
+        let model = fixture.model.presets
+        let original = try XCTUnwrap(model.detail(presetID: fixture.workID))
+        let session = PresetDragSession()
+        let host = NSHostingView(rootView: DragInteractionPreview(model: model, presetID: fixture.workID, session: session))
+        let window = KeyWindow(contentRect: NSRect(x: -3000, y: -3000, width: 960, height: 440),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.35)) }
+        settle()
+        let rows = descendants(host).compactMap { $0 as? PresetAppDragSource.DragSourceView }
+        let source = try XCTUnwrap(rows.first { $0.item?.bundleID == "com.apple.dt.Xcode" })
+        let neighbor = try XCTUnwrap(rows.first { $0.item?.bundleID == "com.apple.Safari" })
+        let originalY = neighbor.convert(.zero, to: nil).y
+        let item = try XCTUnwrap(source.item)
+        source.onBegin?()
+        settle()
+        let receiver = try XCTUnwrap(descendants(host).compactMap { $0 as? PresetDisplayDropTarget.DropTargetView }
+            .first { $0.regions.first?.target.displayUUID == "DELL-1" })
+        var lastInfo: TestDraggingInfo?
+        for index in [2, 1, 2, 1] {
+            let region = try XCTUnwrap(receiver.regions.first { $0.target.spaceIndex == index })
+            let info = TestDraggingInfo(window: window, source: source,
+                location: receiver.convert(NSPoint(x: receiver.bounds.maxX - 2, y: region.frame.midY), to: nil),
+                payload: try JSONEncoder().encode(item))
+            XCTAssertEqual(receiver.draggingUpdated(info), .move, "同一次拖动返回源桌面也必须接受悬停")
+            settle()
+            XCTAssertEqual(session.target, .init(displayUUID: "DELL-1", spaceIndex: index))
+            XCTAssertNotNil(session.preview)
+            XCTAssertTrue(descendants(host).contains { $0 === source }, "源原生视图必须存活到拖动结束")
+            if index == 1 {
+                XCTAssertEqual(neighbor.convert(.zero, to: nil).y, originalY, accuracy: 1,
+                               "返回源桌面的占位应重新挤开邻居，恢复原来的行高")
+                XCTAssertGreaterThan(source.bounds.height, 20, "源行应作为占位恢复高度")
+            } else {
+                XCTAssertGreaterThan(neighbor.convert(.zero, to: nil).y - originalY, 18)
+            }
+            XCTAssertEqual(model.detail(presetID: fixture.workID), original)
+            XCTAssertFalse(model.hasChanges(presetID: fixture.workID))
+            lastInfo = info
+        }
+        XCTAssertTrue(receiver.performDragOperation(try XCTUnwrap(lastInfo)))
+        source.onEnd?()
+        settle()
+        XCTAssertNil(session.item)
+        XCTAssertNil(session.preview)
+        XCTAssertFalse(model.hasChanges(presetID: fixture.workID), "放回源桌面不应产生变更")
+        XCTAssertEqual(model.detail(presetID: fixture.workID), original)
+    }
+
+    func testNativeDropCancellationRestoresLayout() throws {
+        let fixture = try makeTopologyFixture()
+        let model = fixture.model.presets
+        let original = try XCTUnwrap(model.detail(presetID: fixture.workID))
+        let session = PresetDragSession()
+        let host = NSHostingView(rootView: DragInteractionPreview(model: model, presetID: fixture.workID, session: session))
+        let window = KeyWindow(contentRect: NSRect(x: -3000, y: -3000, width: 960, height: 440),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        let rows = descendants(host).compactMap { $0 as? PresetAppDragSource.DragSourceView }
+        let source = try XCTUnwrap(rows.first { $0.item?.bundleID == "com.apple.dt.Xcode" })
+        let target = try XCTUnwrap(rows.first { $0.item?.bundleID == "com.tinyspeck.slackmacgap" })
+        let otherScreen = try XCTUnwrap(rows.first { $0.item?.bundleID == "com.apple.Music" })
+        let sourceOrigin = source.convert(NSPoint.zero, to: host)
+        let targetOrigin = target.convert(NSPoint.zero, to: host)
+        source.onBegin?()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        func destination(at row: NSView) throws -> (NSView, TestDraggingInfo) {
+            let info = TestDraggingInfo(window: window, source: source,
+                                        location: row.convert(NSPoint(x: 20, y: row.bounds.midY), to: nil),
+                                        payload: try JSONEncoder().encode(XCTUnwrap(source.item)))
+            var view = host.hitTest(host.superview!.convert(info.draggingLocation, from: nil))
+            while let candidate = view, candidate.registeredDraggedTypes.isEmpty { view = candidate.superview }
+            return (try XCTUnwrap(view), info)
+        }
+        let (accepted, info) = try destination(at: target)
+        XCTAssertEqual(accepted.draggingEntered(info), .move)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertNotNil(session.preview)
+        accepted.draggingExited(info)
+        let (rejected, invalid) = try destination(at: otherScreen)
+        XCTAssertEqual(rejected.draggingEntered(invalid), [])
+        XCTAssertFalse(rejected.prepareForDragOperation(invalid))
+        XCTAssertFalse(rejected.performDragOperation(invalid))
+        source.onEnd?() // 与 Escape / 拖出窗口 / 无效落点的原生结束回调一致。
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertNil(session.item)
+        XCTAssertNil(session.target)
+        XCTAssertNil(session.preview)
+        XCTAssertFalse(model.hasChanges(presetID: fixture.workID))
+        XCTAssertEqual(model.detail(presetID: fixture.workID), original)
+        XCTAssertEqual(source.convert(.zero, to: host).y, sourceOrigin.y, accuracy: 1)
+        XCTAssertEqual(target.convert(.zero, to: host).y, targetOrigin.y, accuracy: 1)
+    }
+
+    func testRepeatedNativeDropsCanReturnToEveryPreviousDesktop() throws {
+        let fixture = try makeTopologyFixture()
+        let model = fixture.model.presets
+        let presetID = try XCTUnwrap(model.state.selected?.rows.first { $0.name == "演示" }?.id)
+        let session = PresetDragSession()
+        let host = NSHostingView(rootView: DragInteractionPreview(model: model, presetID: presetID, session: session))
+        let window = KeyWindow(contentRect: NSRect(x: -3000, y: -3000, width: 960, height: 640),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.35)) }
+        settle()
+        var sourceIndex = 1
+        var receiver: NSView?
+        for targetIndex in [2, 1, 2, 3, 1, 2, 3, 2, 1] {
+            let route = "桌面 \(sourceIndex) → \(targetIndex)"
+            let source = try XCTUnwrap(descendants(host).compactMap { $0 as? PresetAppDragSource.DragSourceView }
+                .first { $0.item?.bundleID == "com.apple.finder" && $0.item?.spaceIndex == sourceIndex }, route)
+            let item = try XCTUnwrap(source.item)
+            let grab = source.convert(NSPoint(x: source.bounds.midX, y: source.bounds.midY), to: host.superview)
+            XCTAssertTrue(host.hitTest(grab) === source, "\(route)：必须还能抓取刚刚落地的应用")
+            source.onBegin?()
+            settle()
+            let target = try XCTUnwrap(descendants(host).compactMap { $0 as? PresetDisplayDropTarget.DropTargetView }
+                .first { $0.regions.first?.target.displayUUID == "DELL-1" })
+            let region = try XCTUnwrap(target.regions.first { $0.target.spaceIndex == targetIndex })
+            XCTAssertGreaterThanOrEqual(region.frame.height, 64, "空桌面也要有足够的放置区域")
+            // 卡片两侧留白、桌面顶部/底部都由同一个稳定接收面处理。
+            for x in [CGFloat(2), target.bounds.midX, target.bounds.maxX - 2] {
+                for y in [region.frame.minY + 2, region.frame.midY, region.frame.maxY - 2] {
+                    let probe = target.convert(NSPoint(x: x, y: y), to: host.superview)
+                    XCTAssertTrue(host.hitTest(probe) === target, "\(route)：整块桌面都须可接收")
+                }
+            }
+            let point = NSPoint(x: target.bounds.midX, y: region.frame.midY)
+            var info = TestDraggingInfo(window: window, source: source, location: target.convert(point, to: nil),
+                                        payload: try JSONEncoder().encode(item))
+            var hit = host.hitTest(host.superview!.convert(info.draggingLocation, from: nil))
+            while let candidate = hit, candidate.registeredDraggedTypes.isEmpty { hit = candidate.superview }
+            let destination = try XCTUnwrap(hit, "\(route)：原桌面仍须能接收落点")
+            XCTAssertTrue(destination === target, "\(route)：命中的必须是目标屏幕")
+            if let receiver { XCTAssertTrue(destination === receiver, "往返后仍使用同一个原生接收面") }
+            receiver = destination
+            XCTAssertEqual(destination.draggingEntered(info), .move, route)
+            settle()
+            XCTAssertEqual(session.target, .init(displayUUID: "DELL-1", spaceIndex: targetIndex), route)
+            XCTAssertEqual(destination.draggingUpdated(info), .move, "列表让位后静止鼠标不能丢失目标")
+            XCTAssertEqual(session.target, .init(displayUUID: "DELL-1", spaceIndex: targetIndex), route)
+            // 一次拖动里跨过另一个桌面再返回，AppKit 只发送 updated，不会再次 entered。
+            let alternateIndex = try XCTUnwrap([1, 2, 3].first { $0 != sourceIndex && $0 != targetIndex })
+            for hoveredIndex in [alternateIndex, targetIndex] {
+                let hoveredRegion = try XCTUnwrap(target.regions.first { $0.target.spaceIndex == hoveredIndex })
+                info = TestDraggingInfo(window: window, source: source,
+                    location: target.convert(NSPoint(x: target.bounds.maxX - 2, y: hoveredRegion.frame.midY), to: nil),
+                    payload: try JSONEncoder().encode(item))
+                XCTAssertEqual(destination.draggingUpdated(info), .move, "再次经过桌面 \(hoveredIndex) 必须出现预览")
+                settle()
+                XCTAssertEqual(session.target, .init(displayUUID: "DELL-1", spaceIndex: hoveredIndex))
+            }
+            XCTAssertTrue(destination.prepareForDragOperation(info), route)
+            XCTAssertTrue(destination.performDragOperation(info), route)
+            source.onEnd?()
+            settle()
+            let display = try XCTUnwrap(model.detail(presetID: presetID)?.displays.first { $0.uuid == "DELL-1" })
+            XCTAssertEqual(display.spaces.filter { $0.apps.contains { $0.bundleID == "com.apple.finder" } }.map(\.index),
+                           [targetIndex], "\(route)：应用必须只留在目标桌面")
+            XCTAssertNil(session.item)
+            sourceIndex = targetIndex
+        }
+    }
+
+    private func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+
+    private final class TestDraggingInfo: NSObject, NSDraggingInfo {
+        let draggingDestinationWindow: NSWindow?
+        let draggingSource: Any?
+        let draggingLocation: NSPoint
+        let draggingPasteboard = NSPasteboard.withUniqueName()
+        var draggingSourceOperationMask: NSDragOperation { .move }
+        var draggedImageLocation: NSPoint { draggingLocation }
+        var draggedImage: NSImage? { nil }
+        var draggingSequenceNumber: Int { 1 }
+        var draggingFormation: NSDraggingFormation = .none
+        var animatesToDestination = false
+        var numberOfValidItemsForDrop = 1
+        var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+        init(window: NSWindow, source: NSView, location: NSPoint, payload: Data) {
+            draggingDestinationWindow = window
+            draggingSource = source
+            draggingLocation = location
+            super.init()
+            draggingPasteboard.setData(payload, forType: .init("app.winductor.preset-app"))
+        }
+        deinit { draggingPasteboard.releaseGlobally() }
+        func slideDraggedImage(to screenPoint: NSPoint) {}
+        override func namesOfPromisedFilesDropped(atDestination dropDestination: URL) -> [String]? { nil }
+        func resetSpringLoading() {}
+        func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?,
+                                    classes classArray: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+                                    using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {
+            guard let item = draggingPasteboard.pasteboardItems?.first else { return }
+            var stop = ObjCBool(false)
+            block(NSDraggingItem(pasteboardWriter: item), 0, &stop)
+        }
+    }
+
+    /// 可选的真实鼠标验收窗口；只使用临时预设，不连接产品恢复管线。
+    func testInteractivePresetDrag() throws {
+        guard ProcessInfo.processInfo.environment["WINDUCTOR_INTERACTIVE_DRAG_TEST"] == "1" else {
+            throw XCTSkip("未启用交互拖动验收")
+        }
+        let fixture = try makeTopologyFixture()
+        let session = PresetDragSession()
+        let host = NSHostingView(rootView: DragInteractionPreview(model: fixture.model.presets,
+                                                                 presetID: fixture.workID, session: session))
+        let window = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 440),
+                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "Winductor Drag Preview — 临时数据"
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.contentView = host
+        window.center()
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.finishLaunching()
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        defer { window.orderOut(nil) }
+        let deadline = Date().addingTimeInterval(150)
+        while window.isVisible && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        XCTAssertTrue(fixture.model.presets.hasChanges(presetID: fixture.workID), "须完成一次真实拖放")
+        XCTAssertNil(session.item, "拖动结束后清除源状态")
+        XCTAssertNil(session.target, "拖动结束后清除落点预览")
+    }
+
+    private struct DragInteractionPreview: View {
+        @ObservedObject var model: PresetManagerModel
+        let presetID: String
+        @ObservedObject var session: PresetDragSession
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 18) {
+                Text(model.hasChanges(presetID: presetID) ? "已产生预设变更" : "请拖动 Xcode 到同一屏幕的桌面 2")
+                if let detail = model.detail(presetID: presetID) {
+                    PresetDetailView(detail: detail, model: model, presetID: presetID, dragSession: session)
+                }
+                Text(session.target == nil ? "无落点预览" : "正在预览目标桌面")
+                Spacer()
+            }.padding(24)
+        }
+    }
+
+    func testRenderDragPreview() throws {
+        guard let dir = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_DIR"] else {
+            throw XCTSkip("未指定渲染目录")
+        }
+        let fixture = try makeTopologyFixture()
+        let model = fixture.model.presets
+        let detail = try XCTUnwrap(model.detail(presetID: fixture.workID))
+        let source = try XCTUnwrap(detail.displays.first { $0.uuid == "DELL-1" })
+        let app = try XCTUnwrap(source.spaces.first?.apps.first)
+        let session = PresetDragSession()
+        session.begin(item: PresetAppDrag(sessionID: model.dragSessionID,
+                                         topologyKey: try XCTUnwrap(model.state.selectedKey), presetID: fixture.workID,
+                                         displayUUID: "DELL-1", spaceIndex: 1, bundleID: app.bundleID), app: app)
+        session.enter(.init(displayUUID: "DELL-1", spaceIndex: 2), isFullscreen: false,
+                      preview: model.previewDetail(for: try XCTUnwrap(session.item), toDisplay: "DELL-1",
+                                                   spaceIndex: 2, presetID: fixture.workID))
+        for dark in [false, true] {
+            try png(DragInteractionPreview(model: model, presetID: fixture.workID, session: session),
+                    dark: dark, inactive: false)
+                .write(to: URL(fileURLWithPath: dir).appendingPathComponent("ui-drag-preview-\(dark).png"))
+        }
+        XCTAssertFalse(model.hasChanges(presetID: fixture.workID))
+    }
+
+    func testRenderPresetDraftActions() throws {
+        guard let dir = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_DIR"] else {
+            throw XCTSkip("未指定渲染目录")
+        }
+        let fixture = try makeTopologyFixture()
+        let model = fixture.model
+        let presets = model.presets
+        let key = try XCTUnwrap(presets.state.selectedKey)
+        let drag = PresetAppDrag(sessionID: presets.dragSessionID, topologyKey: key,
+                                 presetID: fixture.workID, displayUUID: "DELL-1", spaceIndex: 1,
+                                 bundleID: "com.apple.dt.Xcode")
+        for action in ["undo", "save"] {
+            XCTAssertTrue(presets.moveApp(drag, toDisplay: "DELL-1", spaceIndex: 2, presetID: fixture.workID))
+            let data = try png(MainWindowView(model: model), dark: false, inactive: false,
+                               size: action == "save" ? MainWindowController.minimumSize : MainWindowController.defaultSize)
+            try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent("ui-preset-draft-\(action).png"))
+            let request = VNRecognizeTextRequest()
+            request.recognitionLanguages = ["zh-Hans", "en-US"]
+            request.recognitionLevel = .accurate
+            try VNImageRequestHandler(data: data).perform([request])
+            let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined()
+            XCTAssertTrue(text.contains("撤销变更"), text)
+            XCTAssertTrue(text.contains("保存变更"), text)
+            if action == "undo" { presets.discardChanges(presetID: fixture.workID) }
+            else { presets.saveChanges(presetID: fixture.workID) }
+            XCTAssertFalse(presets.hasChanges(presetID: fixture.workID))
+        }
+        try png(MainWindowView(model: model), dark: true, inactive: false)
+            .write(to: URL(fileURLWithPath: dir).appendingPathComponent("ui-preset-saved-dark.png"))
     }
 
     /// 固定 header（票 10）：三页 × 浅/深色 + 拓扑页上滚到 header 之下（排列图从 header 下穿过）
@@ -531,8 +968,8 @@ final class MainWindowRenderHarness: XCTestCase {
     }
 
     /// - Parameter scrollBy: 页面滚动视图下滚的点数（0 = 顶部）
-    private func png<V: View>(_ view: V, dark: Bool, inactive: Bool, scrollBy: CGFloat = 0) throws -> Data {
-        let size = MainWindowController.defaultSize
+    private func png<V: View>(_ view: V, dark: Bool, inactive: Bool, scrollBy: CGFloat = 0,
+                              size: NSSize = MainWindowController.defaultSize) throws -> Data {
         let appearance = try XCTUnwrap(NSAppearance(named: dark ? .darkAqua : .aqua))
         let host = NSHostingView(rootView: view.environment(\.controlActiveState, inactive ? .inactive : .key))
         let scaleSetting = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_SCALE"]

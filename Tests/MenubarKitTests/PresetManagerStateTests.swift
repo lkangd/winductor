@@ -148,14 +148,16 @@ final class PresetManagerStateTests: XCTestCase {
                        "未连接 · 3 块屏幕 · 可以查看、改名、删除，不能恢复或覆盖")
     }
 
-    /// 预设分区空态说明：当前拓扑引导保存；非当前「无预设」；有预设时无说明
-    func testEmptyPresetsCaptionDistinguishesCurrentFromOther() throws {
+    /// 删除最后一个预设后，旧拓扑消失并回落当前排列；空态引导保存。
+    func testDeletingLastPresetFallsBackToCurrentEmptyTopology() throws {
         let home = try save("家", on: homeDesk)
-        try store.deletePreset(id: home.id, topologyKey: homeDesk.identity.key)  // 拓扑记录还在、预设清空
+        try store.deletePreset(id: home.id, topologyKey: homeDesk.identity.key)
 
         XCTAssertEqual(make(current: officeDesk).selected?.emptyPresetsText,
                        "还没有预设。点「保存当前布局…」把现在的窗口布局存为预设。")
-        XCTAssertEqual(make(current: officeDesk, selectedKey: homeDesk.identity.key).selected?.emptyPresetsText, "无预设")
+        let fallback = make(current: officeDesk, selectedKey: homeDesk.identity.key)
+        XCTAssertEqual(fallback.selectedKey, officeDesk.identity.key)
+        XCTAssertFalse(fallback.entries.contains { $0.key == homeDesk.identity.key })
         try save("工作", on: officeDesk)
         XCTAssertNil(make(current: officeDesk).selected?.emptyPresetsText)
     }

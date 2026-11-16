@@ -8,7 +8,7 @@ import SwiftUI
 // PresetManagerState，排列图几何见 DisplayArrangementLayout，详情卡片见 PresetDetailView。自上而下：
 //   标题区：拓扑名（别名优先，22pt bold）+ 笔形改名按钮（别名对话框）；说明（当前 / 未连接）
 //   排列图：高 150 的极淡容器；屏幕块 = 控件底色面板 + 1pt 次要描边 + 顶部 6pt 菜单栏条（内置屏居中刘海），不用渐变；
-//     块高 < 70 只显示屏名（最多两行）；非当前拓扑整体 60% 不透明；点屏 = 详情只看该屏（强调色描边），再点取消
+//     小屏块缩小字号，仍显示屏名和分辨率；非当前拓扑整体 60% 不透明；点屏筛选详情
 //   预设：标题 +「保存当前布局…」（仅当前拓扑）；预设块（块间 Divider）；末尾「自动恢复」说明
 
 struct TopologyPage: View {
@@ -17,7 +17,8 @@ struct TopologyPage: View {
     var body: some View {
         if let selected = model.state.selected {
             PageScroll {
-                TopologyTitle(selected: selected, onEditAlias: model.editAlias)
+                TopologyTitle(selected: selected, onEditAlias: model.editAlias,
+                              canDelete: model.selectedTopologyRecord != nil, onDelete: model.deleteTopology)
                 ArrangementDiagram(state: model.state, displays: selected.displays, isDimmed: !selected.isCurrent,
                                    onSelect: model.selectDisplay)
                     .padding(.top, 16)
@@ -52,6 +53,10 @@ struct TopologyPage: View {
 private struct TopologyTitle: View {
     let selected: SelectedTopologyState
     let onEditAlias: () -> Void
+    let canDelete: Bool
+    let onDelete: () -> Void
+    @State private var isDeleteHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -63,6 +68,18 @@ private struct TopologyTitle: View {
                 .buttonStyle(.borderless)
                 .disabled(!selected.canEditAlias)
                 .help(selected.editAliasHelp)
+                Spacer(minLength: 8)
+                if canDelete {
+                    Button(action: onDelete) {
+                        Image(systemName: "trash")
+                            .foregroundStyle(isDeleteHovered ? Color.red : Color.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .onHover { isDeleteHovered = $0 }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isDeleteHovered)
+                    .help("删除屏幕排列及其预设")
+                    .accessibilityLabel("删除屏幕排列")
+                }
             }
             Caption(text: selected.subtitle)
         }
@@ -95,7 +112,7 @@ struct ArrangementDiagram: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(display.name)
+                    .accessibilityLabel("\(display.name)，\(display.resolutionText)")
                     .accessibilityIdentifier(display.uuid)
                     .help(state.displayTileHelp(uuid: display.uuid))
                     // position 会把外层布局框扩到整幅画布：交互区域必须先限定在屏幕块内。
@@ -128,10 +145,9 @@ private struct ScreenTile: View {
             }
             VStack(spacing: 2) {
                 Text(display.name).font(.system(size: isCompact ? 10 : 11, weight: .medium))
-                    .lineLimit(isCompact ? 2 : 1).multilineTextAlignment(.center)
-                if !isCompact {
-                    Text(display.resolutionText).font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary)
-                }
+                    .lineLimit(2).minimumScaleFactor(0.8).multilineTextAlignment(.center)
+                Text(display.resolutionText).font(.system(size: isCompact ? 9 : 10))
+                    .monospacedDigit().foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
             }
             .padding(.horizontal, 6).padding(.top, 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -151,6 +167,14 @@ private struct PresetBlock: View {
     let row: PresetRowState
 
     private var isExpanded: Bool { model.state.isDetailExpanded(presetID: row.id) }
+    private var menuItems: [PresetRowMenuItem] {
+        row.menuItems.map { item in
+            if case let .action(.overwrite, title, enabled) = item {
+                return .action(.overwrite, title: title, isEnabled: enabled && !model.hasChanges(presetID: row.id))
+            }
+            return item
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -172,10 +196,17 @@ private struct PresetBlock: View {
                 }
                 .help("屏幕排列切换到这里时直接恢复；每个屏幕排列至多一个")
                 HStack(spacing: 8) {
-                    Button("恢复") { model.restore(presetID: row.id) }
-                        .contentButtonStyle()
-                        .disabled(!row.canRestore)
-                    MoreMenuButton(items: row.menuItems) { model.perform($0, presetID: row.id) }
+                    if model.hasChanges(presetID: row.id) {
+                        Button("撤销变更") { model.discardChanges(presetID: row.id) }
+                            .contentButtonStyle()
+                        Button("保存变更") { model.saveChanges(presetID: row.id) }
+                            .contentButtonStyle()
+                    } else {
+                        Button("恢复") { model.restore(presetID: row.id) }
+                            .contentButtonStyle()
+                            .disabled(!row.canRestore)
+                    }
+                    MoreMenuButton(items: menuItems) { model.perform($0, presetID: row.id) }
                 }
             }
             ForEach(row.spaceShortageTexts, id: \.self) { text in
@@ -193,7 +224,7 @@ private struct PresetBlock: View {
             }
             .buttonStyle(.plain)
             if isExpanded, let detail = model.detail(presetID: row.id) {
-                PresetDetailView(detail: detail).padding(.top, 4)
+                PresetDetailView(detail: detail, model: model, presetID: row.id).padding(.top, 4)
             }
         }
         .padding(.vertical, 14)

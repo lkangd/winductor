@@ -24,6 +24,59 @@ final class PresetStoreTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    func testLastPresetDeletionRemovesTopologyAndCanBeSavedAgain() throws {
+        let work = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
+        try store.setAlias("办公室", topologyKey: dual().identity.key)
+        try store.deletePreset(id: work.id, topologyKey: dual().identity.key)
+        XCTAssertNil(store.topology(key: dual().identity.key))
+        XCTAssertTrue(store.topologies().isEmpty)
+        let fresh = try store.addPreset(name: "新预设", snapshot: snap("b"), topology: dual())
+        XCTAssertTrue(fresh.isAuto)
+        XCTAssertNil(store.topology(key: dual().identity.key)?.alias)
+    }
+
+    func testDeleteTopologyRemovesOnlyItsOwnPresets() throws {
+        try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
+        try store.addPreset(name: "演示", snapshot: snap("b"), topology: dual())
+        let other = try store.addPreset(name: "单屏", snapshot: snap("c"), topology: single())
+        try store.deleteTopology(key: dual().identity.key)
+        XCTAssertNil(store.topology(key: dual().identity.key))
+        XCTAssertEqual(store.topology(key: single().identity.key)?.presets.map(\.id), [other.id])
+    }
+
+    func testDeletingRecordsKeepsIndependentRestoreUndoSnapshot() throws {
+        for deleteWholeTopology in [false, true] {
+            let preset = try store.addPreset(name: "工作", snapshot: snap("a"), topology: dual())
+            let key = dual().identity.key
+            let undo = snap("undo")
+            try SnapshotStore.atomicWrite(try undo.encoded(), to: store.undoURL(topologyKey: key))
+            if deleteWholeTopology { try store.deleteTopology(key: key) }
+            else { try store.deletePreset(id: preset.id, topologyKey: key) }
+            XCTAssertNil(store.topology(key: key))
+            XCTAssertEqual(try Snapshot.decode(from: Data(contentsOf: store.undoURL(topologyKey: key))), undo)
+        }
+    }
+
+    func testEditPreservesMetadataAndRejectsStaleDraft() throws {
+        let original = snap("a")
+        let preset = try store.addPreset(name: "工作", snapshot: original, topology: dual())
+        let key = dual().identity.key
+        try store.setAlias("办公室", topologyKey: key)
+        try store.renamePreset(id: preset.id, topologyKey: key, to: "新名称")
+        try store.setAuto(false, presetID: preset.id, topologyKey: key)
+        try store.saveEditedSnapshot(id: preset.id, topologyKey: key, original: original, snapshot: snap("b"))
+        let record = try XCTUnwrap(PresetStore(directory: root).topology(key: key))
+        XCTAssertEqual(record.alias, "办公室")
+        XCTAssertEqual(record.presets.first?.name, "新名称")
+        XCTAssertFalse(try XCTUnwrap(record.presets.first).isAuto)
+        XCTAssertGreaterThan(try XCTUnwrap(record.presets.first).savedAt, preset.savedAt)
+        XCTAssertThrowsError(try store.saveEditedSnapshot(id: preset.id, topologyKey: key,
+                                                         original: original, snapshot: snap("c"))) {
+            XCTAssertEqual($0 as? PresetStoreError, .snapshotChanged)
+        }
+        XCTAssertEqual(store.topology(key: key)?.presets.first?.snapshot, snap("b"))
+    }
+
     private func screen(_ uuid: String, _ x: CGFloat, name: String = "D",
                         mirrored: Bool = false) -> TopologyScreen {
         TopologyScreen(uuid: uuid, name: name, frame: CGRect(x: x, y: 0, width: 1000, height: 800),

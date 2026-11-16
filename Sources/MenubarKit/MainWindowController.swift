@@ -25,21 +25,27 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     private let settleDelay: TimeInterval
     /// 前置呈现（生产：激活本应用 + makeKeyAndOrderFront；测试注入离屏呈现）
     private let present: (NSWindow) -> Void
+    private let setDockVisible: (Bool) -> Void
     /// show() 已重读、呈现随后让窗口成为 key：吞掉这一次 windowDidBecomeKey 的重读（打开只重读一次；
     /// 激活可能异步，故按「下一次成为 key」而非呈现返回时清除；窗口本已是 key 则不会再收到，不置位）
     private var skipsNextBecomeKeyReload = false
 
     public convenience init(model: MainWindowModel) {
-        self.init(model: model, settleDelay: 2) { window in
+        self.init(model: model, settleDelay: 2, setDockVisible: { visible in
+            NSApplication.shared.setActivationPolicy(visible ? .regular : .accessory)
+        }) { window in
             NSApplication.shared.activate(ignoringOtherApps: true)
+            if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
         }
     }
 
-    init(model: MainWindowModel, settleDelay: TimeInterval, present: @escaping (NSWindow) -> Void) {
+    init(model: MainWindowModel, settleDelay: TimeInterval,
+         setDockVisible: @escaping (Bool) -> Void = { _ in }, present: @escaping (NSWindow) -> Void) {
         self.model = model
         self.settleDelay = settleDelay
         self.present = present
+        self.setDockVisible = setDockVisible
         super.init()
     }
 
@@ -53,6 +59,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         let window = self.window ?? makeWindow()
         self.window = window
         skipsNextBecomeKeyReload = !window.isKeyWindow
+        setDockVisible(true)
         present(window)
         trafficLights?.apply()  // 重新显示兜底（复位本会经 frame 变化通知改回）
     }
@@ -122,6 +129,8 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     /// 关闭 = 隐藏：呈现后从未成为 key 的跳过标记不留到下次
     public func windowWillClose(_ notification: Notification) {
         skipsNextBecomeKeyReload = false
+        model.presets.discardAllChanges()
+        setDockVisible(false)
     }
 }
 
@@ -153,9 +162,19 @@ public final class AlertPresetManagerDialogs: PresetManagerDialogs {
     }
 
     public func confirmDelete(presetName: String) -> Bool {
+        confirmDeletion(title: "删除预设「\(presetName)」？",
+                        message: "此操作不可撤销。如果这是最后一个预设，所属屏幕排列的记录也会删除。")
+    }
+
+    public func confirmDeleteTopology(name: String, presetCount: Int) -> Bool {
+        confirmDeletion(title: "删除屏幕排列「\(name)」？",
+                        message: "将一并删除其中的 \(presetCount) 个预设。此操作不可撤销。")
+    }
+
+    private func confirmDeletion(title: String, message: String) -> Bool {
         let alert = NSAlert()
-        alert.messageText = "删除预设「\(presetName)」？"
-        alert.informativeText = "此操作不可撤销。"
+        alert.messageText = title
+        alert.informativeText = message
         alert.alertStyle = .warning
         alert.addButton(withTitle: "删除")
         alert.addButton(withTitle: "取消")

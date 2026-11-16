@@ -48,6 +48,8 @@ public enum PresetStoreError: Error, Equatable {
     case topologyNotFound(String)
     /// 镜像中禁止保存（spec §3.3）
     case mirrored
+    /// 编辑期间原快照被其他操作覆盖，不能静默覆盖它。
+    case snapshotChanged
 }
 
 public struct PresetStore: Sendable {
@@ -178,17 +180,55 @@ public struct PresetStore: Sendable {
     }
 
     /// 删除预设（spec §4.2）：删的是自动预设则拓扑变为「无自动」，不转移；最近恢复记录同步清除。
-    /// 拓扑目录与元数据（别名等）保留。
+    /// 最后一个预设删除后，同时删除记录的拓扑。
     public func deletePreset(id: String, topologyKey key: String) throws {
         let held = try acquireWriteLock(); defer { held.release() }
         var meta = try metaForExistingPreset(id, key: key)
         try FileManager.default.removeItem(at: presetURL(key, id: id))
-        if meta.autoPresetID == id || meta.lastRestoredPresetID == id {
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: topologyDirectory(key).path)
+        // 未知版本的预设也算记录，不能因为当前版本无法解码就连带删除。
+        if !remaining.contains(where: { $0.hasPrefix("preset-") && $0.hasSuffix(".json") }) {
+            try removeTopologyRecords(key: key)
+        } else if meta.autoPresetID == id || meta.lastRestoredPresetID == id {
             if meta.autoPresetID == id { meta.autoPresetID = nil }
             if meta.lastRestoredPresetID == id { meta.lastRestoredPresetID = nil }
             try writeMeta(meta)
         }
         log?.write("[preset] action=delete topology=\(key) preset=\(id) result=ok")
+    }
+
+    /// 删除记录的拓扑及其预设；独立的恢复回滚快照仍可用于撤销上次恢复。
+    public func deleteTopology(key: String) throws {
+        let held = try acquireWriteLock(); defer { held.release() }
+        guard topology(key: key) != nil else { throw PresetStoreError.topologyNotFound(key) }
+        try removeTopologyRecords(key: key)
+        log?.write("[preset] action=delete-topology topology=\(key) result=ok")
+    }
+
+    /// 调用方持有写锁。只有回滚快照的目录不会被列为记录的拓扑。
+    private func removeTopologyRecords(key: String) throws {
+        let folder = topologyDirectory(key)
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        for name in names where name == "topology.json" || (name.hasPrefix("preset-") && name.hasSuffix(".json")) {
+            try FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        }
+        if try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty {
+            try FileManager.default.removeItem(at: folder)
+        }
+    }
+
+    /// 保存预设编辑草稿；不依赖当前接入的屏幕，也不改别名、名称和自动标记。
+    public func saveEditedSnapshot(id: String, topologyKey key: String,
+                                   original: Snapshot, snapshot: Snapshot) throws {
+        let held = try acquireWriteLock(); defer { held.release() }
+        guard var record = loadPresetFiles(key: key).first(where: { $0.id == id }) else {
+            throw PresetStoreError.presetNotFound(topologyKey: key, presetID: id)
+        }
+        guard record.snapshot == original else { throw PresetStoreError.snapshotChanged }
+        record.snapshot = snapshot
+        record.savedAt = now()
+        try writePresetFile(record, key: key)
+        log?.write("[preset] action=edit topology=\(key) preset=\(id) result=ok")
     }
 
     /// 改别名（spec §3.2）：去首尾空白，空 = 清除（回到默认屏名组合）

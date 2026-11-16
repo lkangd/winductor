@@ -202,6 +202,22 @@ final class MainWindowModelTests: XCTestCase {
     // MARK: 窗口宿主
 
     /// 单实例：再次打开复用同一窗口；关闭即隐藏（不释放），再开仍是它
+    func testDockVisibilityFollowsWindowLifetime() throws {
+        var visibility: [Bool] = []
+        let controller = MainWindowController(model: makeModel(), settleDelay: 2,
+                                               setDockVisible: { visibility.append($0) }) { window in
+            XCTAssertEqual(visibility.last, true, "呈现前先显示 Dock 图标")
+            window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+            window.orderFront(nil)
+        }
+        controllers.append(controller)
+        controller.show()
+        let window = try XCTUnwrap(controller.window)
+        window.performClose(nil)
+        controller.show()
+        XCTAssertEqual(visibility, [true, false, true])
+    }
+
     func testWindowIsSingleInstanceAndCloseHides() throws {
         let controller = makeController()
 

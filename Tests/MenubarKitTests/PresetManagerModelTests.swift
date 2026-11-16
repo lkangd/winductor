@@ -34,6 +34,11 @@ final class PresetManagerModelTests: XCTestCase {
             return deleteAnswers.isEmpty ? false : deleteAnswers.removeFirst()
         }
 
+        func confirmDeleteTopology(name: String, presetCount: Int) -> Bool {
+            deletePrompts.append("topology:\(name):\(presetCount)")
+            return deleteAnswers.isEmpty ? false : deleteAnswers.removeFirst()
+        }
+
         func showError(_ message: String) { errors.append(message) }
 
         func confirmOverwrite(presetName: String) -> Bool {
@@ -361,6 +366,185 @@ final class PresetManagerModelTests: XCTestCase {
 
         XCTAssertEqual(dialogs.errors.count, 1)
         XCTAssertEqual(rowNames(model), [])
+    }
+
+    func testDeleteTopologyConfirmationAndFallback() throws {
+        try save("出差", on: laptop)
+        let model = makeModel()
+        model.selectTopology(laptop.identity.key)
+        model.deleteTopology()
+        XCTAssertNotNil(store.topology(key: laptop.identity.key))
+        dialogs.deleteAnswers = [true]
+        model.deleteTopology()
+        XCTAssertNil(store.topology(key: laptop.identity.key))
+        XCTAssertEqual(model.state.selectedKey, office.identity.key)
+    }
+
+    private func editablePreset() throws -> Preset {
+        var snapshot = snapshot(marker: "")
+        snapshot.topology = office.displays.map {
+            TopologyDisplay(uuid: $0.uuid, localizedName: $0.name, frame: $0.frame, orientation: $0.rotation)
+        }
+        snapshot.spaces = [1, 2, 3].map {
+            SnapshotSpace(displayUUID: "BUILTIN", index: $0, kind: $0 == 3 ? .fullscreen : .user,
+                          fullscreenAppBundleID: $0 == 3 ? "fullscreen.app" : nil)
+        }
+        snapshot.windows = (0..<2).map {
+            SnapshotWindow(bundleID: "com.apple.Terminal", title: "w\($0)", siblingIndex: $0,
+                           displayUUID: "BUILTIN", spaceIndex: 1, x: 0.1, y: 0.2, w: 0.3, h: 0.4, minimized: $0 == 1)
+        }
+        return try store.addPreset(name: "工作", snapshot: snapshot, topology: office)
+    }
+
+    private func drag(_ model: PresetManagerModel, _ preset: Preset, from space: Int = 1) -> PresetAppDrag {
+        PresetAppDrag(sessionID: model.dragSessionID, topologyKey: office.identity.key,
+                      presetID: preset.id, displayUUID: "BUILTIN", spaceIndex: space, bundleID: "com.apple.Terminal")
+    }
+
+    func testDragPreviewCancellationDoesNotChangePreset() throws {
+        let preset = try editablePreset()
+        let model = makeModel()
+        let detail = try XCTUnwrap(model.detail(presetID: preset.id))
+        let app = try XCTUnwrap(detail.displays.first?.spaces.first?.apps.first)
+        let session = PresetDragSession()
+        let target = PresetDragSession.Target(displayUUID: "BUILTIN", spaceIndex: 2)
+        session.begin(item: drag(model, preset), app: app)
+        session.enter(target, isFullscreen: false)
+        XCTAssertEqual(session.target, target)
+        XCTAssertFalse(model.hasChanges(presetID: preset.id), "经过桌面只预览，不改草稿")
+        XCTAssertEqual(model.detail(presetID: preset.id), detail)
+        session.leave(.init(displayUUID: "BUILTIN", spaceIndex: 99))
+        XCTAssertEqual(session.target, target, "旧落点的退出回调不能清掉新落点")
+        session.end()
+        XCTAssertNil(session.item)
+        XCTAssertNil(session.app)
+        XCTAssertNil(session.target)
+        XCTAssertEqual(store.topology(key: office.identity.key)?.presets.first?.snapshot, preset.snapshot)
+    }
+
+    func testDragPreviewAcceptsSourceAndRejectsInvalidDestinations() throws {
+        let preset = try editablePreset()
+        let model = makeModel()
+        let app = try XCTUnwrap(model.detail(presetID: preset.id)?.displays.first?.spaces.first?.apps.first)
+        let session = PresetDragSession()
+        session.begin(item: drag(model, preset), app: app)
+        let source = PresetDragSession.Target(displayUUID: "BUILTIN", spaceIndex: 1)
+        session.enter(source, isFullscreen: false)
+        XCTAssertEqual(session.target, source, "原桌面也应显示悬停占位")
+        for (target, fullscreen) in [(PresetDragSession.Target(displayUUID: "LG-1", spaceIndex: 2), false),
+                                     (.init(displayUUID: "BUILTIN", spaceIndex: 3), true)] {
+            session.enter(target, isFullscreen: fullscreen)
+            XCTAssertNil(session.target)
+        }
+    }
+
+    func testPreviewMatchesDropIncludingExistingDraftAndMergedWindows() throws {
+        let preset = try editablePreset()
+        let model = makeModel()
+        let firstDrag = drag(model, preset)
+        let preview = try XCTUnwrap(model.previewDetail(for: firstDrag, toDisplay: "BUILTIN", spaceIndex: 2,
+                                                        presetID: preset.id))
+        XCTAssertFalse(model.hasChanges(presetID: preset.id))
+        XCTAssertTrue(model.moveApp(firstDrag, toDisplay: "BUILTIN", spaceIndex: 2, presetID: preset.id))
+        XCTAssertEqual(model.detail(presetID: preset.id), preview)
+        let returnDrag = drag(model, preset, from: 2)
+        let returnPreview = try XCTUnwrap(model.previewDetail(for: returnDrag, toDisplay: "BUILTIN", spaceIndex: 1,
+                                                              presetID: preset.id))
+        XCTAssertTrue(model.moveApp(returnDrag, toDisplay: "BUILTIN", spaceIndex: 1, presetID: preset.id))
+        XCTAssertEqual(model.detail(presetID: preset.id), returnPreview)
+        XCTAssertFalse(model.hasChanges(presetID: preset.id))
+
+        var mergedSnapshot = preset.snapshot
+        var extra = try XCTUnwrap(mergedSnapshot.windows.first)
+        extra.spaceIndex = 2
+        extra.title = "already-in-target"
+        mergedSnapshot.windows.append(extra)
+        try store.saveEditedSnapshot(id: preset.id, topologyKey: office.identity.key,
+                                     original: preset.snapshot, snapshot: mergedSnapshot)
+        model.reload()
+        let mergedPreview = try XCTUnwrap(model.previewDetail(for: firstDrag, toDisplay: "BUILTIN", spaceIndex: 2,
+                                                              presetID: preset.id))
+        XCTAssertTrue(model.moveApp(firstDrag, toDisplay: "BUILTIN", spaceIndex: 2, presetID: preset.id))
+        XCTAssertEqual(model.detail(presetID: preset.id), mergedPreview)
+        XCTAssertEqual(mergedPreview.displays.first?.spaces[1].apps.count, 1)
+        XCTAssertEqual(mergedPreview.displays.first?.spaces[1].apps.first?.windowCount, 3)
+    }
+
+    func testReloadPreservesDraftWhileStorageIsTemporarilyUnavailable() throws {
+        let preset = try editablePreset()
+        let model = makeModel()
+        XCTAssertTrue(model.moveApp(drag(model, preset), toDisplay: "BUILTIN", spaceIndex: 2, presetID: preset.id))
+        let edited = model.detail(presetID: preset.id)
+        let unavailable = directory.appendingPathExtension("unavailable")
+        try FileManager.default.moveItem(at: directory, to: unavailable)
+        defer { try? FileManager.default.moveItem(at: unavailable, to: directory) }
+        model.reload()
+        try FileManager.default.moveItem(at: unavailable, to: directory)
+        model.reload()
+        XCTAssertTrue(model.hasChanges(presetID: preset.id))
+        XCTAssertEqual(model.detail(presetID: preset.id), edited)
+        XCTAssertEqual(store.topology(key: office.identity.key)?.presets.first?.snapshot, preset.snapshot)
+    }
+
+    func testDragUsesDraftAndUndoRestoresWithoutWriting() throws {
+        let preset = try editablePreset()
+        let model = makeModel()
+        XCTAssertTrue(model.moveApp(drag(model, preset), toDisplay: "BUILTIN", spaceIndex: 2, presetID: preset.id))
+        XCTAssertTrue(model.hasChanges(presetID: preset.id))
+        XCTAssertEqual(model.detail(presetID: preset.id)?.displays.first?.spaces[1].apps.first?.windowCount, 2)
+        XCTAssertEqual(store.topology(key: office.identity.key)?.presets.first?.snapshot, preset.snapshot)
+        model.restore(presetID: preset.id)
+        XCTAssertTrue(restored.isEmpty)
+        model.reload()
+        XCTAssertTrue(model.hasChanges(presetID: preset.id), "窗口重新激活不能丢草稿")
+        model.selectTopology(laptop.identity.key)
+        model.selectTopology(office.identity.key)
+        XCTAssertTrue(model.hasChanges(presetID: preset.id))
+        model.discardChanges(presetID: preset.id)
+        XCTAssertFalse(model.hasChanges(presetID: preset.id))
+        XCTAssertEqual(model.detail(presetID: preset.id)?.displays.first?.spaces[0].apps.first?.windowCount, 2)
+    }
+
+    func testSaveDragPersistsAllWindowsAndPreservesGeometry() throws {
+        let preset = try editablePreset()
+        let model = makeModel()
+        XCTAssertTrue(model.moveApp(drag(model, preset), toDisplay: "BUILTIN", spaceIndex: 2, presetID: preset.id))
+        model.saveChanges(presetID: preset.id)
+        XCTAssertFalse(model.hasChanges(presetID: preset.id))
+        var expected = preset.snapshot
+        for index in expected.windows.indices { expected.windows[index].spaceIndex = 2 }
+        XCTAssertEqual(store.topology(key: office.identity.key)?.presets.first?.snapshot, expected)
+        model.restore(presetID: preset.id)
+        XCTAssertEqual(restored.map(\.id), [preset.id])
+    }
+
+    func testDragRejectsCrossDisplayCrossPresetFullscreenAndNoOp() throws {
+        let preset = try editablePreset()
+        let model = makeModel()
+        let item = drag(model, preset)
+        XCTAssertFalse(model.moveApp(item, toDisplay: "LG-1", spaceIndex: 2, presetID: preset.id))
+        XCTAssertFalse(model.moveApp(item, toDisplay: "BUILTIN", spaceIndex: 2, presetID: "other"))
+        XCTAssertFalse(model.moveApp(item, toDisplay: "BUILTIN", spaceIndex: 3, presetID: preset.id))
+        XCTAssertFalse(model.moveApp(item, toDisplay: "BUILTIN", spaceIndex: 1, presetID: preset.id))
+        XCTAssertFalse(model.moveApp(item, toDisplay: "BUILTIN", spaceIndex: 99, presetID: preset.id))
+        XCTAssertFalse(model.hasChanges(presetID: preset.id))
+        XCTAssertTrue(model.moveApp(item, toDisplay: "BUILTIN", spaceIndex: 2, presetID: preset.id))
+        XCTAssertTrue(model.moveApp(drag(model, preset, from: 2), toDisplay: "BUILTIN", spaceIndex: 1, presetID: preset.id))
+        XCTAssertFalse(model.hasChanges(presetID: preset.id), "移回原处即无变更")
+    }
+
+    func testFailedSaveRetainsDraftAndDoesNotOverwriteNewSnapshot() throws {
+        let preset = try editablePreset()
+        let model = makeModel()
+        XCTAssertTrue(model.moveApp(drag(model, preset), toDisplay: "BUILTIN", spaceIndex: 2, presetID: preset.id))
+        let newer = snapshot(marker: "external")
+        try store.overwritePreset(id: preset.id, snapshot: newer, topology: office)
+        model.saveChanges(presetID: preset.id)
+        XCTAssertTrue(model.hasChanges(presetID: preset.id))
+        XCTAssertEqual(dialogs.errors.count, 1)
+        XCTAssertEqual(store.topology(key: office.identity.key)?.presets.first?.snapshot, newer)
+        model.discardChanges(presetID: preset.id)
+        XCTAssertFalse(model.hasChanges(presetID: preset.id))
     }
 
     // MARK: 工具
