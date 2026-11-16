@@ -1,12 +1,12 @@
 import Core
 import Foundation
 
-// SnapshotEngine.swift — 一次性拍快照（display-presets 票 03，spec §4.3/§8；取代票 12 的 2s 轮询差分 + 防抖落盘）。
-// 只在调用方显式请求时（保存/覆盖预设、调试命令）执行一次：CG 枚举 → 组装（AX 读标题/几何、SLS Space 归属、
-// 屏归属口径，见 SnapshotComposer）→ 连同组装起点的观测拓扑一并返回。引擎无 timer、无通知观察、不落盘，
-// 存储归调用方（PresetStore）。未就绪/镜像中的门控归调用方（保存流程）；恢复管线独占 SkyLight 时拒绝。
+// SnapshotEngine.swift — one-shot capture (display-presets ticket 03, spec §4.3/§8; replaces ticket 12's 2s polling/diffing + debounced persistence).
+// Runs once only on explicit request (save/overwrite preset, debug command): CG enumeration → composition (AX title/geometry, SLS Space ownership,
+// Display Ownership; see SnapshotComposer) → return with topology observed at composition start. No timer, notification observers, or persistence here;
+// caller owns storage (PresetStore) and Not Ready/mirroring gates (save flow); reject while the restore pipeline holds exclusive SkyLight access.
 
-/// 一次拍快照的产物：快照 + 组装起点的观测拓扑（预设存入该拓扑，二者同源同一份显示器读数）
+/// Capture result: snapshot + topology observed at composition start (preset stored under that topology; both use the same display readings).
 public struct LayoutCapture: Sendable {
     public let snapshot: Snapshot
     public let topology: ObservedTopology
@@ -18,18 +18,18 @@ public struct LayoutCapture: Sendable {
 }
 
 public enum SnapshotCaptureError: Error, Equatable {
-    /// 恢复/撤销管线独占 SkyLight（compose 读 SLS 会与管线并发，实测 11-03 managedSpaces 失败）
+    /// Restore/undo pipeline holds exclusive SkyLight access (composition's SLS reads would race; managedSpaces failure measured 11-03).
     case restoreInProgress
-    /// 无活动显示器
+    /// No active displays.
     case noActiveDisplay
-    /// 采样期间显示器集合/几何变化：内容是拔插中途态，与组装起点拓扑不一致
+    /// Display set/geometry changed during sampling: content is mid-hotplug state, inconsistent with topology at composition start.
     case topologyChangedWhileComposing
 }
 
 public final class SnapshotEngine: @unchecked Sendable {
-    /// 延迟几何：组装时的几何覆盖源（生产 = RestoreEngine.DeferredGeometry）
+    /// Deferred geometry: override source during composition (production = RestoreEngine.DeferredGeometry).
     private let deferredGeometry: DeferredGeometryPort?
-    /// 恢复管线独占期间不拍（compose 读 SLS）
+    /// Do not capture during exclusive restore access (composition reads SLS).
     private let session: SkyLightSession
     private let composer: SnapshotComposer
     private let enumerator: WindowEnumerating
@@ -49,7 +49,7 @@ public final class SnapshotEngine: @unchecked Sendable {
                 deferredGeometry: DeferredGeometryPort? = nil,
                 session: SkyLightSession = SkyLightSession(),
                 now: @escaping () -> Date = Date.init) {
-        // compose 与 pending 补写同为 shared 可并发，SLS 读须经 session 串行
+        // Composition and pending writes both use shared access and may overlap; serialize SLS reads through session.
         self.composer = SnapshotComposer(spaces: spaces.map(session.serializingReads), ax: ax)
         self.enumerator = enumerator
         self.displaysProvider = displaysProvider
@@ -60,7 +60,7 @@ public final class SnapshotEngine: @unchecked Sendable {
         self.now = now
     }
 
-    /// 拍一次快照（同步；SLS/AX 读，插拔中可达数秒，调用方自定线程）
+    /// Capture once (synchronous; SLS/AX reads can take seconds during hotplug; caller chooses the thread).
     public func capture() throws -> LayoutCapture {
         guard let result = session.shared({ captureShared() }) else {
             log?.write("[snapshot] action=capture result=skip detail=restore-pipeline-exclusive")
@@ -69,7 +69,7 @@ public final class SnapshotEngine: @unchecked Sendable {
         return try result.get()
     }
 
-    /// 显示器集合 + 全局几何签名（组装前后比对用）
+    /// Display set + global geometry signature (compare before/after composition).
     static func displaySignature(_ displays: [Displays.Info]) -> [String] {
         displays.map { "\($0.uuid ?? "-")#\($0.bounds.minX),\($0.bounds.minY),\($0.bounds.width)x\($0.bounds.height)" }
             .sorted()
@@ -85,8 +85,8 @@ public final class SnapshotEngine: @unchecked Sendable {
         let topology = topologyProvider(displays)
         let snapshot = composer.compose(sample: enumerator.sample(), displays: displays, capturedAt: now(),
                                         geometryOverrides: deferredGeometry?.geometryOverrides() ?? [:])
-        // 采样（SLS/AX，插拔中可达数秒）期间显示器变了 → 内容是拔插中途态，拓扑却是起点：拒绝。
-        // 实测 11-03 09:08:16：拔屏开始 2.2s 后的一份组装按起点拓扑落盘，插回时结构门槛 6 轮不过放弃恢复
+        // Displays changed during sampling (SLS/AX can take seconds during hotplug) → content is mid-hotplug, topology is from the start: reject.
+        // Measured 11-03 09:08:16: composition 2.2s after unplug began was stored under the starting topology; replug then failed six structure-gate rounds and abandoned restore.
         guard Self.displaySignature(displaysProvider()) == Self.displaySignature(displays) else {
             log?.write("[snapshot] action=capture topology=\(topology.identity.key) result=skip "
                 + "detail=topology-changed-while-composing")

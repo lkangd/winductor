@@ -1,9 +1,9 @@
 import XCTest
 @testable import Core
 
-// SnapshotStoreTests — 文件原语验收（原子写、损坏隔离）。
-// 接缝：SnapshotStore。live/history 布局已删（display-presets 票 02），预设布局见 PresetStoreTests。
-// 日志经 spy LogWriting 捕获，不真写盘。
+// SnapshotStoreTests — file primitive acceptance (atomic writes, corruption quarantine).
+// Seam: SnapshotStore. live/history layout removed (display-presets ticket 02); see PresetStoreTests for preset layout.
+// Capture logs through a LogWriting spy without writing them to disk.
 final class SnapshotStoreTests: XCTestCase {
     private var root: URL!
     private var store: SnapshotStore!
@@ -15,7 +15,7 @@ final class SnapshotStoreTests: XCTestCase {
         store = SnapshotStore(directory: root, log: LogSpy { [weak self] in self?.logLines.append($0) })
     }
     override func tearDownWithError() throws {
-        // 恢复可能被收紧的目录权限，保证清理成功
+        // Restore potentially tightened directory permissions to ensure cleanup succeeds.
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path)
         try? FileManager.default.removeItem(at: root)
     }
@@ -31,9 +31,9 @@ final class SnapshotStoreTests: XCTestCase {
                                      x: 0.1, y: 0.1, w: 0.5, h: 0.5, minimized: false)])
     }
 
-    // MARK: 原子写
+    // MARK: Atomic writes
 
-    /// 原子写契约：目标文件内容完整等于新数据；不留临时文件；覆盖写完整替换
+    /// Atomic-write contract: target contains complete new data; no temporary files remain; overwrite fully replaces content.
     func testAtomicWriteLeavesCompleteFileOnly() throws {
         let url = root.appendingPathComponent("k.json")
         let first = try snap("a").encoded()
@@ -42,14 +42,14 @@ final class SnapshotStoreTests: XCTestCase {
 
         let second = try snap("b").encoded()
         try SnapshotStore.atomicWrite(second, to: url)
-        XCTAssertEqual(try Data(contentsOf: url), second, "覆盖写后必须是完整新内容")
+        XCTAssertEqual(try Data(contentsOf: url), second, "Overwrite must contain the complete new content")
 
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: root.path)
             .filter { $0.contains(".tmp-") }
-        XCTAssertTrue(leftovers.isEmpty, "不得残留临时文件：\(leftovers)")
+        XCTAssertTrue(leftovers.isEmpty, "No temporary files may remain: \(leftovers)")
     }
 
-    /// 写入失败（目录不可写）时目标文件保留原完整内容，不留半截
+    /// On write failure (unwritable directory), preserve complete original target content without partial writes.
     func testFailedAtomicWritePreservesPreviousContent() throws {
         let url = root.appendingPathComponent("k.json")
         let first = try snap("a").encoded()
@@ -58,12 +58,12 @@ final class SnapshotStoreTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path) }
         XCTAssertThrowsError(try SnapshotStore.atomicWrite(snap("b").encoded(), to: url))
-        XCTAssertEqual(try Data(contentsOf: url), first, "写失败后旧内容必须原样保留")
+        XCTAssertEqual(try Data(contentsOf: url), first, "Failed write must preserve original content unchanged")
     }
 
-    // MARK: 损坏隔离
+    // MARK: Corruption quarantine
 
-    /// 隔离 = 改名 "<原名>.corrupt-<时间戳>"，原路径腾空；同秒重复隔离追加序号不覆盖
+    /// Quarantine = rename to "<original>.corrupt-<timestamp>", freeing original path; repeated same-second quarantine appends a number instead of overwriting.
     func testQuarantineRenamesAsideWithoutClobbering() throws {
         let url = root.appendingPathComponent("k.json")
         try Data("garbage".utf8).write(to: url)
@@ -73,12 +73,12 @@ final class SnapshotStoreTests: XCTestCase {
 
         XCTAssertTrue(first.lastPathComponent.hasPrefix("k.json.corrupt-"))
         XCTAssertNotEqual(first, second)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "挪开后原路径不得残留")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "Original path must be absent after moving")
         XCTAssertEqual(try Data(contentsOf: first), Data("garbage".utf8))
     }
 }
 
-/// 测试 spy：只捕获日志行，不写盘
+/// Test spy: capture log lines only, no disk writes.
 final class LogSpy: LogWriting {
     private let handler: (String) -> Void
     init(_ handler: @escaping (String) -> Void) { self.handler = handler }

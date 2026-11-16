@@ -3,31 +3,31 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-// AXFacade.swift — AX 门面（票 13 拥有本文件，spec §10.1）。
-// 职责：AXPosition / AXSize / AXMinimized / AXFullScreen 读写、
-//       _AXUIElementGetWindow 配对（dlsym 三级回退，照 05 spike 实测写法）。
-// 错误纪律：无辅助功能权限（AXError.apiDisabled）返回明确错误，绝不崩溃。
+// AXFacade.swift — AX facade (owned by ticket 13, spec §10.1).
+// Responsibilities: read/write AXPosition / AXSize / AXMinimized / AXFullScreen,
+// and pair _AXUIElementGetWindow (three-level dlsym fallback, as validated in spike 05).
+// Error discipline: missing Accessibility permission (AXError.apiDisabled) returns an explicit error, never a crash.
 
-/// AX 操作失败的明确错误（spec §10.2：无权限不崩溃）
+/// Explicit AX operation errors (spec §10.2: missing permission must not crash).
 public enum AXFacadeError: Error, Equatable, Sendable {
-    /// 辅助功能权限缺失（AXError.apiDisabled）
+    /// Accessibility permission is missing (AXError.apiDisabled).
     case apiDisabled
-    /// 系统层失败（AXError.cannotComplete，常见于目标 app 忙/挂起）
+    /// System failure (AXError.cannotComplete, often when the target app is busy/suspended).
     case cannotComplete
-    /// 元素或属性不支持（AXError.attributeUnsupported / .noAttribute / .noValue）
+    /// Unsupported element or attribute (AXError.attributeUnsupported / .noAttribute / .noValue).
     case elementUnsupported
-    /// 元素已失效（AXError.elementInvalid / .cannotComplete 伴随窗口关闭）
+    /// Element is no longer valid (AXError.elementInvalid / .cannotComplete when a window closes).
     case elementInvalid
-    /// 其他 AXError 原码
+    /// Other raw AXError code.
     case failure(code: Int32)
 }
 
 public enum AXFacade {
-    // MARK: - _AXUIElementGetWindow 配对（私有稳路径，spec §5.1：实测 29/29）
+    // MARK: - _AXUIElementGetWindow pairing (stable private path, spec §5.1: measured 29/29)
 
     private typealias AXGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<UInt32>) -> AXError
 
-    /// dlsym 三级回退（照 spike：HIServices → ApplicationServices → 主程序镜像）
+    /// Three-level dlsym fallback (as in the spike: HIServices → ApplicationServices → main executable image).
     private static let getWindowFn: AXGetWindowFn? = {
         let libs = [
             "/System/Library/PrivateFrameworks/HIServices.framework/HIServices",
@@ -42,13 +42,13 @@ public enum AXFacade {
         return nil
     }()
 
-    /// 辅助功能权限是否已授予（未授予时全部读写抛 apiDisabled）
+    /// Whether Accessibility permission is granted (all reads/writes throw apiDisabled otherwise).
     public static func isProcessTrusted() -> Bool { AXIsProcessTrusted() }
 
-    /// _AXUIElementGetWindow 是否可加载（配对能力的启动探针）
+    /// Whether _AXUIElementGetWindow can be loaded (startup probe for pairing capability).
     public static func isPairingAvailable() -> Bool { getWindowFn != nil }
 
-    /// AXUIElement → CGWindowID（kCGWindowNumber）。失败抛明确错误。
+    /// AXUIElement → CGWindowID (kCGWindowNumber). Throws an explicit error on failure.
     public static func windowID(of element: AXUIElement) throws -> UInt32 {
         guard let f = getWindowFn else { throw AXFacadeError.elementUnsupported }
         var wid: UInt32 = 0
@@ -57,10 +57,10 @@ public enum AXFacade {
         return wid
     }
 
-    // MARK: - 元素枚举
+    // MARK: - Element enumeration
 
-    /// 某 app 的全部 AX 窗口元素（AXWindows 属性）。
-    /// messagingTimeout：设在本次查询所用的 app 元素上（超时只对设置它的元素对象生效）
+    /// All AX window elements of an app (AXWindows attribute).
+    /// messagingTimeout: set on the app element used for this query (applies only to that element object).
     public static func windows(ofApplication pid: pid_t, messagingTimeout: Float? = nil) throws -> [AXUIElement] {
         let app = AXUIElementCreateApplication(pid)
         if let t = messagingTimeout { AXUIElementSetMessagingTimeout(app, t) }
@@ -71,10 +71,10 @@ public enum AXFacade {
         return array.map { $0 as! AXUIElement }
     }
 
-    /// CGWindowID → AX 元素反查（遍历运行中 app 配对；全屏后台窗口 AX 不可见会返回 nil，spike #4 实测）。
+    /// Reverse lookup CGWindowID → AX element (pair running apps; returns nil for AX-invisible background fullscreen windows, measured in spike #4).
     public static func findWindow(withWindowID wid: UInt32) -> AXUIElement? {
-        // 先按 CG owner pid 只查所属 app（实测全量遍历被 WebKit 等无响应进程各拖 1.5s，单次 ~4.7s）；
-        // CG 查不到 owner 才回退全量遍历
+        // First query only the app identified by CG owner pid (full traversal encountered unresponsive WebKit processes, each costing 1.5s, ~4.7s total);
+        // fall back to full traversal only if CG cannot identify the owner.
         if let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(wid)) as? [[String: Any]],
            let pid = info.first?[kCGWindowOwnerPID as String] as? pid_t {
             guard let wins = try? windows(ofApplication: pid, messagingTimeout: 1.5) else { return nil }
@@ -88,13 +88,13 @@ public enum AXFacade {
         return nil
     }
 
-    /// 一次遍历建 windowID → AX 元素索引（L1 批量摆位用；逐窗全量遍历实测 105s，索引后秒级）。
-    /// pids：只查这些进程（nil = 全部运行中 app）。全量遍历会撞上 WebKit 等无响应 helper 进程，
-    /// 实测 prepare 稳定吃掉 4.6–5.4s（11-03 四轮日志）；调用方按 CG owner pid 收窄。
-    /// timeoutPerApp：每个 app 元素的消息超时（秒），防单 app 卡顿拖住整轮。
-    /// 各 pid 并发查询（不同 app 的 AX 读互不依赖），整轮上限 ≈ 单 app 超时。
-    /// indexedPIDs = AXWindows 读成功的进程：其 CG 窗不在 windows 里 = 非 AX 窗口（Chrome 气泡/信息栏等
-    /// 辅助条，实测 363×89、1920×46），写几何必失败，调用方可直接放弃不再反查
+    /// Build a windowID → AX element index in one traversal (L1 batch placement; per-window full traversal measured 105s, indexing reduced it to seconds).
+    /// pids: query only these processes (nil = all running apps). Full traversal encounters unresponsive helpers such as WebKit,
+    /// consistently costing prepare 4.6–5.4s (four log runs on 11-03); callers narrow by CG owner pid.
+    /// timeoutPerApp: message timeout in seconds on each app element, so one stalled app cannot block the entire round.
+    /// Query pids concurrently (AX reads across apps are independent); total bound ≈ one app timeout.
+    /// indexedPIDs = processes whose AXWindows read succeeded: CG windows absent from windows are non-AX windows (Chrome bubbles/info bars
+    /// and other auxiliary strips, measured 363×89 and 1920×46); geometry writes will fail, so callers may give up without another reverse lookup.
     public static func makeWindowIndex(pids: Set<pid_t>? = nil, timeoutPerApp: Float? = nil)
         -> (windows: [UInt32: AXUIElement], indexedPIDs: Set<pid_t>) {
         let targets = pids.map(Array.init) ?? NSWorkspace.shared.runningApplications
@@ -104,7 +104,7 @@ public enum AXFacade {
         var index: [UInt32: AXUIElement] = [:]
         var indexed = Set<pid_t>()
         DispatchQueue.concurrentPerform(iterations: targets.count) { i in
-            // 超时须经 windows(ofApplication:) 传入：只对设置它的那个 app 元素对象生效
+            // Pass the timeout through windows(ofApplication:): it applies only to the app element object on which it is set.
             guard let wins = try? windows(ofApplication: targets[i], messagingTimeout: timeoutPerApp) else { return }
             var local: [UInt32: AXUIElement] = [:]
             for w in wins {
@@ -115,13 +115,13 @@ public enum AXFacade {
         return (index, indexed)
     }
 
-    /// windowID → CG owner pid（一次 CGWindowList 读）；查不到的窗不在结果里
+    /// windowID → CG owner pid (one CGWindowList read); windows with unknown owners are omitted.
     public static func owners(of windowIDs: [UInt32]) -> [UInt32: pid_t] {
         let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
         return owners(of: windowIDs, in: info)
     }
 
-    /// owners 的纯函数核心（windowInfo = CGWindowListCopyWindowInfo 字典数组）
+    /// Pure core of owners (windowInfo = CGWindowListCopyWindowInfo dictionary array).
     public static func owners(of windowIDs: [UInt32], in windowInfo: [[String: Any]]) -> [UInt32: pid_t] {
         let wanted = Set(windowIDs)
         var out: [UInt32: pid_t] = [:]
@@ -133,7 +133,7 @@ public enum AXFacade {
         return out
     }
 
-    // MARK: - 几何读写（AXPosition / AXSize）
+    // MARK: - Geometry reads/writes (AXPosition / AXSize)
 
     public static func position(of element: AXUIElement) throws -> CGPoint {
         try axValue(element, attribute: "AXPosition", type: .cgPoint)
@@ -155,7 +155,7 @@ public enum AXFacade {
         try set(element, attribute: "AXSize", value: v)
     }
 
-    // MARK: - 状态读写（AXMinimized / AXFullScreen）
+    // MARK: - State reads/writes (AXMinimized / AXFullScreen)
 
     public static func isMinimized(of element: AXUIElement) throws -> Bool {
         try boolAttribute(element, attribute: "AXMinimized")
@@ -173,7 +173,7 @@ public enum AXFacade {
         try setBool(element, attribute: "AXFullScreen", value: fullScreen)
     }
 
-    // MARK: - 内部助手
+    // MARK: - Internal helpers
 
     private static func copy(_ element: AXUIElement, attribute: String) throws -> CFTypeRef {
         var value: CFTypeRef?

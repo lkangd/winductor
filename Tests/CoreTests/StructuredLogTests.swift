@@ -1,10 +1,10 @@
 import XCTest
 @testable import Core
 
-// StructuredLogTests — 日志行格式（spec §10.4）与文件 sink（延迟建目录）验收。
-// 接缝：StructuredLog.restoreLine/degradeLine、FileLogSink(LogWriting)。
+// StructuredLogTests — log format (spec §10.4) and file sink (lazy directory creation) acceptance.
+// Seams: StructuredLog.restoreLine/degradeLine, FileLogSink(LogWriting).
 final class StructuredLogTests: XCTestCase {
-    /// [restore] 行逐字段按 spec §10.4 原文格式
+    /// [restore] line fields follow original spec §10.4 format.
     func testRestoreLineFormat() {
         let line = StructuredLog.restoreLine(
             layer: 2, wid: 173, app: "com.google.Chrome", action: .moveToSpace,
@@ -16,7 +16,7 @@ final class StructuredLogTests: XCTestCase {
             + "before=(100,200,800,600) after=(100,200,800,600) result=ok")
     }
 
-    /// skip 行的注册扩展键（reason=/detail=）接在冻结字段之后；缺省时与冻结格式逐字节一致
+    /// Registered skip extensions (reason=/detail=) follow frozen fields; defaults preserve the frozen format byte-for-byte.
     func testRestoreLineSkipExtensionKeys() {
         let line = StructuredLog.restoreLine(
             layer: 2, wid: 0, app: "com.t.gone", action: .moveToSpace,
@@ -30,34 +30,34 @@ final class StructuredLogTests: XCTestCase {
             target: "A-uuid/2", before: "b", after: "-", result: .skip,
             reason: "fullscreen-exit-pending", detail: "already-at-target")
         XCTAssertTrue(withDetail.hasSuffix("result=skip reason=fullscreen-exit-pending detail=already-at-target"),
-                      "实际行：\(withDetail)")
+                      "Actual line: \(withDetail)")
     }
 
-    /// [degrade] 行逐字段按 spec §10.4 原文格式
+    /// [degrade] line fields follow original spec §10.4 format.
     func testDegradeLineFormat() {
         let line = StructuredLog.degradeLine(layer: 2, reason: "probe-miss", detail: "SLSBridgedMoveWindowsToManagedSpaceOperation not found")
         XCTAssertEqual(line,
             "[degrade] layer=L2 reason=probe-miss detail=SLSBridgedMoveWindowsToManagedSpaceOperation not found")
     }
 
-    /// 文件 sink：目录延迟创建（首次 write 才建），行前缀 ISO8601 时间戳，追加写
+    /// File sink: lazy directory creation (first write), ISO8601 timestamp prefix, append writes.
     func testFileSinkLazyDirectoryAndAppend() throws {
         let root = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
         let dir = root.appendingPathComponent("logs")
         let sink = FileLogSink(directory: dir, fileName: "test.log")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path), "目录应延迟到首次写入才创建")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path), "Directory must be created lazily on first write")
         sink.write("[degrade] layer=L1 reason=probe-miss detail=x")
         sink.write("[restore] L1 wid=1 app=a action=position target=t before=b after=a result=skip")
         let text = try String(contentsOf: dir.appendingPathComponent("test.log"), encoding: .utf8)
         let lines = text.split(separator: "\n").map(String.init)
-        XCTAssertEqual(lines.count, 2, "第二次写入应追加而非覆盖")
-        XCTAssertTrue(lines[0].hasSuffix(" [degrade] layer=L1 reason=probe-miss detail=x"), "实际行：\(lines[0])")
+        XCTAssertEqual(lines.count, 2, "Second write must append instead of overwriting")
+        XCTAssertTrue(lines[0].hasSuffix(" [degrade] layer=L1 reason=probe-miss detail=x"), "Actual line: \(lines[0])")
         XCTAssertTrue(lines[1].hasSuffix(" result=skip"))
-        // 时间戳前缀：ISO8601 可解析
+        // Timestamp prefix: parseable ISO8601.
         let prefix = lines[0].dropLast(" [degrade] layer=L1 reason=probe-miss detail=x".count)
         XCTAssertNotNil(ISO8601DateFormatter().date(from: String(prefix)) ?? ISO8601DateFormatter.withFractionalSeconds.date(from: String(prefix)),
-                        "行首应为 ISO8601 时间戳：\(prefix)")
+                        "Line must start with an ISO8601 timestamp: \(prefix)")
     }
 }
 

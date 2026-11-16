@@ -2,10 +2,10 @@ import CoreGraphics
 import XCTest
 @testable import Core
 
-// LiveWindowLocatorTests — 屏归属 + 比例几何（GLOSSARY「屏归属」）。
-// 接缝：LiveWindowLocator.locate（快照、恢复、验证器共用）。
+// LiveWindowLocatorTests — Display Ownership + proportional geometry (GLOSSARY: Display Ownership).
+// Seam: LiveWindowLocator.locate (shared by snapshot, restore, and verifier).
 final class LiveWindowLocatorTests: XCTestCase {
-    /// 双屏：A (0,0,1000,1000)、B (2000,0,1000,500)
+    /// Two displays: A (0,0,1000,1000), B (2000,0,1000,500).
     private let displays = [
         Displays.Info(id: 1, bounds: CGRect(x: 0, y: 0, width: 1000, height: 1000), uuid: "A-uuid"),
         Displays.Info(id: 2, bounds: CGRect(x: 2000, y: 0, width: 1000, height: 500), uuid: "B-uuid"),
@@ -22,7 +22,7 @@ final class LiveWindowLocatorTests: XCTestCase {
                                  spaceIDByWindow: spaces, spaceEntries: [spaceA, spaceB])
     }
 
-    /// 后台 Space 窗的 frame 是过期值（11-03 实测）：frame 落在 B，所属 Space 在 A → 归 A
+    /// Background Space windows have stale frames (measured 11-03): frame on B, Space on A → ownership A.
     func testSpaceOwnershipBeatsStaleFrame() {
         let located = locate([sample(1, CGRect(x: 2100, y: 100, width: 400, height: 200), onscreen: false)],
                              spaces: [1: spaceA.spaceID])
@@ -30,8 +30,8 @@ final class LiveWindowLocatorTests: XCTestCase {
         XCTAssertEqual(located.first?.space, spaceA)
     }
 
-    /// SLS 报的 Space 所属屏已不在当前拓扑（拔屏后 SLS 尚未跟上）：按 frame 兜底定屏，且不得带出
-    /// 该陈旧 Space（否则快照会记成「兜底屏 UUID + 旧 Space 的 index」）
+    /// SLS reports a Space on a display absent from current topology (SLS lags after unplug): use frame fallback and discard
+    /// the stale Space (otherwise snapshot records fallback display UUID + old Space index).
     func testSpaceOnAbsentDisplayIsDroppedWithFrameFallback() {
         let gone = SpaceEntry(spaceID: 30, displayUUID: "GONE-uuid", index: 3, kind: 0)
         let located = LiveWindowLocator.locate(
@@ -41,21 +41,21 @@ final class LiveWindowLocatorTests: XCTestCase {
         XCTAssertNil(located.first?.space)
     }
 
-    /// 无 Space 归属：跨屏窗按 frame 交集面积最大者定屏（A 交 100×1000，B 交 400×500）
+    /// No Space ownership: choose greatest frame overlap for spanning window (A overlaps 100×1000, B 400×500).
     func testWithoutSpaceLargestIntersectionWins() {
         let located = locate([sample(1, CGRect(x: 900, y: 0, width: 1500, height: 1000))])
         XCTAssertEqual(located.map(\.display.uuid), ["B-uuid"])
         XCTAssertNil(located.first?.space)
     }
 
-    /// 完全屏外（落在 A、B 之间的缝里）：取中心距离最近的屏（窗中心 (1750,50)：距 B 中心更近）
+    /// Wholly offscreen (gap between A and B): nearest display center (window center (1750,50) is closer to B).
     func testOffscreenFallsBackToNearestCenter() {
         let located = locate([sample(1, CGRect(x: 1600, y: 0, width: 300, height: 100))])
         XCTAssertEqual(located.map(\.display.uuid), ["B-uuid"])
     }
 
-    /// 比例几何在归属屏整块 bounds 上归一并夹 [0,1]（快照值是夹过的，比对两侧须同口径）：
-    /// A 上窗 (-100,250,500,1200) → x 夹 0、y 0.25、w 0.5、h 夹 1
+    /// Normalize to owning display's full bounds and clamp to [0,1] (snapshot values are clamped; comparison sides must agree):
+    /// Window on A (-100,250,500,1200) → x clamped to 0, y 0.25, w 0.5, h clamped to 1.
     func testRatioIsClampedToUnitRange() {
         let located = locate([sample(1, CGRect(x: -100, y: 250, width: 500, height: 1200))],
                              spaces: [1: spaceA.spaceID])
@@ -64,7 +64,7 @@ final class LiveWindowLocatorTests: XCTestCase {
         XCTAssertEqual(w?.w, 0.5); XCTAssertEqual(w?.h, 1)
     }
 
-    /// 在 B（1000×500）上按 B 的 bounds 归一：(2250,100,500,250) → (0.25,0.2,0.5,0.5)
+    /// On B (1000×500), normalize to B's bounds: (2250,100,500,250) → (0.25,0.2,0.5,0.5).
     func testRatioUsesOwningDisplayBounds() {
         let located = locate([sample(1, CGRect(x: 2250, y: 100, width: 500, height: 250))],
                              spaces: [1: spaceB.spaceID])
@@ -73,7 +73,7 @@ final class LiveWindowLocatorTests: XCTestCase {
         XCTAssertEqual(w?.w, 0.5); XCTAssertEqual(w?.h, 0.5)
     }
 
-    /// 归属屏取不到稳定 UUID（nil/空）或尺寸为 0：无从记录比对，丢弃该窗（不写空 UUID）
+    /// Owning display lacks stable UUID (nil/empty) or has zero size: cannot record/compare, discard window (do not write empty UUID).
     func testDropsWindowWhenOwningDisplayUnusable() {
         let unusable = [
             Displays.Info(id: 1, bounds: CGRect(x: 0, y: 0, width: 1000, height: 1000), uuid: nil),
