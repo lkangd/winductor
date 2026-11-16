@@ -30,6 +30,7 @@ let package = Package(
             dependencies: ["Localization", "Core", "AXFacade", "SpaceAdapter", "SnapshotEngine", "RestoreEngine"]
         ),
         .testTarget(name: "MenubarKitTests", dependencies: ["Localization", "MenubarKit"]),
+        .testTarget(name: "VerifyCLITests", dependencies: ["VerifyCLI", "Localization", "Core"]),
         .testTarget(name: "CoreTests", dependencies: ["Localization", "Core"]),
         .testTarget(name: "SnapshotEngineTests", dependencies: ["Localization", "SnapshotEngine", "Core"]),
         .testTarget(name: "RestoreEngineTests", dependencies: ["Localization", "RestoreEngine", "Core"]),
