@@ -10,7 +10,7 @@ import Localization
 public final class MainWindowModel: ObservableObject {
     @Published public private(set) var languageSelection: LanguagePreference = .system
     @Published public private(set) var languageRestartRequired = false
-    private let localization: Localization
+    public let localization: Localization
     private let languageSettings: LanguageSettings
     /// State source for preset-management pages.
     public let presets: PresetManagerModel

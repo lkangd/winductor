@@ -149,7 +149,7 @@ final class MainWindowStateTests: XCTestCase {
             GeneralPageState.make(status: status(ax: true, sc: true), loginLaunchChecked: false, canUndo: false,
                                   presetsFolder: folder("presets"), logsFolder: folder("logs"),
                                   paneNames: .forSystem(OperatingSystemVersion(majorVersion: major, minorVersion: 0,
-                                                                               patchVersion: 0)), localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
+                                                                               patchVersion: 0), preferredLanguages: ["zh-Hans"]), localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")))
         }
         XCTAssertEqual(make(15).accessibilityName, "辅助功能")
         XCTAssertEqual(make(15).screenCaptureName, "录屏与系统录音")

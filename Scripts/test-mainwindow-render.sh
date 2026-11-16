@@ -37,4 +37,15 @@ export WINDUCTOR_APP_BUNDLE_PATH="$APP"
 export WINDUCTOR_MAINWINDOW_RENDER_DIR="$OUT"
 export WINDUCTOR_MAINWINDOW_RENDER_SCALE="$SCALE"
 echo "==> UI host linked-SDK=$SDK, requested backing=${SCALE}×"
-"$HOST_DIR/xctest" -XCTest 'MenubarKitTests.MainWindowRenderHarness/testContentButtonLabelsAreVerticallyCentered,MenubarKitTests.MainWindowRenderHarness/testContentButtonStyleKeepsActionsAndDisabledState' "$BUNDLE"
+# Run every language in a fresh process. Each required case must pass in each process.
+result=0
+for language in ${WINDUCTOR_RENDER_LANGUAGES:-en zh-Hans zh-Hant}; do
+    export WINDUCTOR_RENDER_LANGUAGE="$language"
+    export WINDUCTOR_MAINWINDOW_RENDER_DIR="$OUT/$language"
+    export WINDUCTOR_PERMISSION_RENDER_DIR="$OUT/$language"
+    export WINDUCTOR_POPOVER_RENDER_DIR="$OUT/$language"
+    mkdir -p "$OUT/$language"
+    echo "[render-language] $language"
+    "$HOST_DIR/xctest" -XCTest "${WINDUCTOR_RENDER_FILTER:-MenubarKitTests.MainWindowRenderHarness/testContentButtonLabelsAreVerticallyCentered,MenubarKitTests.MainWindowRenderHarness/testContentButtonStyleKeepsActionsAndDisabledState,MenubarKitTests.MainWindowRenderHarness/testProductionWindowDragUsesSameSessionAtSourceAndDestination,MenubarKitTests.MainWindowRenderHarness/testRenderLocalizationMatrix,MenubarKitTests.PermissionGuideRenderHarness/testRenderPermissionWindowCases,MenubarKitTests.RestorePopoverRenderHarness/testRenderPopoverCases}" "$BUNDLE" || result=1
+done
+exit "$result"

@@ -146,7 +146,9 @@ private struct ScreenTile: View {
                 Text(display.name).font(.system(size: isCompact ? 10 : 11, weight: .medium))
                     .lineLimit(2).minimumScaleFactor(0.8).multilineTextAlignment(.center)
                 Text(display.resolutionText).font(.system(size: isCompact ? 9 : 10))
-                    .monospacedDigit().foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
+                    // Portrait tiles wrap grouped dimensions instead of clipping or shrinking below readable size.
+                    .monospacedDigit().foregroundStyle(.secondary).lineLimit(2)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 6).padding(.top, 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)

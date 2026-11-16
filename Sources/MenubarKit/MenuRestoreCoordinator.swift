@@ -210,14 +210,14 @@ public final class MenuRestoreCoordinator {
 
     /// Build the full menu from current state and availability (spec §6.1).
     public func makeReadyMenu() -> NSMenu {
-        let menu = WiredMenuBuilder.build(menuContent())
+        let menu = WiredMenuBuilder.build(menuContent(), localization: localization)
         menu.delegate = menuWillOpenCarrier  // Refresh topology, presets, Undo availability, and checkmarks on open.
         return menu
     }
 
     /// Rebuild items inside the existing NSMenu so an open menu keeps its identity.
     public func refreshItemsInPlace(_ menu: NSMenu) {
-        let fresh = WiredMenuBuilder.build(menuContent())
+        let fresh = WiredMenuBuilder.build(menuContent(), localization: localization)
         menu.removeAllItems()
         // An NSMenuItem cannot belong to two menus; remove it from the temporary menu before inserting it.
         while let item = fresh.items.first {
@@ -263,11 +263,11 @@ public final class MenuRestoreCoordinator {
             statusLineTitle: StatusLineState.title(displayCount: observed.displays.count,
                                                    isMirrored: observed.isMirrored,
                                                    presetCount: presets.count,
-                                                   autoPresetName: record?.autoPreset?.name),
+                                                   autoPresetName: record?.autoPreset?.name, localization: localization),
             canSavePreset: savePreset.availability() == .available,
             restorePresets: presets.map { RestorePresetMenuEntry(id: $0.id, name: $0.name, isAuto: $0.isAuto) },
             canUndo: undo.isAvailable(),
-            capabilityTitle: CapabilityStatusLine.title(for: capabilityLayers()),
+            capabilityTitle: CapabilityStatusLine.title(for: capabilityLayers(), localization: localization),
             onSavePreset: { [weak self] in self?.savePresetTapped() },
             // Bind the topology at menu construction; changed topology at click time is rejected as topology-mismatch.
             onRestorePreset: { [weak self] id in self?.restorePreset(id: id, topologyKey: key) },
