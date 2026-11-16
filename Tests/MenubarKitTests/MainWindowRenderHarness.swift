@@ -11,7 +11,7 @@ import Vision
 // WINDUCTOR_MAINWINDOW_RENDER_DIR; use the matched-SDK runner for acceptance.
 // Captures include General/About, arrangements, header blur/borders and draft actions.
 // Composited test-owned windows preserve materials, corners and traffic lights without
-// Screen Recording permission. cacheDisplay is the explicit non-vibrant fallback.
+// Screen Recording permission. Captures must settle at the actual backing size or fail.
 final class MainWindowRenderHarness: XCTestCase {
     private final class KeyWindow: NSWindow {
         override var canBecomeKey: Bool { true }
@@ -160,17 +160,41 @@ final class MainWindowRenderHarness: XCTestCase {
                       "Read-only backdrop must not register native drop destinations")
         backdropWindow.orderOut(nil)
         for targetIndex in [2, 1, 2, 1] {
-            let sources = descendants(host).compactMap { $0 as? PresetAppDragSource.DragSourceView }
-                .filter { $0.item?.bundleID == "com.apple.dt.Xcode" && $0.item?.presetID == fixture.workID }
-            // SwiftUI retains the outgoing lifted row during the opacity transition. Its clipped
-            // visibleRect is empty and native hit testing rejects it; count actual mouse targets.
-            let interactive = sources.filter { source in
-                guard !source.visibleRect.isEmpty, !source.isHiddenOrHasHiddenAncestor else { return false }
-                let point = source.convert(NSPoint(x: source.visibleRect.midX, y: source.visibleRect.midY), to: host.superview)
-                return host.hitTest(point) === source
-            }
-            XCTAssertEqual(interactive.count, 1, "Exactly one production row must accept a drag")
+            let expectedSpace = try XCTUnwrap(model.detail(presetID: fixture.workID)?.displays
+                .first { $0.uuid == "DELL-1" }?.spaces.first { $0.apps.contains { $0.bundleID == "com.apple.dt.Xcode" } }?.index)
+            let started = Date(), deadline = started.addingTimeInterval(2)
+            var interactive: [PresetAppDragSource.DragSourceView] = []
+            repeat {
+                let sources = descendants(host).compactMap { $0 as? PresetAppDragSource.DragSourceView }
+                    .filter { $0.item?.bundleID == "com.apple.dt.Xcode" && $0.item?.presetID == fixture.workID }
+                // An outgoing lifted row can remain in the tree while the incoming row is not
+                // yet hit-test-ready. Only actual mouse targets count; ambiguity fails immediately.
+                interactive = sources.filter { source in
+                    guard source.window === window, !source.visibleRect.isEmpty,
+                          !source.isHiddenOrHasHiddenAncestor else { return false }
+                    let point = source.convert(NSPoint(x: source.visibleRect.midX, y: source.visibleRect.midY), to: host.superview)
+                    return host.hitTest(point) === source
+                }
+                if interactive.count == 1, interactive[0].item?.spaceIndex == expectedSpace {
+                    if Date().timeIntervalSince(started) >= 0.05 {
+                        print("[native-source-ready] source=\(expectedSpace) elapsed=\(Date().timeIntervalSince(started))")
+                    }
+                    break
+                }
+                let geometry = sources.map { source in
+                    "space=\(source.item?.spaceIndex ?? -1) bounds=\(source.bounds) visible=\(source.visibleRect) hit=\(interactive.contains { $0 === source })"
+                }
+                print("[native-source-readiness] target=\(targetIndex) expectedSource=\(expectedSpace) elapsed=\(Date().timeIntervalSince(started)) candidates=\(geometry)")
+                if interactive.count > 1 {
+                    XCTFail("Multiple production rows accept the same drag: \(geometry)")
+                    throw NSError(domain: "NativeDragReadiness", code: 1)
+                }
+                window.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            } while Date() < deadline
+            XCTAssertEqual(interactive.count, 1, "A unique production row must become hit-test-ready within two seconds")
             let source = try XCTUnwrap(interactive.first)
+            XCTAssertEqual(source.item?.spaceIndex, expectedSpace, "The interactive source must reflect the committed Desktop")
             let item = try XCTUnwrap(source.item)
             source.onBegin?()
             settle()
