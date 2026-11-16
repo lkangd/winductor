@@ -28,6 +28,12 @@ class UIEvaluationTests(unittest.TestCase):
         self.assertEqual(result["status"], "passed")
         self.assertEqual(result["tests"], {"passed": 1, "failed": 0, "skipped": 1})
 
+    def test_interleaved_stdout_does_not_hide_a_case_failure(self):
+        log = "[render-environment] partialTest Case 'centering' failed (0.1 seconds)."
+        result = ui.evaluate(log, 1, 2)
+        self.assertEqual(result["tests"], {"passed": 0, "failed": 1, "skipped": 0})
+        self.assertEqual(result["status"], "failed")
+
     def test_complete_render_matrix_member_passes(self):
         for scale in [1, 2]:
             self.assertEqual(ui.evaluate(render_log(scale), 0, scale)["status"], "passed")

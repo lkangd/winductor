@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 RENDER_TESTS = {"testContentButtonLabelsAreVerticallyCentered", "testContentButtonStyleKeepsActionsAndDisabledState",
                 "testProductionWindowDragUsesSameSessionAtSourceAndDestination", "testRenderLocalizationMatrix",
                 "testRenderPermissionWindowCases", "testRenderPopoverCases"}
-CASE = re.compile(r"^Test Case ['‘](.+?)['’] (passed|failed|skipped)", re.MULTILINE)
+# XCTest stderr can follow an unterminated buffered stdout diagnostic on the same line.
+CASE = re.compile(r"Test Case ['‘](.+?)['’] (passed|failed|skipped)", re.MULTILINE)
 ENVIRONMENT = re.compile(r"\[render-environment\] backingScale=([\d.]+) requestedScale=(\d+) dark=(true|false) width=([\d.]+) height=([\d.]+)")
 SDK = re.compile(r"\[render-sdk\] product=([\d.]+) host=([\d.]+)")
 
