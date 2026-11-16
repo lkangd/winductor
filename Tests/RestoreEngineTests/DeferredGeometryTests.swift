@@ -6,9 +6,7 @@ import Foundation
 import SnapshotEngine
 import XCTest
 
-// DeferredGeometryTests — 延迟几何模块（记录 → 覆盖 → 可见即补写）。
-// 接缝：DeferredGeometry 公共接口（replacePending / geometryOverrides / tick / start·stop），
-// 注入 FakeBridge（活跃 Space、窗归属）+ FakeGeometry（AX 写）。
+// DeferredGeometry public-boundary tests for recording, overrides, ticking, and lifecycle, using injected Space and geometry adapters.
 final class DeferredGeometryTests: XCTestCase {
     private let entry = PendingGeometryEntry(windowID: 7, displayUUID: "A-uuid", x: 0.1, y: 0.2, w: 0.5, h: 0.4)
 
@@ -19,7 +17,7 @@ final class DeferredGeometryTests: XCTestCase {
                          frameReader: { _ in nil })
     }
 
-    /// 补写前快照按 pending 目标记录（防 macOS 中间态被固化成下次恢复目标，11-03 ghostty/WeCom）
+    /// Capture pending targets before application so intermediate macOS geometry never becomes the next Restore target.
     func testRecordedPendingBecomesSnapshotOverride() throws {
         let module = try makeModule(bridge: FakeBridge(entries: [], byWindow: [:]))
         XCTAssertEqual(module.geometryOverrides(), [:])
@@ -28,7 +26,7 @@ final class DeferredGeometryTests: XCTestCase {
                        [7: WindowGeometryOverride(displayUUID: "A-uuid", x: 0.1, y: 0.2, w: 0.5, h: 0.4)])
     }
 
-    /// 一轮消费：窗所在 Space 是某屏活跃 Space = 用户看得见 = AX 可写 → 补写并消费；其余保留
+    /// Apply and consume windows on active Spaces; retain all others.
     func testTickAppliesOnlyWindowsOnActiveSpaces() throws {
         let bridge = FakeBridge(entries: [], byWindow: [7: 5, 8: 99])
         bridge.activeSpaces = [5]
@@ -41,10 +39,10 @@ final class DeferredGeometryTests: XCTestCase {
 
         XCTAssertEqual(geometry.calls, [FakeGeometry.Call(windowID: 7, position: CGPoint(x: 100, y: 200),
                                                           size: CGSize(width: 500, height: 400))])
-        XCTAssertEqual(Array(module.geometryOverrides().keys), [8], "已补写的窗不再覆盖快照")
+        XCTAssertEqual(Array(module.geometryOverrides().keys), [8], "Applied windows no longer override snapshots")
     }
 
-    /// 恢复管线独占期间不消费（管线自己在摆窗，补写会与之争 AX）
+    /// Do not consume while Restore holds exclusivity and owns AX placement.
     func testTickSkippedWhilePipelineExclusive() throws {
         let bridge = FakeBridge(entries: [], byWindow: [7: 5])
         bridge.activeSpaces = [5]
@@ -58,13 +56,12 @@ final class DeferredGeometryTests: XCTestCase {
         XCTAssertEqual(Array(module.geometryOverrides().keys), [7])
     }
 
-    /// 补写 AX 写阻塞超过排空上限，管线照常开工并写下目标：旧补写迟到返回记 stale、不消费不计失败；
-    /// 管线为该窗补记 pending，下一轮补写重写管线目标 ⇒ 最终几何 = 管线结果（不跳回旧 pending）
+    /// If an old deferred write exceeds drain timeout, a new pipeline may proceed. Ignore stale results and reapply the new target afterward so late old writes cannot win.
     func testPipelineGeometryWinsOverDeferredApplyStillInFlightAfterDrainTimeout() throws {
         try assertPipelineGeometryWinsOverStaleDeferredApply(oldWriteReturnsDuringPipelineWrite: false)
     }
 
-    /// 旧补写在管线 L1 写之后落地、并在 L1 写返回前已注销在途：管线须在写前就认出在途
+    /// Detect old in-flight work before L1 writes, even if it completes and unregisters before the L1 call returns.
     func testPipelineGeometryWinsWhenStaleDeferredApplyFinishesDuringPipelineWrite() throws {
         try assertPipelineGeometryWinsOverStaleDeferredApply(oldWriteReturnsDuringPipelineWrite: true)
     }
@@ -107,26 +104,25 @@ final class DeferredGeometryTests: XCTestCase {
         _ = try engine.restore(snapshot: snapshot)
 
         let target = FakeGeometry.Call(windowID: 101, position: CGPoint(x: 100, y: 100), size: CGSize(width: 400, height: 400))
-        XCTAssertEqual(pipelineWriter.calls, [target], "排空超时后管线照常写目标")
+        XCTAssertEqual(pipelineWriter.calls, [target], "The pipeline writes its target after drain timeout")
 
         if !oldWriteReturnsDuringPipelineWrite {
             releaseApply.signal()
             XCTAssertEqual(staleTickDone.wait(timeout: .now() + 2), .success)
         }
         XCTAssertTrue(log.all.contains("[restore] deferred wid=101 result=stale detail=pipeline-started-during-apply"),
-                      "实际：\(log.all)")
+                      "Actual: \(log.all)")
         XCTAssertEqual(module.geometryOverrides()[101],
                        WindowGeometryOverride(displayUUID: "A-uuid", x: 0.1, y: 0.1, w: 0.4, h: 0.4),
-                       "管线为在途窗补记本轮目标，旧补写不得消费它")
+                       "Old deferred writes must not consume the pipeline's replacement target")
 
         deferredWriter.onApply = nil
         module.tick()
-        XCTAssertEqual(deferredWriter.calls.last, target, "下一轮补写重写管线目标，盖过迟到的旧写")
+        XCTAssertEqual(deferredWriter.calls.last, target, "The next deferred write reapplies the pipeline target after the late old write")
         XCTAssertNil(module.geometryOverrides()[101])
     }
 
-    /// 自驱：start 后 Space 切换即补一轮（后台窗正是在用户切过去时才可写，不等下一个 2s tick）；
-    /// stop 后断环释放（11-03 实测缺陷：消费器曾因 [weak self] 随装配函数返回被释放，pending 从未消费）
+    /// Space changes trigger consumption without waiting for the next poll. start retains the service; stop breaks the cycle.
     func testStartedModuleConsumesOnSpaceChangeAndReleasesAfterStop() throws {
         let bridge = FakeBridge(entries: [], byWindow: [7: 5])
         bridge.activeSpaces = [5]
@@ -139,7 +135,7 @@ final class DeferredGeometryTests: XCTestCase {
             module.start(interval: 60, center: center)
             weakModule = module
         }
-        XCTAssertNotNil(weakModule, "启动后自持存活，直到 stop")
+        XCTAssertNotNil(weakModule, "Keep the service alive from start until stop")
 
         center.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         let applied = expectation(description: "applied")

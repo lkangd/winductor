@@ -4,8 +4,7 @@ import Foundation
 import RestoreEngine
 import XCTest
 
-// SimulationTests — simulate-restore 干跑接缝的测试（retro 优化：多屏行为免硬件可验）。
-// 钉住三件事：fixture 解码默认值、三屏全匹配干跑走真实管线、部分拓扑按「目标屏缺失」计 skip。
+// Simulation tests cover fixture defaults, a three-display production dry run, and missing-target-display skips without hardware.
 
 final class SimulationTests: XCTestCase {
     func testFullscreenFromBuiltinToThirdPortraitDisplay() throws {
@@ -38,7 +37,7 @@ final class SimulationTests: XCTestCase {
         XCTAssertEqual(actions.fullscreenSets.map(\.windowID), [134])
     }
 
-    // MARK: - fixture 解码
+    // MARK: - Fixture decoding
 
     func testFixtureDecodeWithDefaults() throws {
         let json = """
@@ -48,17 +47,17 @@ final class SimulationTests: XCTestCase {
                      "x":10,"y":20,"w":300,"h":200,"spaceID":11}]}
         """
         let fixture = try JSONDecoder().decode(SimulatedTopologyFixture.self, from: Data(json.utf8))
-        XCTAssertEqual(fixture.displays.first?.rotation, 0, "rotation 缺省 0")
-        XCTAssertEqual(fixture.windows.first?.onscreen, false, "onscreen 缺省 false（同 kCGWindowIsOnscreen 缺键 = 不在屏）")
-        XCTAssertEqual(fixture.windows.first?.minimized, false, "minimized 缺省 false")
-        XCTAssertTrue(fixture.layers.bridge, "layers 缺省全可用")
+        XCTAssertEqual(fixture.displays.first?.rotation, 0, "Rotation defaults to zero")
+        XCTAssertEqual(fixture.windows.first?.onscreen, false, "Missing onscreen defaults to false, matching CG")
+        XCTAssertEqual(fixture.windows.first?.minimized, false, "Minimized defaults to false")
+        XCTAssertTrue(fixture.layers.bridge, "Capabilities default to available")
         XCTAssertTrue(fixture.layers.fullscreen)
         XCTAssertTrue(fixture.layers.minimized)
     }
 
-    // MARK: - fixture 拓扑身份（simulate-restore 按预设名在 fixture 拓扑下查预设）
+    // MARK: - Fixture topology identity for preset lookup
 
-    /// fixture 的拓扑身份 = 同排列同旋转的实况屏算出的身份（屏名/分辨率不参与）
+    /// Fixture identity matches equivalent live adjacency/rotation; names and resolution do not participate.
     func testFixtureTopologyIdentityMatchesEquivalentObservedScreens() {
         let fixture = SimulatedTopologyFixture(
             displays: [SimulatedTopologyFixture.Display(uuid: "U2", x: 1512, y: 0, w: 1920, h: 1080, rotation: 90),
@@ -73,16 +72,16 @@ final class SimulationTests: XCTestCase {
         XCTAssertEqual(fixture.topologyIdentity, observed.identity)
     }
 
-    // MARK: - 三屏全匹配干跑
+    // MARK: - Fully matched three-display dry run
 
-    /// 快照 3 屏各 1 窗；fixture 同拓扑、存活窗在错误 Space 且几何漂移 → 管线应全匹配全恢复。
+    /// Three saved windows on three displays start on wrong Spaces with shifted geometry; match and restore all.
     func testThreeDisplayHappyPathDrivesRealPipeline() throws {
         let displays = [
             SimulatedTopologyFixture.Display(uuid: "U1", x: 0, y: 0, w: 1512, h: 982),
             SimulatedTopologyFixture.Display(uuid: "U2", x: 1512, y: 0, w: 1920, h: 1080),
             SimulatedTopologyFixture.Display(uuid: "U3", x: 0, y: 982, w: 2560, h: 1440),
         ]
-        // 每屏 1 个用户桌面 Space；存活窗全部挂在错误 Space 99 上（逼 L2 桥接真实开火）
+        // Each display has one desktop; place live windows on wrong Space 99 to require real pipeline bridging.
         let spaces = [
             SimulatedTopologyFixture.Space(displayUUID: "U1", spaceID: 11, index: 1, kind: 0),
             SimulatedTopologyFixture.Space(displayUUID: "U2", spaceID: 12, index: 1, kind: 0),
@@ -98,7 +97,7 @@ final class SimulationTests: XCTestCase {
         ]
         let fixture = SimulatedTopologyFixture(displays: displays, spaces: spaces, windows: windows)
 
-        // 快照：同 3 屏、每窗在自己屏的 (0.1, 0.1, 0.5, 0.5) 比例位、spaceIndex 1
+        // Save each window at normalized (0.1,0.1,0.5,0.5), desktop index one.
         let snapshot = Snapshot(
             capturedAt: Date(),
             topology: [
@@ -123,7 +122,7 @@ final class SimulationTests: XCTestCase {
                                displayUUID: "U3", spaceIndex: 1, x: 0.1, y: 0.1, w: 0.5, h: 0.5, minimized: false),
             ])
 
-        let sink = LogSpy()  // 加锁 sink：L1 8 路并发写日志
+        let sink = LogSpy()  // Locking sink supports eight concurrent L1 lanes.
         let storeDir = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("simulate-test-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: storeDir) }
@@ -131,30 +130,30 @@ final class SimulationTests: XCTestCase {
         let (report, actions) = try SimulatedRestore.run(
             snapshot: snapshot, fixture: fixture, log: sink, storeDirectory: storeDir)
 
-        // 管线计数：全匹配全成功（spec §6.3 计数口径）
+        // All entries match and succeed.
         XCTAssertEqual(report.matchedCount, 3)
         XCTAssertEqual(report.okCount, 3)
         XCTAssertEqual(report.failCount, 0)
         XCTAssertEqual(report.skipCount, 0)
 
-        // L2 桥接：每窗移到其所属屏当前 Space（快照 displayUUID+spaceIndex → fixture spaceID）
+        // Resolve saved display UUID/desktop index to the fixture's live Space ID.
         XCTAssertEqual(actions.bridgeMoves.count, 3)
         XCTAssertEqual(Set(actions.bridgeMoves.map(\.spaceID)), Set<Int64>([11, 12, 13]))
 
-        // L1 几何：比例坐标 × fixture 屏 frame（无旋转轴向互换）= 绝对点位
+        // Multiply saved ratios by fixture bounds to obtain absolute geometry.
         XCTAssertEqual(actions.geometryWrites.count, 3)
         let byWindow = Dictionary(uniqueKeysWithValues: actions.geometryWrites.map { ($0.windowID, $0) })
-        XCTAssertEqual(byWindow[1]?.position.x ?? -1, 0.1 * 1512, accuracy: 0.5, "U1 窗 x = 比例 × 屏宽")
-        XCTAssertEqual(byWindow[2]?.position.x ?? -1, 1512 + 0.1 * 1920, accuracy: 0.5, "U2 窗 x 含屏 origin")
-        XCTAssertEqual(byWindow[3]?.position.y ?? -1, 982 + 0.1 * 1440, accuracy: 0.5, "U3 窗 y 含屏 origin")
+        XCTAssertEqual(byWindow[1]?.position.x ?? -1, 0.1 * 1512, accuracy: 0.5, "U1 x is proportional to display width")
+        XCTAssertEqual(byWindow[2]?.position.x ?? -1, 1512 + 0.1 * 1920, accuracy: 0.5, "U2 x includes display origin")
+        XCTAssertEqual(byWindow[3]?.position.y ?? -1, 982 + 0.1 * 1440, accuracy: 0.5, "U3 y includes display origin")
 
-        // 干跑不落真实库：undo 快照写进了临时 store 目录
-        XCTAssertTrue(FileManager.default.fileExists(atPath: storeDir.path), "回滚快照写临时目录（§7.4 管线路径不变）")
+        // Write the Undo Snapshot only to the temporary store.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storeDir.path), "Save Undo only to the temporary directory")
     }
 
-    // MARK: - 部分拓扑
+    // MARK: - Partial topology
 
-    /// 快照 2 屏、fixture 只插 1 屏 → 目标屏缺失的窗计 skip，在位屏的窗照常恢复（spec §6.4）。
+    /// With one of two saved displays absent, skip its window while restoring the remaining display's window.
     func testPartialTopologySkipsMissingDisplay() throws {
         let fixture = SimulatedTopologyFixture(
             displays: [SimulatedTopologyFixture.Display(uuid: "U1", x: 0, y: 0, w: 1512, h: 982)],
@@ -192,12 +191,12 @@ final class SimulationTests: XCTestCase {
             snapshot: snapshot, fixture: fixture, log: LogSpy(),
             storeDirectory: storeDir)
 
-        XCTAssertEqual(report.okCount, 1, "在位屏的窗照常恢复")
-        XCTAssertEqual(report.skipCount, 1, "目标屏缺失计 skip")
+        XCTAssertEqual(report.okCount, 1, "Restore windows on present displays")
+        XCTAssertEqual(report.skipCount, 1, "Missing target displays count skips")
         XCTAssertEqual(report.failCount, 0)
         XCTAssertEqual(actions.bridgeMoves.count, 1)
         XCTAssertEqual(actions.bridgeMoves.first?.spaceID, 11)
     }
 }
 
-/// 测试用日志收集器（照 ConsoleLogSink 口径）
+/// Test diagnostic collector matching ConsoleLogSink semantics.

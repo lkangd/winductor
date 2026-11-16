@@ -1,7 +1,8 @@
+import Localization
 import Foundation
 import RestoreEngine
 
-/// 撤销执行接缝：生产用 RestoreEngine，测试替换执行与回滚快照可用性。
+/// Undo execution boundary. Production uses RestoreEngine; tests replace execution and snapshot availability.
 public protocol UndoPerforming: AnyObject {
     func canUndo() -> Bool
     func undo() throws -> UndoReport
@@ -9,9 +10,9 @@ public protocol UndoPerforming: AnyObject {
 
 extension RestoreEngine: UndoPerforming {}
 
-/// 三个呈现入口共用的撤销 module：隐藏准入、后台执行、通知与完成刷新。
-/// 可用性是即时的展示建议，不是后续执行的保证；不缓存、不防抖、不改变引擎独占策略。
+/// Shared Undo service for three UI entry points: admission, background execution, notifications, and completion refresh. Availability is a live presentation hint, never cached or debounced; engine exclusivity remains unchanged.
 public final class LastRestoreUndo {
+    private let localization: Localization
     private let performer: UndoPerforming
     private let readiness: () -> Bool
     private let enqueue: (@escaping @Sendable () -> Void) -> Void
@@ -24,7 +25,9 @@ public final class LastRestoreUndo {
                     DispatchQueue(label: "winductor.restore", qos: .userInitiated).async(execute: work)
                 },
                 notifier: SystemNotifying,
-                refresh: @escaping () -> Void) {
+                refresh: @escaping () -> Void,
+                localization: Localization = L10n.current) {
+        self.localization = localization
         self.performer = performer
         self.readiness = readiness
         self.enqueue = enqueue
@@ -32,43 +35,41 @@ public final class LastRestoreUndo {
         self.refresh = refresh
     }
 
-    /// 主线程同步读取；未就绪时短路，不读回滚快照。
+    /// Read synchronously on the main thread. Not Ready short-circuits before reading the Undo Snapshot.
     public func isAvailable() -> Bool {
         readiness() && performer.canUndo()
     }
 
-    /// 菜单旧回调、恢复告知：只复核权限，不追加 canUndo 门，保留实际执行的失败通知。
-    /// 主线程调用；测试执行器可以同步完成。排队回调不保活本 module。
+    /// Stale menu callbacks and Restore notices recheck permissions without adding a canUndo gate, preserving execution failures. Called on the main thread; injected executors may run synchronously. Queued work does not retain this service.
     public func request() {
         guard readiness() else { return }
         enqueue { [weak self] in self?.performAndNotify() }
     }
 
-    /// 通用页：点击时重查可用性，不可用则静默返回；随后复用同一执行流程。
+    /// General-page actions recheck availability at click time, return silently if unavailable, then use the shared execution path.
     public func requestIfAvailable() {
         guard isAvailable() else { return }
         request()
     }
 
     private func performAndNotify() {
-        // 排队期间权限可能变化；此处拒绝不通知、不刷新。
+        // Permissions may change while queued; rejection here emits neither notification nor refresh.
         guard readiness() else { return }
         do {
             let report = try performer.undo()
-            if report.isTwoStageFirstPass {
-                notifier.deliver(title: "撤销完成", body: report.twoStageNotificationText ?? "")
+            let title = localization.text("undo.complete", table: "Restore")
+            if let instruction = report.twoStageNotificationText(localization: localization) {
+                notifier.deliver(title: title, body: instruction)
             } else {
-                notifier.deliver(title: "撤销完成",
-                                 body: "撤销完成：\(report.okCount) 窗口归位、\(report.skipCount) 跳过、\(report.failCount) 失败")
+                let tally = localization.format("result.counts", table: "Restore",
+                    localization.number(Double(report.okCount)), localization.number(Double(report.skipCount)),
+                    localization.number(Double(report.failCount)))
+                notifier.deliver(title: title, body: localization.format("undo.success", table: "Restore", tally))
             }
-        } catch RestoreEngineError.undoSnapshotMissing {
-            notifier.deliver(title: "撤销失败", body: "撤销失败：无可用回滚快照")
-        } catch RestoreEngineError.undoSnapshotCorrupt {
-            notifier.deliver(title: "撤销失败", body: "撤销失败：回滚快照不可用（已按 §7.4 隔离，下次恢复重写）")
-        } catch RestoreEngineError.noActiveDisplay {
-            notifier.deliver(title: "撤销失败", body: "撤销失败：无活动显示器")
         } catch {
-            notifier.deliver(title: "撤销失败", body: "撤销失败：\(String(describing: error))")
+            let detail = (error as? RestoreEngineError)?.message(localization: localization) ?? String(describing: error)
+            notifier.deliver(title: localization.text("undo.failed", table: "Restore"),
+                             body: localization.format("undo.failure", table: "Restore", detail))
         }
         let work = { [refresh] in refresh() }
         if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }

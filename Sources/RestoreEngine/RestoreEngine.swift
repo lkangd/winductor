@@ -1,3 +1,4 @@
+import Localization
 import AXFacade
 import Core
 import CoreGraphics
@@ -5,20 +6,11 @@ import Foundation
 import SnapshotEngine
 import SpaceAdapter
 
-// RestoreEngine.swift — 恢复引擎核心（票 14 L1+L2；票 15 L3 全屏最后 + L4 最小化恢复，spec §6.4/§6.5/§6.7/§6.8/§7.1/§7.4）。
-// 一次性恢复（spec §6.3）：单轮写完即停，无重试循环；逐窗口逐层结构化日志（spec §10.4）+ 结束计数。
-// 管线（§6.8 顺序铁律）：保守匹配 → 回滚快照（动手前）→ 逐窗口桥接 Space 移动（L2，屏+Space 一步到位）
-//   → AX 几何摆位（L1，比例坐标 × 所属屏 CGDisplayBounds，旋转变化按轴向互换 best-effort）
-//   → 全屏最后（L3：目标屏就位 → AXFullScreen=true → 等动画 §10.3）→ 最小化窗口恢复（L4，§6.5）。
-// 全屏应用不进 windows 条目（schema §7.3），由快照 fullscreen Space 携带 bundleID 表示；进入全屏后不再写几何。
-// 降级阶梯（§6.1）：L3/L4 各自经 SpaceLayer 探针逐层判定，某层不可用只降该层，其余照常。
-// 保守匹配（spec §6.4）：Core.ConservativeMatcher（verify 共用同一份，08 #1）；
-//   未运行应用不启动、快照外窗口/应用不动、粘性窗与无归属辅助窗不入恢复集合（spec §5.3）。
+// One-shot Restore pipeline (spec §§6.3–6.8, 7.1, 7.4): Conservative Match → save Undo Snapshot → L2 Space/display bridging → L1 proportional geometry → L3 fullscreen → L4 minimized windows. Fullscreen apps are represented by Space bundle IDs, not window entries; geometry is never written after entering fullscreen. Each unavailable layer degrades independently. Matching is shared with the Verifier; never launch absent apps or touch unmatched, sticky, or unowned auxiliary windows. Emit per-window/layer diagnostics and final counts, then stop.
 
-/// 引擎无法启动的错误（逐窗口问题不 throw，走 best-effort 日志 + 计数，spec §6.3）
-/// 单窗 AX 写限时执行的跨线程结果盒（泛型函数内不可嵌套类，同 SpaceAdapter.BoundedResultBox 口径）
+/// Cross-thread result box for bounded AX writes. Declared outside generic functions, like SpaceAdapter.BoundedResultBox.
 private final class PlaceBox: @unchecked Sendable {
-    // 工作线程写、调用方轮询读：须加锁（Result<Void, Error> 多字长，无锁读可撕裂）
+    // The worker writes and the caller polls. Lock the multiword Result to prevent torn reads.
     private let lock = NSLock()
     private var _value: Result<Void, Error>?
     var value: Result<Void, Error>? {
@@ -29,42 +21,53 @@ private final class PlaceBox: @unchecked Sendable {
 
 public enum RestoreEngineError: Error, Equatable, Sendable {
     case noActiveDisplay
-    /// 回滚快照写失败：无撤销保险不动手，整个恢复中止（spec §7.4「恢复中途崩溃撤销必须在」）
+    /// Abort before moving windows if the Undo Snapshot cannot be saved (spec §7.4).
     case undoSnapshotWriteFailed(String)
-    /// 撤销入口禁用：回滚快照不存在（spec §7.4「仅文件存在时可用」，票 16）
+    /// Undo is unavailable because the Undo Snapshot is missing (spec §7.4).
     case undoSnapshotMissing
-    /// 撤销入口禁用：回滚快照损坏/版本拒用（解析失败已按 §7.4 隔离挪开，下次恢复重写；票 16）
+    /// Undo is unavailable because the snapshot is corrupt or unsupported. Parse failures may be quarantined; a later Restore replaces the snapshot.
     case undoSnapshotCorrupt(String)
-    /// AX 几何写单窗限时超时（转延迟几何，消费轮询在 app 不忙后补写）
+    /// A bounded AX geometry write timed out; deferred geometry retries when the app becomes responsive.
     case axApplyTimeout
-    /// 所属 app 的 AX 窗口表已读到但不含该窗（非 AX 窗口：浏览器气泡/信息栏等辅助条），写必失败
+    /// The app's complete AX window list excludes this window, so positioning it would always fail.
     case notAXWindow
+
+    /// User-facing explanation. Keep enum descriptions stable for diagnostic logs.
+    public func message(localization: Localization = L10n.current) -> String {
+        switch self {
+        case .noActiveDisplay: return localization.text("error.noDisplay", table: "Restore")
+        case .undoSnapshotMissing: return localization.text("error.undoMissing", table: "Restore")
+        case .undoSnapshotCorrupt(let detail):
+            return localization.format("error.undoCorrupt", table: "Restore", detail)
+        case .undoSnapshotWriteFailed(let detail):
+            return localization.format("error.undoWrite", table: "Restore", detail)
+        case .axApplyTimeout: return localization.text("error.timeout", table: "Restore")
+        case .notAXWindow: return localization.text("error.notAXWindow", table: "Restore")
+        }
+    }
 }
 
-/// 一次性恢复的结果（spec §6.3：结束产出成功/跳过/失败计数；票 15/16 增量扩展）
+/// One-shot Restore results: successful, skipped, and failed entries (spec §6.3).
 public struct RestoreReport: Equatable, Sendable {
-    /// 处理条目级：无任何动作失败（常规窗 + 全屏 Space + 最小化窗；降级跳过不计失败，spec §6.1 逐层降级）
+    /// Entries with no failed actions, including ordinary windows, fullscreen apps and minimized windows. Degraded skips are not failures.
     public let okCount: Int
-    /// 处理条目级：未匹配（含未运行）/ 目标屏缺失 / 降级层跳过（L3/L4 失效原地不动，spec §6.1/§6.5）
+    /// Unmatched entries, missing target displays, or unavailable layers. L3/L4 degradation leaves windows untouched.
     public let skipCount: Int
-    /// 处理条目级：任一动作 fail（桥接 no-op、AX 写失败等）
+    /// Entries with at least one failed action, such as a bridge no-op or AX write failure.
     public let failCount: Int
-    /// 配对条目数（一级 + 二级几何兜底）
+    /// Matched entries, including Geometry Fallback matches.
     public let matchedCount: Int
-    /// 快照外不动窗口数（spec §6.4b）
+    /// Live windows outside the snapshot, left untouched (spec §6.4b).
     public let untouchedLiveCount: Int
-    /// 回滚快照落点
+    /// Undo Snapshot destination.
     public let undoSnapshotURL: URL?
-    /// 本轮被协作式取消（触发链：恢复中拓扑变化）：已动的窗口不回滚，剩余条目计 skip
+    /// Cooperative cancellation after a topology change. Moved windows stay in place; remaining entries count as skipped.
     public var cancelled: Bool = false
-    /// 已计入 skip 的全屏应用中，实况卡在其它屏全屏 Space 的条目数（后台退出全屏不可达，§5.2；
-    /// 用户退出全屏后再次恢复即可归位——告知附可操作提示，display-presets 票 17）
+    /// Skipped fullscreen apps on other displays. Background fullscreen exit is unavailable; the notice asks users to exit fullscreen and restore again.
     public var fullscreenOnOtherDisplayCount: Int = 0
 }
 
-/// 恢复协作式取消令牌（display-presets spec §5.1「恢复进行中拓扑变了：立即中止本轮」）。
-/// 触发链持有并在拓扑变化时 cancel()；引擎在逐窗口/逐层之间检查，已移动的窗口不回滚，
-/// 回滚快照照常保留（可撤销）。线程安全：事件线程写、管线线程读。
+/// Thread-safe cooperative cancellation (display-presets §5.1). TriggerChain cancels on topology changes; the pipeline checks between windows and layers. Existing moves remain, and the Undo Snapshot stays available.
 public final class RestoreCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var _cancelled = false
@@ -81,86 +84,85 @@ public final class RestoreCancellation: @unchecked Sendable {
     }
 }
 
-/// 撤销结果（票 16，spec §6.3/§8.6）：计数口径与 RestoreReport 一致，另带两段式撤销的全屏待办数。
+/// Undo results use RestoreReport counting rules and additionally track pending fullscreen apps for Two-stage Undo (spec §8.6).
 public struct UndoReport: Equatable, Sendable {
-    /// 处理条目级：无任何动作失败（常规窗 + 全屏 Space + 最小化窗；降级跳过不计失败）
+    /// Entries with no failed actions. Degraded skips are not failures.
     public let okCount: Int
-    /// 处理条目级：未匹配（含未运行）/ 目标屏缺失 / 降级层跳过 / 两段式第一段全屏待办
+    /// Unmatched entries, missing displays, degraded layers, and pending first-stage fullscreen entries.
     public let skipCount: Int
-    /// 处理条目级：任一动作 fail（桥接 no-op、AX 写失败等）
+    /// Entries with at least one failed action, such as bridge no-ops or AX write failures.
     public let failCount: Int
-    /// 配对条目数（一级 + 二级几何兜底）
+    /// Matched entries, including Geometry Fallback matches.
     public let matchedCount: Int
-    /// 快照外不动窗口数（spec §6.4b）
+    /// Live windows outside the snapshot, left untouched (spec §6.4b).
     public let untouchedLiveCount: Int
-    /// 回滚快照落点（撤销后保留，spec §7.4：重复撤销幂等无害，至下次恢复才被覆盖）
+    /// Undo Snapshot destination. Retained until the next Restore; repeated Undo is idempotent (spec §7.4).
     public let undoSnapshotURL: URL
-    /// 两段式第一段待办数（§8.6 文案中的 N）：卡在后台全屏、需用户按 Esc 后二次撤销补完的全屏条目数
+    /// Fullscreen entries requiring the user to press Esc before a second Undo finishes positioning them (spec §8.6).
     public let fullscreenPendingCount: Int
-    /// 两段式第一段 = 存在全屏待办（票 19 据此投递 §8.6 文案）
+    /// The first stage is active whenever fullscreen entries remain pending.
     public var isTwoStageFirstPass: Bool { fullscreenPendingCount > 0 }
 
-    /// 09 八通知文案（spec §8.6 逐字）：仅两段式第一段非 nil；系统通知投递归票 19，DebugCLI 直接打印
-    public var twoStageNotificationText: String? {
+    /// Two-stage Undo guidance, present only on the first pass. Used by system notifications and DebugCLI.
+    public var twoStageNotificationText: String? { twoStageNotificationText(localization: L10n.current) }
+
+    public func twoStageNotificationText(localization: Localization) -> String? {
         guard fullscreenPendingCount > 0 else { return nil }
-        return "撤销完成。\(fullscreenPendingCount) 个全屏应用无法在后台退出全屏："
-            + "请在对应屏幕按 Esc 退出全屏，然后再次点击「撤销上次恢复」完成剩余归位。"
+        return localization.format("undo.twoStage", table: "Restore", localization.number(Double(fullscreenPendingCount)))
     }
 }
 
-/// 恢复视角的实况窗口（单 Space 归属；粘性窗/无归属辅助窗不入列 = 保守「不动」，spec §5.3）
+/// A live window with exactly one Space. Sticky and unowned auxiliary windows are conservatively excluded (spec §5.3).
 public struct LiveRestoreWindow: Equatable, Sendable {
     public let cgWindowID: UInt32
     public let bundleID: String
     public let title: String
-    /// 当前所属屏稳定 UUID（屏归属：Space 所属屏优先，Core.LiveWindowLocator）
+    /// Stable display UUID. Space ownership takes precedence (Core.LiveWindowLocator).
     public let displayUUID: String
-    /// 当前 Space id64（SLSCopySpacesForWindows 单归属）
+    /// Current Space id64 from SLSCopySpacesForWindows.
     public let spaceID: Int64
-    /// 所属屏归一比例坐标（spec §7.2）
+    /// Proportional geometry relative to the owning display (spec §7.2).
     public let x: Double, y: Double, w: Double, h: Double
-    /// 原始全局坐标；Space 移屏后可能仍在原屏，不能用已裁剪的归一比例反推。
+    /// Original global bounds. A frame may remain on the old display after bridging; clipped normalized bounds cannot reconstruct it.
     public let bounds: CGRect
     public let minimized: Bool
-    /// 是否在可见 Space（后台窗 AX 不可见，几何写会 elementInvalid → 走延迟几何）
+    /// Whether the window belongs to a visible Space. Background AX-invisible windows use deferred geometry.
     public let isOnscreen: Bool
 }
 
 public final class RestoreEngine: @unchecked Sendable {
-    /// 回滚快照所在（每拓扑一份，PresetStore.undoURL）
+    /// One Undo Snapshot per topology, via PresetStore.undoURL.
     private let store: PresetStore
     private let spaces: SpaceBridge
     private let enumerator: WindowEnumerating
     private let ax: WindowAXProbing
-    /// 管线死线（秒）：超时剩余条目计 skip、通知照发——无论系统级楔死拖慢哪层，通知计数必须有界到达
+    /// Pipeline deadline in seconds. Remaining entries are skipped so final notification counts arrive within a bound even if a system call stalls.
     private let pipelineDeadlineSeconds: TimeInterval
-    /// L1 单窗 AX 写限时（秒）：插屏后各 app AX 响应变慢（实测 4.6s/项），限时转延迟几何保通知秒级
+    /// Per-window L1 AX timeout. Slow applications defer geometry rather than delaying notifications by seconds per entry.
     private static let axApplyTimeoutSeconds: TimeInterval = 1.5
     private let geometry: WindowGeometryWriting
-    /// 管线全程独占 SkyLight（与 poller 写盘 / pending 补写互斥；多条管线串行）
+    /// SkyLight exclusivity serializes pipelines, snapshot writes, and deferred geometry.
     private let session: SkyLightSession
-    /// 后台窗延迟几何（AX 树不含非可见 Space 窗 → elementInvalid 的补救路径）
+    /// Deferred geometry handles background windows absent from the AX tree.
     private let deferredGeometry: DeferredGeometry
-    /// 本轮 pending（runPipeline 开始清零，结束整写替换 pending 文件）
+    /// Pending entries for this round. Clear at pipeline start and replace the pending file on completion.
     private var runPendingGeometry: [PendingGeometryEntry] = []
-    /// L1 并发 lanes 共享状态锁（runPendingGeometry / outcomes）：无锁并发 append 实测堆损坏崩溃，
-    /// 生产上可静默丢 pending 条目（被延迟的窗再无补写）
+    /// Protect shared L1 lane state: concurrent append caused heap corruption and could silently lose deferred entries.
     private let l1Lock = NSLock()
-    /// L3 全屏写（AXFullScreen；票 15）
+    /// L3 fullscreen writer (AXFullScreen).
     private let fullscreen: WindowFullScreenWriting
-    /// L4 最小化写（AXMinimized；票 15）
+    /// L4 minimized-state writer (AXMinimized).
     private let minimize: WindowMinimizeWriting
-    /// 全屏动画等待（§10.3 全屏动画等待 0.5–1s，取上限；测试注入 0 跳过）
+    /// Fullscreen animation delay: use the upper bound of 0.5–1 seconds (spec §10.3); tests inject zero.
     private let fullscreenSettleSeconds: TimeInterval
-    /// 最后一次实际桥接移窗 → L1 几何写的最小间隔（秒）。桥接结算改为轮询归属后不再固定等 1.2s，
-    /// 归属先于窗口帧落定，留一小段让 WindowServer 完成移屏，防 L1 写被随后的移屏覆盖
+    /// Minimum delay between the last actual bridge move and L1. Space membership settles before frames; allow WindowServer to finish so a late move does not overwrite geometry.
     private let postBridgeSettleSeconds: TimeInterval
-    /// 本轮最后一次实际桥接移窗的时刻（L2 串行，只在管线线程读写）
+    /// Time of the latest actual bridge move; accessed only on the serial L2 pipeline thread.
     private var lastBridgeMoveAt: Date?
     private let displaysProvider: () -> [Displays.Info]
     private let rotationProvider: (CGDirectDisplayID) -> Int
     private let log: LogWriting?
-    /// 回滚快照组装复用票 12 的 SnapshotComposer（同一 schema 口径，spec §7.3）
+    /// Reuse SnapshotComposer to capture the Undo Snapshot with the shared schema (spec §7.3).
     private let composer: SnapshotComposer
 
     public init(store: PresetStore,
@@ -189,7 +191,7 @@ public final class RestoreEngine: @unchecked Sendable {
         self.fullscreenSettleSeconds = fullscreenSettleSeconds
         self.postBridgeSettleSeconds = postBridgeSettleSeconds
         self.pipelineDeadlineSeconds = pipelineDeadlineSeconds
-        // 缺省（DebugCLI / 单测）：同目录落 pending 文件，由运行中 app 的延迟几何模块消费
+        // DebugCLI and tests default to a neighboring pending file consumed by the running app's deferred geometry service.
         self.deferredGeometry = deferredGeometry
             ?? DeferredGeometry(directory: store.directory, spaces: spaces, session: session, log: log)
         self.displaysProvider = displaysProvider
@@ -198,26 +200,23 @@ public final class RestoreEngine: @unchecked Sendable {
         self.composer = SnapshotComposer(spaces: spaces, ax: ax)
     }
 
-    /// 一次性恢复入口。抛错仅限「无法启动」（无显示器 / 回滚快照写失败）；
-    /// 逐窗口问题一律记日志计数，不中断（spec §6.3 单轮 best-effort）。
+    /// One-shot Restore. Only startup failures throw (no displays or failed Undo Snapshot write); individual window failures are logged and counted without aborting (spec §6.3).
     @discardableResult
     public func restore(snapshot: Snapshot) throws -> RestoreReport {
         try restore(snapshot: snapshot, preserveUndo: false)
     }
 
-    /// preserveUndo = true：沿用既有回滚快照不重写（触发链余震重放：此刻实况是被 macOS 余震
-    /// 打乱的恢复结果，重写会让「撤销」回到乱序态而非首轮恢复前）
+    /// preserveUndo keeps the original Undo Snapshot during aftershock replays. Capturing the disrupted intermediate layout would lose the state before the first Restore.
     @discardableResult
     public func restore(snapshot: Snapshot, preserveUndo: Bool) throws -> RestoreReport {
         try restore(snapshot: snapshot, preserveUndo: preserveUndo, cancellation: nil)
     }
 
-    /// cancellation = 协作式取消令牌（触发链传入；nil = 不可取消）。取消后剩余条目计 skip，
-    /// 报告 cancelled = true；回滚快照已在动手前写好，照常可撤销
+    /// An optional cooperative cancellation token. Unstarted entries become skips and cancelled is true; the already-saved Undo Snapshot remains usable.
     @discardableResult
     public func restore(snapshot: Snapshot, preserveUndo: Bool,
                         cancellation: RestoreCancellation?) throws -> RestoreReport {
-        // 拓扑在独占内读取：排队等前一条管线期间可能插拔屏
+        // Read topology under exclusivity; displays may change while waiting for another pipeline.
         let counts = try session.exclusive("restore") { () throws -> PipelineCounts in
             let displays = try activeDisplays(label: "restore")
             return try runPipelineExclusive(snapshot: snapshot, mode: .restore, displays: displays,
@@ -230,14 +229,9 @@ public final class RestoreEngine: @unchecked Sendable {
             fullscreenOnOtherDisplayCount: counts.fullscreenOnOtherDisplayCount)
     }
 
-    /// 撤销入口（票 16，spec §6.3/§8.6）：读回滚快照整体回滚——把恢复前实况当作恢复目标跑一次恢复语义
-    /// （几何/Space/屏幕一步回滚；全屏/最小化条目按回滚快照语义处理）。
-    /// 含全屏应用走两段式：第一段跳过卡在后台全屏的应用并计 fullscreenPendingCount（§8.6 文案 N），
-    /// 用户按 Esc（全屏 Space 自动销毁、窗口归原 Space）后再次撤销补完几何回滚；
-    /// 回滚快照撤销后保留（§7.4），重复撤销幂等无害。
-    /// 抛错 = 入口禁用（回滚快照缺失/损坏，spec §7.4）或无显示器。
+    /// Undo replays the saved pre-Restore layout using the same pipeline. First-stage fullscreen entries are skipped and counted as pending until the user exits fullscreen with Esc; the next Undo finishes geometry. Retain the snapshot for idempotent repeats. Missing/corrupt snapshots or absent displays throw (spec §§7.4, 8.6).
     public func undo() throws -> UndoReport {
-        // 回滚快照在独占内读取：排在恢复之后的撤销须读到该恢复刚写的回滚快照，而非上一轮的
+        // Read the Undo Snapshot under exclusivity so a queued Undo sees the preceding Restore's newly saved snapshot.
         let (counts, undoURL) = try session.exclusive("undo") { () throws -> (PipelineCounts, URL) in
             let displays = try activeDisplays(label: "undo")
             let loaded = try readUndoSnapshot(displays: displays, quarantineOnCorrupt: true)
@@ -260,17 +254,14 @@ public final class RestoreEngine: @unchecked Sendable {
         return displays
     }
 
-    /// 菜单「撤销上次恢复」可用性（spec §7.4/§8.2；票 19 接线）：回滚快照存在且可解析才可用
-    /// （损坏 = 入口禁用，票面「缺失/损坏时入口禁用不崩溃」；菜单点击仍会拿到明确错误，不崩溃）
+    /// Undo is available only when its snapshot exists and parses. Corrupt snapshots disable the action safely; stale menu callbacks still receive an explicit error.
     public func canUndo() -> Bool {
         let displays = displaysProvider()
         guard !displays.isEmpty else { return false }
         return (try? readUndoSnapshot(displays: displays, quarantineOnCorrupt: false)) != nil
     }
 
-    /// 读回滚快照（票 16，spec §7.4）：缺失抛 undoSnapshotMissing；
-    /// 版本拒用/解析失败抛 undoSnapshotCorrupt（quarantineOnCorrupt = 仅解析失败先按 §7.4 隔离挪开，
-    /// 下次恢复重写；可用性检查传 false 保持无副作用）
+    /// Missing snapshots throw undoSnapshotMissing; unsupported versions or parse failures throw undoSnapshotCorrupt. Quarantine only parse failures when requested; availability checks are read-only.
     private func readUndoSnapshot(displays: [Displays.Info],
                                   quarantineOnCorrupt: Bool) throws -> (snapshot: Snapshot, url: URL) {
         let undoURL = store.undoURL(topologyKey: topologyKey(of: displays))
@@ -281,11 +272,11 @@ public final class RestoreEngine: @unchecked Sendable {
         do {
             return (try Snapshot.decode(from: try Data(contentsOf: undoURL)), undoURL)
         } catch let error as SnapshotSchemaError {
-            // 版本拒用不隔离（§7.3 口径，文件本身合法 JSON）：入口禁用
+            // Unsupported versions are valid JSON and are not quarantined (spec §7.3).
             log?.write("[undo] abort reason=undo-snapshot-rejected path=\(undoURL.topologyRelativePath) detail=\(error)")
             throw RestoreEngineError.undoSnapshotCorrupt(String(describing: error))
         } catch {
-            // 解析失败 = 损坏：按 §7.4 改名 .corrupt-<时间戳> 隔离挪开（下次恢复重写），入口禁用
+            // Quarantine parse failures by renaming to .corrupt-<timestamp>; the next Restore recreates the snapshot.
             let moved = quarantineOnCorrupt ? store.quarantine(undoURL) : nil
             log?.write("[undo] abort reason=undo-snapshot-corrupt path=\(undoURL.topologyRelativePath) "
                 + "detail=\(error) quarantine=\(moved?.lastPathComponent ?? "failed")")
@@ -293,20 +284,20 @@ public final class RestoreEngine: @unchecked Sendable {
         }
     }
 
-    /// 当前拓扑键（TopologyIdentity：UUID 集合 + 邻接排列 + 旋转，display-presets spec §3.1）
+    /// Topology identity combines display UUIDs, adjacency, and rotation (display-presets §3.1).
     private func topologyKey(of displays: [Displays.Info]) -> String {
         Displays.topologyIdentity(of: displays, rotation: rotationProvider).key
     }
 
-    // MARK: - 恢复 / 撤销共用管线（§6.8 顺序铁律）
+    // MARK: - Shared Restore/Undo pipeline (spec §6.8 ordering)
 
-    /// restore = 正常恢复（动手前重写回滚快照）；undo = 回滚（复用仍保留的回滚快照，不重写，票 16 §7.4）
+    /// Restore captures a new Undo Snapshot; Undo reuses the retained snapshot without overwriting it.
     private enum RunMode {
         case restore
         case undo
     }
 
-    /// 管线计数（RestoreReport / UndoReport 共用；fullscreenPendingCount 仅撤销模式非 0）
+    /// Shared report counts. fullscreenPendingCount is nonzero only in Undo mode.
     private struct PipelineCounts {
         let okCount: Int
         let skipCount: Int
@@ -314,25 +305,25 @@ public final class RestoreEngine: @unchecked Sendable {
         let matchedCount: Int
         let untouchedLiveCount: Int
         let fullscreenPendingCount: Int
-        /// 仅恢复模式非 0（撤销模式同情形计 fullscreenPendingCount）
+        /// Nonzero only during Restore; Undo counts the same condition as fullscreenPendingCount.
         let fullscreenOnOtherDisplayCount: Int
         let undoSnapshotURL: URL
         let cancelled: Bool
     }
 
-    /// 调用方须持有 session.exclusive（拓扑与回滚快照也须在独占内读取）
+    /// The caller must hold session.exclusive, including topology and Undo Snapshot reads.
     private func runPipelineExclusive(snapshot: Snapshot, mode: RunMode,
                                       displays: [Displays.Info], preserveUndo: Bool,
                                       cancellation: RestoreCancellation? = nil) throws -> PipelineCounts {
         let undoURL = store.undoURL(topologyKey: topologyKey(of: displays))
-        // 分段计时（恢复提速：每轮一行 perf，定位瓶颈段）
+        // Emit one timing line per round to identify slow pipeline segments.
         let tStart = Date()
 
         switch mode {
         case .restore where preserveUndo && FileManager.default.fileExists(atPath: undoURL.path):
             log?.write("[snapshot] action=write path=\(undoURL.topologyRelativePath) result=skip detail=preserve-undo")
         case .restore:
-            // §7.4：动手前先落回滚快照（当前实况按 schema 写 <拓扑键>/undo.json）；失败即中止
+            // Save current state to <topology-key>/undo.json before moving anything; abort if saving fails (spec §7.4).
             do {
                 let undo = composer.compose(sample: enumerator.sample(), displays: displays, capturedAt: Date())
                 try SnapshotStore.atomicWrite(try undo.encoded(), to: undoURL)
@@ -343,16 +334,15 @@ public final class RestoreEngine: @unchecked Sendable {
                 throw RestoreEngineError.undoSnapshotWriteFailed(String(describing: error))
             }
         case .undo:
-            // 票 16 §7.4：撤销复用仍保留的回滚快照、不重写（重复撤销幂等无害，至下次恢复才被覆盖）
+            // Undo retains and reuses its snapshot until the next Restore, making repeated Undo idempotent.
             log?.write("[undo] action=load path=\(undoURL.topologyRelativePath) result=ok "
                 + "detail=windows=\(snapshot.windows.count)")
         }
 
-        // 桥接 no-op 失效标记作用域 = 本轮（display-presets 票 12）：上一轮的 no-op 不再连累本轮 L2
+        // Runtime bridge no-op degradation lasts one round; reset it so prior failures do not disable this round's L2.
         spaces.beginRestoreRound()
 
-        // Space 清单读取失败曾用 try? 静默吞掉 → entries 空 → 整轮 L2 skip（11-03 实测）：
-        // 现显式记录并重试一次（同轮单次重试，非循环）；生产失败源 = poller 并发 SLS 冲突
+        // A failed Space read previously became an empty list and silently skipped all L2 work. Log and retry once; concurrent poller/SLS access caused the observed failure.
         var entries = (try? spaces.managedSpaces()) ?? []
         if entries.isEmpty {
             log?.write("[restore] action=space-list result=retry detail=first-read-empty-or-failed")
@@ -363,7 +353,7 @@ public final class RestoreEngine: @unchecked Sendable {
             }
         }
 
-        // 保守匹配（Core 共用代码，spec §7.1）+ 逐条目行动计划
+        // Shared Conservative Match (spec §7.1), followed by per-entry action planning.
         let live = collectLiveWindows(samples: enumerator.sample(), displays: displays, entries: entries)
         let outcome = ConservativeMatcher.match(
             snapshotWindows: snapshot.windows,
@@ -371,9 +361,7 @@ public final class RestoreEngine: @unchecked Sendable {
                                                title: $0.title, x: $0.x, y: $0.y, w: $0.w, h: $0.h,
                                                minimized: $0.minimized) })
 
-        // 实况窗卡在全屏 Space（kind=4，spec §5.1）：后台退出全屏不可达、桥接/几何写对它无效
-        // （桥接 no-op 还会标记 L2 失效连累本轮其余项），快照普通窗条目一律先摘出不动：
-        // 恢复模式计 skip（display-presets 票 12，验收4 实测）；撤销模式计两段式 pending（票 16 §8.6/§5.2）
+        // A live fullscreen Space cannot be exited in the background; bridging or geometry writes are ineffective and may poison L2. Remove ordinary snapshot entries whose live windows are fullscreen: Restore counts skips; Undo counts first-stage pending entries.
         let entryBySpaceID = Dictionary(entries.map { ($0.spaceID, $0) }, uniquingKeysWith: { a, _ in a })
         let liveFullscreenWIDs = Set(live.filter { entryBySpaceID[$0.spaceID]?.kind == SpaceKind.fullscreen }
             .map(\.cgWindowID))
@@ -382,18 +370,16 @@ public final class RestoreEngine: @unchecked Sendable {
                                entries: entries, displays: displays,
                                mode: mode, liveFullscreenWIDs: liveFullscreenWIDs)
 
-        // Pass L2（§6.8 先桥接移窗：屏 + Space 一步到位）→ Pass L1（AX 几何摆位）
-        // → Pass L3（全屏最后）→ Pass L4（最小化恢复）—— §6.8 顺序铁律
+        // Required order (spec §6.8): L2 bridging → L1 geometry → L3 fullscreen → L4 minimized windows.
         let bridgeOK = spaces.isBridgeAvailable() && !entries.isEmpty
-        // 可见窗优先：用户看得见的窗先恢复；后台窗（AX 不可见，几何走延迟应用）排尾部，
-        // 楔死/死线发生时牺牲的是不可见项
+        // Restore visible windows first. Background windows defer geometry and are lower priority if the deadline is reached.
         let actItems = plan.filter(\.canAct)
             .sorted { !$0.liveIsOnscreen && $1.liveIsOnscreen }
         var failed = Set<Int>()
-        // 管线死线：无论哪层被系统级楔死拖慢，通知计数必须有界到达（用户实测通知迟到数分钟）
+        // Bound completion notification latency even when a system-level stall slows a layer.
         let deadline = Date().addingTimeInterval(pipelineDeadlineSeconds)
         runPendingGeometry = []
-        // deadlineHit = 本轮停手（死线 或 协作式取消）：剩余项一律计 skip，后续层不再动手
+        // A deadline or cancellation stops remaining actions and counts the untouched remainder as skipped.
         var deadlineHit = false
         var cancelled = false
         func deadlineExceeded(_ processed: Int, _ total: Int) -> Bool {
@@ -409,7 +395,7 @@ public final class RestoreEngine: @unchecked Sendable {
             log?.write("[restore] action=deadline detail=waited=\(Int(pipelineDeadlineSeconds))s remaining=\(total - processed) items-marked-skip")
             return true
         }
-        /// 层间取消点（只查取消，不查死线：死线语义沿用「L2 内触发即后续层不动手」）
+        /// Inter-layer cancellation checkpoint. Deadline handling remains in L2; this only checks cancellation.
         func stopBeforeLayer(_ processed: Int, _ total: Int) -> Bool {
             deadlineHit || (cancellation?.isCancelled == true && deadlineExceeded(processed, total))
         }
@@ -418,8 +404,7 @@ public final class RestoreEngine: @unchecked Sendable {
         let tL2 = Date()
         for (offset, item) in actItems.enumerated() {
             if deadlineExceeded(offset, actItems.count) { break }
-            // 逐项重查桥接可用性：桥接操作超时降级（runtime no-op）后，剩余项快速跳过，
-            // 防 WindowServer 侧棋死把后续 SLS 查询一并拖住（实测 111s）；L1 几何照常
+            // Recheck bridge availability per entry after runtime no-op degradation. Avoid further stalled SLS calls; L1 geometry remains available.
             bridgeMove(item, bridgeOK: bridgeOK && spaces.isBridgeAvailable(), failed: &failed)
             actProcessed += 1
         }
@@ -428,22 +413,20 @@ public final class RestoreEngine: @unchecked Sendable {
             if remaining > 0 { Thread.sleep(forTimeInterval: remaining) }
         }
         let tPrepare = Date()
-        // 一次遍历建 windowID → AX 元素索引（实测逐窗全量遍历 44 窗 105s，索引后秒级）
+        // Build one windowID-to-AX index. Repeated full-tree scans took 105 seconds for 44 windows; indexing reduced this to seconds.
         geometry.prepare(windowIDs: actItems.compactMap { item in
             guard case .act(let lw, _, _, _, _) = item.action else { return nil }
             return lw.cgWindowID
         })
-        // 后台窗精准判定数据源：各屏活跃 Space（一次 SLS 读；窗不在任一活跃 Space = AX 不可见）
+        // One SLS read gets active Spaces. Windows outside all active Spaces are AX-invisible.
         let activeSpaceIDs = (try? spaces.activeSpaceIDs()) ?? []
-        // L1 并发执行（不同窗口不同 app 的 AX 写天然可并发；插屏后各 app AX 响应变慢，
-        // 串行 4.6s/项 × N 项把通知拖到分钟级，实测 6 项 = 28s）：8 lanes + 单项 1.5s 限时
-        // → 全程上限 ≈ ceil(N/8)×1.5s；超时项转延迟几何（消费轮询补写），通知秒级到达
+        // Eight concurrent L1 lanes with bounded 1.5-second writes avoid serial multi-second AX delays. Timed-out entries defer geometry; completion takes roughly ceil(N/8) × 1.5 seconds.
         var deferredCount = 0
         let tL1 = Date()
         if !stopBeforeLayer(actProcessed, actItems.count) {
             var outcomes = [PlaceOutcome?](repeating: nil, count: actItems.count)
             DispatchQueue.concurrentPerform(iterations: actItems.count) { i in
-                // 协作式取消点（逐窗）：取消后未开写的窗计 skip
+                // Per-window cancellation checkpoint: skip windows whose writes have not started.
                 let outcome = cancellation?.isCancelled == true
                     ? .skipped : place(actItems[i], activeSpaceIDs: activeSpaceIDs)
                 l1Lock.lock(); outcomes[i] = outcome; l1Lock.unlock()
@@ -452,9 +435,9 @@ public final class RestoreEngine: @unchecked Sendable {
                 switch outcome ?? .fail {
                 case .ok: break
                 case .deferred:
-                    deferredCount += 1  // pending 已在 place 内记录（锁内追加）
+                    deferredCount += 1  // Pending work was already recorded inside place under lock.
                 case .skipped:
-                    deferredCount += 1  // 同计 skip（未尝试 ≠ 失败）
+                    deferredCount += 1  // Unattempted work counts as skipped, not failed.
                 case .fail:
                     failed.insert(actItems[i].snapshotIndex)
                 }
@@ -465,7 +448,7 @@ public final class RestoreEngine: @unchecked Sendable {
         }
 
         let tL3 = Date()
-        // Pass L3（票 15）：快照 fullscreen Space（kind=fullscreen 携带 bundleID，不进 windows，§7.3）
+        // L3 restores snapshot fullscreen Spaces represented by bundle IDs, not window entries (spec §7.3).
         var ok3 = 0, skip3 = 0, fail3 = 0, pending3 = 0, otherDisplay3 = 0
         if !stopBeforeLayer(actProcessed, actItems.count) {
             restoreFullscreenSpaces(snapshot: snapshot, live: live, entries: entries, displays: displays,
@@ -474,7 +457,7 @@ public final class RestoreEngine: @unchecked Sendable {
                                     onOtherDisplay: &otherDisplay3)
         }
 
-        // Pass L4（票 15，§6.8 顺序铁律最后一环）：最小化窗口送回快照 Space 并保持最小化
+        // L4 runs last: return minimized windows to their snapshot Spaces while preserving minimized state.
         let l4Items = plan.filter(\.isMinimizedRestore)
         let minimizedLayerOK = spaces.isLayerAvailable(.minimized)
         var ok4 = 0, skip4 = 0, fail4 = 0
@@ -483,7 +466,7 @@ public final class RestoreEngine: @unchecked Sendable {
                                     ok: &ok4, skipped: &skip4, failed: &fail4)
         }
 
-        // 死线未处理项计入跳过（未尝试 ≠ 失败；一次性结算防跨层重复计数）
+        // Count unattempted deadline entries as skipped once, without double-counting across layers.
         let deadlineSkipped = deadlineHit ? (actItems.count - actProcessed + l4Items.count
                                             + plan.filter(\.isPendingFullscreen).count) : 0
         let skipped = plan.count - actItems.count - l4Items.count + deadlineSkipped + deferredCount
@@ -518,24 +501,24 @@ public final class RestoreEngine: @unchecked Sendable {
             cancelled: cancelled)
     }
 
-    // MARK: - 行动计划（匹配结果 → 每条目动作/跳过判定；skip 行只记一次）
+    // MARK: - Action plans (matching to actions/skips, with one skip record per entry)
 
     struct PlanItem {
         enum Action {
-            /// 未配对（reason = app-not-running | unmatched，spec §6.4a/c）
+            /// Unmatched entry: app-not-running or unmatched (spec §6.4a/c).
             case unmatched(reason: String)
-            /// 配对但不动（reason = target-display-absent）
+            /// Matched entry left untouched because the target display is absent.
             case skip(reason: String)
-            /// 执行 L2+L1。targetSpace = nil 表示目标屏在拓扑内但无既有 Space 可落（仅降 L2，L1 照常）
+            /// Run L2 and L1. A nil targetSpace degrades only L2 when the display has no usable Space; L1 still runs.
             case act(live: LiveRestoreWindow, targetSpace: SpaceEntry?, mergedFrom: Int?,
                      targetDisplay: Displays.Info, capturedOrientation: Int)
-            /// L4 最小化恢复（票 15，spec §6.5）：送回快照 Space 并保持最小化，几何不触碰
+            /// L4 returns a minimized window to its saved Space and keeps it minimized without touching geometry.
             case restoreMinimized(live: LiveRestoreWindow, targetSpace: SpaceEntry?, mergedFrom: Int?)
-            /// 撤销两段式第一段：实况窗卡在后台全屏 Space，待用户 Esc 后第二段补完（票 16，spec §8.6）
+            /// Two-stage Undo skips background fullscreen windows until the user exits fullscreen with Esc.
             case pendingFullscreen(live: LiveRestoreWindow)
         }
         let snapshotIndex: Int
-        /// 实况窗是否在可见 Space（可见窗优先恢复：用户看得见 + AX 可写几何）
+        /// Visible Space membership prioritizes windows users can see and AX can position.
         var liveIsOnscreen: Bool {
             switch action {
             case .act(let live, _, _, _, _), .restoreMinimized(let live, _, _),
@@ -573,9 +556,7 @@ public final class RestoreEngine: @unchecked Sendable {
         let capturedOrientation = Dictionary(uniqueKeysWithValues:
             snapshot.topology.map { ($0.uuid, $0.orientation) })
         var plan: [PlanItem] = []
-        // 规划期整窗 skip（unmatched/app-not-running/target-display-absent）：按首个动作层 L2 记统一
-        // skip 行（§10.4 冻结字段 + 文件头登记的 reason 扩展键；target = 快照意愿；
-        // 未配对实况窗 wid=0/before=-，有实况窗则记其 Space 归属）
+        // Log whole-entry skips at the first action layer, L2. Targets reflect the snapshot; unmatched windows use wid=0/before=-, while matched windows record their live Space.
         func skipItem(_ s: Int, _ snap: SnapshotWindow, _ reason: String,
                       wid: UInt32?, liveSpaceID: Int64?) -> PlanItem {
             log?.write(StructuredLog.restoreLine(
@@ -588,20 +569,19 @@ public final class RestoreEngine: @unchecked Sendable {
         }
         for (s, snap) in snapshot.windows.enumerated() {
             guard let match = matchBySnapshot[s] else {
-                // 未运行应用不启动 / 同应用配不上不猜（spec §6.4a/c）
+                // Never launch absent apps or guess unmatched same-app windows (spec §6.4a/c).
                 let reason = liveBundleIDs.contains(snap.bundleID) ? "unmatched" : "app-not-running"
                 plan.append(skipItem(s, snap, reason, wid: nil, liveSpaceID: nil))
                 continue
             }
             let lw = live[match.liveIndex]
             if mode == .restore && liveFullscreenWIDs.contains(lw.cgWindowID) {
-                // 恢复模式：实况窗在全屏 Space 而快照是普通窗——不桥接、不写几何（display-presets 票 12）
+                // An ordinary snapshot entry that is currently fullscreen receives no bridge or geometry writes during Restore.
                 plan.append(skipItem(s, snap, "live-fullscreen", wid: lw.cgWindowID, liveSpaceID: lw.spaceID))
                 continue
             }
             if mode == .undo && liveFullscreenWIDs.contains(lw.cgWindowID) {
-                // 撤销第一段（票 16 §8.6）：实况窗卡在后台全屏 Space——本段跳过（计 skip，且计入
-                // fullscreenPendingCount），待用户按 Esc 后第二段补完（§5.2 后台退出全屏不可达）
+                // First-stage Undo skips fullscreen windows and increments fullscreenPendingCount; the user must press Esc before the second stage.
                 log?.write(StructuredLog.restoreLine(
                     layer: SpaceLayerNumber.bridge, wid: lw.cgWindowID, app: snap.bundleID,
                     action: .moveToSpace, target: "\(snap.displayUUID)/\(snap.spaceIndex)",
@@ -612,8 +592,7 @@ public final class RestoreEngine: @unchecked Sendable {
                 continue
             }
             if lw.minimized {
-                // L4（票 15，spec §6.5）：实况最小化 → 送回快照 Space 并保持最小化，几何不触碰。
-                // 快照 minimized 但实况已展开 → 走常规恢复（终态是否最小化尊重实况，不强行重新最小化）
+                // Live minimized state wins: preserve it through L4. A saved minimized window that is currently expanded follows ordinary Restore without forcibly minimizing again.
                 let resolved = UserDesktopMapping.targetSpace(
                     displayUUID: snap.displayUUID, snapshotIndex: snap.spaceIndex,
                     snapshotSpaces: snapshot.spaces, entries: entries)
@@ -636,7 +615,7 @@ public final class RestoreEngine: @unchecked Sendable {
         return plan
     }
 
-    // MARK: - Pass L2：桥接 Space 移动（屏 + Space 一步到位，spec §6.8）
+    // MARK: - L2 Space and display bridging (spec §6.8)
 
     private func bridgeMove(_ item: PlanItem, bridgeOK: Bool, failed: inout Set<Int>) {
         guard case .act(let lw, let targetSpace, let mergedFrom, _, _) = item.action else { return }
@@ -645,10 +624,10 @@ public final class RestoreEngine: @unchecked Sendable {
         let target = "\(snap.displayUUID)/\(targetSpace?.index ?? snap.spaceIndex)"
 
         guard bridgeOK, let targetSpace else {
-            // L2 降级（探针失败 / 运行时 no-op / FORCE_DEGRADED / 无既有 Space 可落）：该层跳过，L1 照常（§6.1）
+            // Degraded L2 (probe, runtime no-op, forced degradation, or no usable Space) leaves L1 available.
             log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.bridge, wid: wid, app: snap.bundleID,
                 action: .moveToSpace, target: target, before: "space=\(lw.spaceID)", after: "-", result: .skip))
-            // 原因分类：bridgeOK=false = 探针层不可用；targetSpace=nil = 快照目标屏在当前 Space 清单无记录
+            // bridgeOK=false means unavailable bridging; targetSpace=nil means no Space exists for the saved display.
             log?.write("[restore] detail wid=\(wid) app=\(snap.bundleID) action=move-to-space "
                 + "error=l2-skip-cause bridgeOK=\(bridgeOK) targetSpaceNil=\(targetSpace == nil) "
                 + "probe=\(spaces.isLayerAvailable(.bridge)) entriesEmpty=\(!bridgeOK && spaces.isBridgeAvailable())")
@@ -660,7 +639,7 @@ public final class RestoreEngine: @unchecked Sendable {
         }
         do {
             let moved = try spaces.moveWindowsToSpace(windowIDs: [wid], spaceID: targetSpace.spaceID)
-            // false = perform 后归属未变更（no-op，适配器已记 [degrade] 并标记该层失效）→ 计失败
+            // False means Space membership did not change. The adapter already logged degradation; count this no-op as failure.
             if !moved { failed.insert(item.snapshotIndex) }
             if moved && lw.spaceID != targetSpace.spaceID { lastBridgeMoveAt = Date() }
             log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.bridge, wid: wid, app: snap.bundleID,
@@ -675,19 +654,19 @@ public final class RestoreEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Pass L1：AX 几何摆位（比例坐标 × 所属屏 CGDisplayBounds，spec §7.2）
+    // MARK: - L1 proportional AX geometry (spec §7.2)
 
-    /// place 结局（并发执行后由调用方串行合并共享集合）
+    /// Per-window placement result, merged serially after concurrent execution.
     private enum PlaceOutcome {
         case ok
-        /// 不尝试也不补写（非 AX 窗口：写必失败，进 pending 只会拖住消费批次）：计 skip
+        /// Skip known non-AX windows without retrying; they would only stall the pending consumer.
         case skipped
-        /// 转延迟几何（后台窗 / AX 写限时超时）：计 skip，消费轮询在窗口可写后单次补写
+        /// Defer background or timed-out geometry and count a skip. The consumer applies it once writable.
         case deferred
         case fail
     }
 
-    /// 单窗 AX 写限时执行（超时弃线程；AX 写在系统侧最终会完成或失败，弃线程不影响正确性）
+    /// Bound a single AX write. A timed-out worker can finish or fail later without affecting correctness.
     private func boundedApply(_ apply: @escaping () throws -> Void, timeout: TimeInterval) -> Result<Void, Error> {
         let box = PlaceBox()
         let t = Thread { box.value = Result { try apply() } }
@@ -721,9 +700,7 @@ public final class RestoreEngine: @unchecked Sendable {
             return .deferred
         }
 
-        // 后台窗事前判定（精准口径）：窗不在任一屏的活跃 Space → AX 树不含它，打 AX 写只会
-        // 4.7s 超时后 elementInvalid（实测 13 项 × 4.7s = 61s）→ 直接进延迟几何，
-        // 计 skip（未尝试 ≠ 失败）。isOnscreen（CG 口径）兜底；activeSpaceIDs 空 = 数据源不可用，判定禁用
+        // Windows outside all active Spaces are absent from AX and would time out. Defer them immediately as skips. CG isOnscreen is a fallback; an empty active Space set disables this test.
         if !lw.isOnscreen
             || (!activeSpaceIDs.isEmpty && !activeSpaceIDs.contains(lw.spaceID)) {
             return recordPending("offscreen-deferred")
@@ -736,7 +713,7 @@ public final class RestoreEngine: @unchecked Sendable {
         let before = Self.ratioString(x: lw.x, y: lw.y, w: lw.w, h: lw.h)
         let after = Self.ratioString(x: rx, y: ry, w: rw, h: rh)
         let targetLine = "\(snap.displayUUID) rot=\(current)"
-        // 写前查：旧补写可在本次写之后落地并注销，写后再查会漏（独占期间新补写不会开写，写前查即完整）
+        // Check for old pending writes before applying geometry; they may complete and unregister afterward. Exclusivity prevents new deferred writes from starting meanwhile.
         let deferredInFlight = deferredGeometry.isApplying(windowID: wid)
 
         switch boundedApply({ try self.geometry.apply(windowID: wid, position: position, size: size) },
@@ -745,7 +722,7 @@ public final class RestoreEngine: @unchecked Sendable {
             log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.geometry, wid: wid, app: snap.bundleID,
                 action: .position, target: targetLine, before: before, after: after, result: .ok))
             if deferredInFlight {
-                // 排空超时后仍在途的旧补写会在本次写之后落地：记 pending 让下一轮补写重写本轮目标
+                // An older in-flight deferred write may land afterward; enqueue this round's target again to restore the final intended geometry.
                 let entry = PendingGeometryEntry(
                     windowID: wid, displayUUID: snap.displayUUID, x: rx, y: ry, w: rw, h: rh)
                 l1Lock.lock(); runPendingGeometry.append(entry); l1Lock.unlock()
@@ -754,18 +731,16 @@ public final class RestoreEngine: @unchecked Sendable {
             }
             return .ok
         case .failure(RestoreEngineError.axApplyTimeout):
-            // 限时内未确认：转延迟几何计 skip（消费轮询在 app 不忙后补写；被弃线程的写若最终
-            // 成功则窗口已就位，consumer 补写同值无害）
+            // Unconfirmed writes become deferred skips. If the timed-out write eventually succeeds, repeating the same target is harmless.
             return recordPending("ax-apply-timeout")
         case .failure(RestoreEngineError.notAXWindow):
-            // 立即放弃且不进 pending：实测这批窗（Chrome 363×89/1920×46 辅助条、Things alpha=0 条）
-            // 每轮补写 3/3 必败，每次 ~4.7s 拖住整个消费批次，同批的 WeCom 因此迟到十几秒（11-03）
+            // Known non-AX auxiliary windows always failed and delayed entire consumer batches by seconds; discard them without adding pending work.
             log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.geometry, wid: wid, app: snap.bundleID,
                 action: .position, target: snap.displayUUID, before: "-", after: "-", result: .skip,
                 reason: "not-ax-window"))
             return .skipped
         case .failure(AXFacadeError.elementInvalid):
-            // writer 内部已带元素重建重试，仍元素失效：计 fail，pending 兜底（可见后补写）
+            // The writer already retries stale AX elements once. If still invalid, count failure and retain deferred geometry for visibility recovery.
             return recordPending("elementInvalid-after-retry")
         case .failure(let error):
             log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.geometry, wid: wid, app: snap.bundleID,
@@ -775,21 +750,19 @@ public final class RestoreEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Pass L3：全屏最后（票 15，spec §6.8 后半 + §5.1 指定屏全屏 + §5.2 进入后台可完成）
+    // MARK: - L3 fullscreen last (spec §§6.8, 5.1, 5.2)
 
-    /// 快照 fullscreen Space 逐条恢复：找实况窗 → 桥接 + 坐标落位 → AXFullScreen=true → 等动画并回读 Space。
-    /// 全屏 Space(type=4) 由 AXFullScreen 在目标屏后台新建（验收 A17）；进入后台即可完成，不要求该 Space 可见
-    /// （§5.2/§8.6：程序化不可达的「后台退出全屏」只咬撤销，票 16 两段式）。
+    /// For each fullscreen Space: find a live window, bridge and position it, set AXFullScreen, wait, and reread Spaces. Entering fullscreen on a background target display works; only background exit requires Two-stage Undo.
     private func restoreFullscreenSpaces(snapshot: Snapshot, live: [LiveRestoreWindow],
                                          entries: [SpaceEntry], displays: [Displays.Info],
                                          layerOK: Bool, bridgeOK: Bool, mode: RunMode,
                                          ok: inout Int, skipped: inout Int, failed: inout Int,
                                          pending: inout Int, onOtherDisplay: inout Int) {
-        var consumed = Set<UInt32>()  // 同应用多个全屏 Space 时，一个实况窗只消费一次
+        var consumed = Set<UInt32>()  // Consume each live window once across same-app fullscreen Spaces.
         for space in snapshot.spaces where space.kind == .fullscreen {
             let target = "\(space.displayUUID)/\(space.index)"
             guard let appID = space.fullscreenAppBundleID, !appID.isEmpty else {
-                // 无所属应用可归（快照缺 fullscreenAppBundleID）：per-Space skip 行，wid=0/app=-（文件头扩展键口径）
+                // Missing fullscreenAppBundleID: log a per-Space skip with wid=0/app=-.
                 log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.fullscreen, wid: 0, app: "-",
                     action: .fullscreen, target: target, before: "-", after: "-", result: .skip,
                     reason: "fullscreen-app-missing"))
@@ -804,15 +777,14 @@ public final class RestoreEngine: @unchecked Sendable {
                 continue
             }
             guard layerOK else {
-                // L3 降级（探针失败 / FORCE_DEGRADED=fullscreen）：全屏应用不动，其余层照常（§6.1）
+                // Unavailable L3 leaves fullscreen apps untouched while other layers continue.
                 log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.fullscreen, wid: 0, app: appID,
                     action: .fullscreen, target: target, before: "-", after: "-", result: .skip,
                     reason: "fullscreen-layer-unavailable"))
                 skipped += 1
                 continue
             }
-            // 同应用多窗取面积最大者（display-presets 票 17：首个同 bundle 窗常是 1512×54 工具条类伴生窗，
-            // 选中它去全屏必败）；面积按所属屏点数计（比例 × 屏尺寸，跨屏可比），并列保持采样序
+            // Choose the largest same-app window by area in display points; tiny companion toolbars cannot enter fullscreen. Keep sampling order for ties.
             func area(_ w: LiveRestoreWindow) -> Double {
                 let size = displays.first { $0.uuid == w.displayUUID }?.bounds.size ?? CGSize(width: 1, height: 1)
                 return w.w * w.h * Double(size.width * size.height)
@@ -822,7 +794,7 @@ public final class RestoreEngine: @unchecked Sendable {
                 guard let best else { return w }
                 return area(w) > area(best) ? w : best
             }) else {
-                // 应用已退出不启动（spec §6.4a）
+                // Do not launch an app that has exited (spec §6.4a).
                 log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.fullscreen, wid: 0, app: appID,
                     action: .fullscreen, target: target, before: "-", after: "-", result: .skip,
                     reason: "app-not-running"))
@@ -831,17 +803,12 @@ public final class RestoreEngine: @unchecked Sendable {
             }
             consumed.insert(lw.cgWindowID)
             let wid = lw.cgWindowID
-            // 实况真值：窗口所在 Space kind==全屏（恢复与撤销同口径，display-presets 票 17）
+            // Use the live Space kind as fullscreen truth in both Restore and Undo.
             let current = entries.first { $0.spaceID == lw.spaceID }
             let stuck = current?.kind == SpaceKind.fullscreen
             var before = "fullscreen=\(stuck) disp=\(lw.displayUUID) space=\(lw.spaceID)"
 
-            // 已在全屏 Space：桥接对全屏窗 no-op（还会标记本轮桥接失效连累 L4）、后台 Space 窗 AX 不可见
-            // （setFullScreen 必 elementInvalid）、后台退出全屏不可达（§5.2）——一律不桥接、不写 AX。
-            // 在目标屏 = 已达标 ok（重复恢复/撤销幂等无害）；在其它屏 = 不可达：
-            // 恢复计 skip（fullscreen-on-other-display，告知附可操作提示）；
-            // 撤销第一段计 pending（票 16 §8.6 文案 N），用户按 Esc（全屏 Space 销毁、窗口归原 Space）后
-            // 第二段落下方常规路径回目标屏重新全屏（进入全屏后台可达，§5.2）。
+            // Never bridge or write AX for an already-fullscreen window: background exit is unavailable and no-op bridging can degrade L4. On the target display, count success. Else Restore skips with guidance; Undo counts pending until the user exits fullscreen, then the next pass moves it and reenters fullscreen.
             if stuck {
                 if current?.displayUUID == space.displayUUID {
                     log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.fullscreen, wid: wid,
@@ -867,7 +834,7 @@ public final class RestoreEngine: @unchecked Sendable {
                 continue
             }
 
-            // 目标屏就位（05 #4：窗口先到目标屏；已在目标屏则免桥接）。预移位落点取目标屏既有 Space 之一即可
+            // Move to the target display before entering fullscreen, using one existing Space. Skip bridging when already there.
             if lw.displayUUID != space.displayUUID {
                 guard fullscreenPreMove(wid: wid, appID: appID, displayUUID: space.displayUUID,
                                         target: target, before: &before, entries: entries, bridgeOK: bridgeOK,
@@ -875,8 +842,7 @@ public final class RestoreEngine: @unchecked Sendable {
             }
 
             do {
-                // 桥接只保证 Space 归属，跨屏后 AX frame 可能仍在原屏（Notion 实测）。
-                // 此时直接全屏会回弹原屏且 AX 写仍返回成功；只在进入全屏前补坐标落位。
+                // Bridging guarantees Space membership, not frame placement. Position the window before entering fullscreen, or apps such as Notion may return to the original display despite AX success.
                 try placeBeforeFullscreen(lw, targetDisplay: targetDisplay)
                 try fullscreen.setFullScreen(windowID: wid, true)
                 if fullscreenSettleSeconds > 0 { Thread.sleep(forTimeInterval: fullscreenSettleSeconds) }
@@ -903,8 +869,7 @@ public final class RestoreEngine: @unchecked Sendable {
         }
     }
 
-    /// 全屏前的临时普通窗口必须完全落在目标屏；不写入快照，也不加入延迟几何队列。
-    /// 使用实况尺寸，过大则缩至目标屏的 80%，居中以适应竖屏、负坐标和不同尺寸的屏。
+    /// Place the temporary normal window wholly inside the target display, centered using its live size and capped at 80% of display size. Never persist this temporary geometry or defer it.
     private func placeBeforeFullscreen(_ window: LiveRestoreWindow, targetDisplay: Displays.Info) throws {
         let frame = window.bounds
         let bounds = targetDisplay.bounds
@@ -912,21 +877,21 @@ public final class RestoreEngine: @unchecked Sendable {
         let size = CGSize(width: min(frame.width, bounds.width * 0.8),
                           height: min(frame.height, bounds.height * 0.8))
         let position = CGPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2)
-        // 同步完成后才能进入全屏；不能把可能晚到的几何写留在后台。
+        // Finish geometry synchronously before entering fullscreen; a late background write is unsafe.
         try geometry.apply(windowID: window.cgWindowID, position: position, size: size)
-        // AX 写返回不等于应用已处理完移屏；立即全屏会被 Notion 忽略。
+        // AX success does not mean the app has finished moving; Notion ignores an immediate fullscreen request.
         if postBridgeSettleSeconds > 0 { Thread.sleep(forTimeInterval: postBridgeSettleSeconds) }
     }
 
-    /// L3 目标屏桥接预移位；返回 false = 该条目已处理完（skip/fail 已记）
+    /// Bridge to the L3 target display. False means this entry's skip/failure was already recorded.
     private func fullscreenPreMove(wid: UInt32, appID: String, displayUUID: String, target: String,
                                    before: inout String, entries: [SpaceEntry], bridgeOK: Bool,
                                    skipped: inout Int, failed: inout Int) -> Bool {
-        // 落点只取用户桌面：别的应用的全屏 Space 不接纳普通窗（display-presets 票 12）
+        // Only user desktops accept ordinary windows; never choose another app's fullscreen Space.
         guard bridgeOK,
               let landing = entries.filter({ $0.displayUUID == displayUUID && $0.kind == SpaceKind.user })
                   .min(by: { $0.index < $1.index }) else {
-            // 桥接不可用/目标屏无用户桌面：无法就位（§6.1 L3 失效表现 = 不动；L2 已另有降级日志）
+            // Without bridging or a user desktop on the target display, leave the app untouched. L2 degradation is logged separately.
             log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.fullscreen, wid: wid, app: appID,
                 action: .fullscreen, target: target, before: before, after: "-", result: .skip,
                 reason: "fullscreen-premove-unavailable"))
@@ -936,7 +901,7 @@ public final class RestoreEngine: @unchecked Sendable {
         do {
             let moved = try spaces.moveWindowsToSpace(windowIDs: [wid], spaceID: landing.spaceID)
             guard moved else {
-                // no-op：桥接失效特征（适配器已记 [degrade]）→ 本窗无法就位，计失败
+                // A bridge no-op prevents placement and counts as failure; the adapter already recorded degradation.
                 log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.fullscreen, wid: wid, app: appID,
                     action: .fullscreen, target: target, before: before, after: "-", result: .fail))
                 failed += 1
@@ -945,7 +910,7 @@ public final class RestoreEngine: @unchecked Sendable {
             before += " prespace=\(landing.index)"
             return true
         } catch {
-            // 桥接层失效连坐（探针未过 / FORCE_DEGRADED）：该全屏窗跳过，不判本窗失败（§6.1 只降不可用层）
+            // Unavailable bridging skips this fullscreen entry instead of counting its degradation as a window failure.
             log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.fullscreen, wid: wid, app: appID,
                 action: .fullscreen, target: target, before: before, after: "-", result: .skip))
             skipped += 1
@@ -953,9 +918,9 @@ public final class RestoreEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Pass L4：最小化窗口恢复（票 15，spec §6.5）
+    // MARK: - L4 minimized windows (spec §6.5)
 
-    /// L4 单窗上下文（目标 Space 已解析，可桥接）
+    /// Per-window L4 context with a resolved, bridgeable target Space.
     private struct MinimizedMove {
         let lw: LiveRestoreWindow
         let snap: SnapshotWindow
@@ -964,10 +929,7 @@ public final class RestoreEngine: @unchecked Sendable {
         let before: String
     }
 
-    /// 实况最小化窗口：取消最小化（实测自动落回原 Space，05 #5）→ 按需桥接移至快照 Space → 重新最小化。
-    /// 先试最小化状态直接桥接（实测可行则省去首尾，语义不变）；失败不做运行时 no-op 标记，回退路径仍可用。
-    /// 票 16：直接桥接按目标 Space 分组批量（一次 perform + 一次轮询结算），组内未迁移的窗再逐窗回退。
-    /// L4 不可用（探针 / FORCE_DEGRADED=minimized）时原地保持最小化不动，不报失败（skip，§6.1/§6.5）。
+    /// Try direct bridging while minimized, grouped by target Space. Failed entries fall back to unminimize → bridge → minimize. Direct failures do not poison L2. Unavailable L4 leaves windows minimized in place and counts skips.
     private func restoreMinimizedWindows(_ items: [PlanItem], layerOK: Bool,
                                          ok: inout Int, skipped: inout Int, failed: inout Int) {
         var groups: [(spaceID: Int64, moves: [MinimizedMove])] = []
@@ -996,7 +958,7 @@ public final class RestoreEngine: @unchecked Sendable {
                               from: from, to: targetSpace.index)
             }
             if lw.spaceID == targetSpace.spaceID {
-                // 已在目标 Space（display-presets 票 17）：零动作计 ok，先于任何桥接/取消最小化
+                // Already on the target Space: count success without bridging or changing minimized state.
                 log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.minimized, wid: wid, app: snap.bundleID,
                     action: .minimize, target: target, before: before,
                     after: "minimized=true space=\(targetSpace.spaceID)", result: .ok))
@@ -1013,15 +975,14 @@ public final class RestoreEngine: @unchecked Sendable {
         }
 
         for group in groups {
-            // §6.5：先试最小化状态下直接桥接（实现期可简化，语义不变）；抛错 = 整组未迁移，逐窗回退。
-            // 桥接本轮不可用（探针 / 运行时 no-op）→ 整组原地保持最小化计 skip（display-presets 票 17）
+            // Try direct minimized bridging first; a thrown error falls back per window. Unavailable bridging skips the group while preserving minimized state.
             var moved: Set<UInt32> = []
             if spaces.isBridgeAvailable() {
                 do {
                     moved = try spaces.tryMoveMinimized(windowIDs: group.moves.map(\.lw.cgWindowID),
                                                         spaceID: group.spaceID)
                 } catch let e as SpaceAdapterError where e == .layerUnavailable(.bridge) {
-                    // 直移途中桥接层失效：下方逐窗检查即转 skip
+                    // If bridging degrades during the direct move, per-window checks below convert remaining work to skips.
                 } catch {}
             }
             for move in group.moves {
@@ -1031,8 +992,7 @@ public final class RestoreEngine: @unchecked Sendable {
                         after: "minimized=true space=\(move.targetSpace.spaceID)", result: .ok))
                     ok += 1
                 } else if !spaces.isBridgeAvailable() {
-                    // 回退「取消最小化 → 桥接 → 重新最小化」仅在桥接可用而直移失败时才有意义：
-                    // 桥接已失效时回退必抛 layerUnavailable，白白可见展开/缩小一次（实测每窗 ~0.7s 闪烁）
+                    // Fallback only helps when bridging is available. Otherwise unminimize/minimize would merely cause visible flicker before layerUnavailable.
                     log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.minimized, wid: move.lw.cgWindowID,
                         app: move.snap.bundleID, action: .minimize, target: move.target, before: move.before,
                         after: "minimized=true space=\(move.lw.spaceID)", result: .skip,
@@ -1045,13 +1005,13 @@ public final class RestoreEngine: @unchecked Sendable {
         }
     }
 
-    /// §6.5 回退：单窗取消最小化 → 桥接 → 重新最小化
+    /// Fallback for one window: unminimize → bridge → minimize (spec §6.5).
     private func restoreMinimizedViaUnminimize(_ move: MinimizedMove,
                                                ok: inout Int, skipped: inout Int, failed: inout Int) {
         let (lw, snap, targetSpace, target, before) = (move.lw, move.snap, move.targetSpace, move.target, move.before)
         let wid = lw.cgWindowID
 
-        // 回退路径：取消最小化 → 桥接移至快照 Space → 重新最小化（终态 = 原地保持最小化，无论移窗成败）
+        // Always restore minimized state, regardless of whether the bridge move succeeds.
         do {
             try minimize.setMinimized(windowID: wid, false)
             var moved: Bool?
@@ -1059,7 +1019,7 @@ public final class RestoreEngine: @unchecked Sendable {
             var bridgeError: Error?
             do { moved = try spaces.moveWindowsToSpace(windowIDs: [wid], spaceID: targetSpace.spaceID) }
             catch let e as SpaceAdapterError where e == .layerUnavailable(.bridge) {
-                // 桥接层失效连坐（探针未过 / 运行时 no-op 已标死）：窗口已重最小化原地保持，不判本窗失败
+                // A degraded bridge leaves the re-minimized window in place and is not a window failure.
                 layerUnavailable = true
             }
             catch { bridgeError = error }
@@ -1073,7 +1033,7 @@ public final class RestoreEngine: @unchecked Sendable {
                         after: "minimized=true space=\(targetSpace.spaceID)", result: .ok))
                     ok += 1
                 } else {
-                    // no-op（同 L2 口径计失败）或重最小化写失败（终态偏差）
+                    // A no-op bridge or failure to re-minimize is an entry failure.
                     failed += 1
                     log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.minimized, wid: wid,
                         app: snap.bundleID, action: .minimize, target: target, before: before,
@@ -1094,7 +1054,7 @@ public final class RestoreEngine: @unchecked Sendable {
                 }
             }
         } catch {
-            // 取消最小化写失败：窗口保持最小化原地，计失败
+            // Unminimize failure leaves the window minimized in place and counts failure.
             failed += 1
             log?.write(StructuredLog.restoreLine(layer: SpaceLayerNumber.minimized, wid: wid, app: snap.bundleID,
                 action: .minimize, target: target, before: before, after: "-", result: .fail))
@@ -1102,20 +1062,18 @@ public final class RestoreEngine: @unchecked Sendable {
         }
     }
 
-    /// A12：快照用户桌面多出 → 并入同屏最后一个实况用户桌面（spec §6.7 不补建；L2/L4 共用，票 12 按用户桌面序号）
+    /// Merge excess saved desktops into the display's last live user desktop; never create Spaces (spec §6.7, shared L2/L4 rule).
     private func logSpaceMerge(wid: UInt32, app: String, display: String, from snapshotIndex: Int, to index: Int) {
         log?.write("[restore] space-merge wid=\(wid) app=\(app) display=\(display) "
             + "snapshotIndex=\(snapshotIndex) mergedTo=\(index)")
     }
 
-    // MARK: - 实况收集
+    // MARK: - Live state collection
 
-    /// CG 采样 → 恢复集合：Core.LiveWindowSet（单 Space 归属、ordered-out 隐藏窗排除、minimized 判定；
-    /// 屏归属与比例几何走其内的 Core.LiveWindowLocator）
+    /// Build the Restore set through Core.LiveWindowSet: single Space membership, hidden-window exclusion, minimized-state detection, and shared display/geometry attribution.
     private func collectLiveWindows(samples: [CGWindowSample], displays: [Displays.Info],
                                     entries: [SpaceEntry]) -> [LiveRestoreWindow] {
-        // 集合口径与快照组装/VerifyCLI 同一份（Core.LiveWindowSet）；Space 归属读失败 = 空表 → 全部不入
-        //（恢复要求单 Space 归属，不走快照的「数据不可用不排除」降级）
+        // Use the same LiveWindowSet as capture and verification. A failed Space-membership read excludes all windows; Restore requires one known Space and cannot use capture's missing-data fallback.
         let spaceByWindow = (try? spaces.spaceIDsByWindowID()) ?? [:]
         let members = LiveWindowSet.collect(
             samples: samples, displays: displays, spaceIDByWindow: spaceByWindow, spaceEntries: entries,
@@ -1134,19 +1092,19 @@ public final class RestoreEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - 辅助
+    // MARK: - Helpers
 
     static func ratioString(x: Double, y: Double, w: Double, h: Double) -> String {
         "(\(String(format: "%.4f", x)),\(String(format: "%.4f", y)),\(String(format: "%.4f", w)),\(String(format: "%.4f", h)))"
     }
 
-    /// 失败详情行（spec §6.3「失败详情进日志」；§10.4 主行格式保持原样，详情独立成行）
+    /// Write failure details on a separate line; preserve the structured main-line format (spec §§6.3, 10.4).
     private func logDetail(wid: UInt32, app: String, action: RestoreAction, error: Error) {
         log?.write("[restore] detail wid=\(wid) app=\(app) action=\(action.rawValue) error=\(error)")
     }
 }
 
-/// 恢复降级阶梯层号（L1 几何 / L2 桥接 / L3 全屏 / L4 最小化，spec §6.1）
+/// Restore Degradation Ladder: L1 geometry, L2 bridging, L3 fullscreen, L4 minimized windows (spec §6.1).
 enum SpaceLayerNumber {
     static let geometry = 1
     static let bridge = 2
@@ -1155,7 +1113,7 @@ enum SpaceLayerNumber {
 }
 
 private extension URL {
-    /// 日志用短路径「<拓扑键>/<文件名>」（回滚快照文件名各拓扑同名，须带目录才可区分）
+    /// Short diagnostic path <topology-key>/<filename>; the directory distinguishes equal Undo Snapshot filenames.
     var topologyRelativePath: String {
         "\(deletingLastPathComponent().lastPathComponent)/\(lastPathComponent)"
     }

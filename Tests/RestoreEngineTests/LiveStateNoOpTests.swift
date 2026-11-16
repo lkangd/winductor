@@ -3,13 +3,10 @@ import RestoreEngine
 import SnapshotEngine
 import XCTest
 
-// display-presets 票 17：L3 全屏 / L4 最小化按实况判「已就位 / 不可达」，不再空打桥接与 AX。
-// 实测（11-09 一屏→三屏）：已在全屏 Space 的窗仍去桥接 → no-op 标记本轮桥接失效 → L4 最小化窗
-// 全走「取消最小化 → 桥接 → 重新最小化」回退，可见闪烁；已在目标 Space 的最小化窗本无需动作。
+// Regression tests use live fullscreen/minimized state to avoid redundant AX and bridge writes. Bridging an existing fullscreen window poisoned L2 and caused unnecessary minimized-window flicker.
 
 extension RestorePipelineTests {
-    /// makeFullscreenWorld 的变体：202（com.t.fs）实况已在某屏的全屏 Space（kind=4）。
-    /// onDisplay = 该全屏 Space 所在屏（快照目标屏 = B）
+    /// Fullscreen fixture variant: window 202 already occupies a fullscreen Space on onDisplay; its saved target is B.
     func makeLiveFullscreenWorld(onDisplay: String) -> (snapshot: Snapshot, bridge: FakeBridge,
                                                         geometry: FakeGeometry, fs: FakeFullScreen,
                                                         log: LogSpy, engine: RestoreEngine) {
@@ -23,27 +20,27 @@ extension RestorePipelineTests {
         let world = makeLiveFullscreenWorld(onDisplay: "B-uuid")
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertTrue(world.fs.calls.isEmpty, "已在目标屏全屏：不写 AXFullScreen（后台窗 AX 不可见必 elementInvalid）")
-        XCTAssertFalse(world.bridge.moves.flatMap(\.wids).contains(202), "不桥接全屏窗")
-        XCTAssertFalse(world.geometry.calls.contains { $0.windowID == 202 }, "已全屏的窗口不补几何")
+        XCTAssertTrue(world.fs.calls.isEmpty, "Already fullscreen on target; do not write AXFullScreen")
+        XCTAssertFalse(world.bridge.moves.flatMap(\.wids).contains(202), "Do not bridge fullscreen windows")
+        XCTAssertFalse(world.geometry.calls.contains { $0.windowID == 202 }, "Do not position an already-fullscreen window")
         let l3 = try XCTUnwrap(world.log.all.first { $0.contains("[restore] L3") && $0.contains("wid=202") })
-        XCTAssertTrue(l3.contains("result=ok") && l3.contains("before=fullscreen=true"), "实际：\(l3)")
-        XCTAssertEqual(report.okCount, 2, "常规窗 101 + 全屏 Space 已就位")
+        XCTAssertTrue(l3.contains("result=ok") && l3.contains("before=fullscreen=true"), "Expected successful L3 record")
+        XCTAssertEqual(report.okCount, 2, "Ordinary window and fullscreen Space are both correct")
         XCTAssertEqual(report.skipCount, 0)
         XCTAssertEqual(report.failCount, 0)
     }
 
     func testFullscreenOnOtherDisplaySkipsWithoutBridgeOrAX() throws {
-        // 实测：Notion 已在内置屏全屏 Space，L3 照样桥接全屏窗 → no-op → 本轮桥接失效连累 L4
+        // Regression: bridging Notion's already-fullscreen window degraded the round's bridge and affected L4.
         let world = makeLiveFullscreenWorld(onDisplay: "A-uuid")
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertTrue(world.fs.calls.isEmpty, "不写 AXFullScreen")
-        XCTAssertFalse(world.bridge.moves.flatMap(\.wids).contains(202), "不桥接全屏窗（不触发 no-op 标记）")
-        XCTAssertTrue(world.bridge.isBridgeAvailable(), "本轮桥接未被标记失效")
+        XCTAssertTrue(world.fs.calls.isEmpty, "Do not write AXFullScreen")
+        XCTAssertFalse(world.bridge.moves.flatMap(\.wids).contains(202), "Do not bridge fullscreen windows or trigger no-op degradation")
+        XCTAssertTrue(world.bridge.isBridgeAvailable(), "Bridging remains available this round")
         let l3 = try XCTUnwrap(world.log.all.first { $0.contains("[restore] L3") && $0.contains("wid=202") })
         XCTAssertTrue(l3.contains("result=skip") && l3.contains("reason=fullscreen-on-other-display")
-                      && l3.contains("before=fullscreen=true disp=A-uuid"), "实际：\(l3)")
+                      && l3.contains("before=fullscreen=true disp=A-uuid"), "Expected successful L3 record")
         XCTAssertEqual(report.okCount, 1)
         XCTAssertEqual(report.skipCount, 1)
         XCTAssertEqual(report.failCount, 0)
@@ -51,53 +48,53 @@ extension RestorePipelineTests {
     }
 
     func testFullscreenPicksLargestWindowOfAppOverCompanionStrip() throws {
-        // 实测：DevUtils/Things 首个同 bundle 窗是 1512×54 / 1512×42 伴生条，选中它去 setFullScreen 必败
+        // Regression: tiny same-bundle companion strips must not be chosen over the main fullscreen candidate.
         let strip = World.sample(wid: 203, bundleID: "com.t.fs", title: "",
                                  displayOrigin: aOrigin, displaySize: screenSize,
                                  x: 0.0, y: 0.0, w: 1.0, h: 0.05)
         let world = makeFullscreenWorld(leadingSamples: [(strip, 5)])
         _ = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertEqual(world.fs.calls.map(\.windowID), [202], "选面积最大的主窗，不选伴生条")
+        XCTAssertEqual(world.fs.calls.map(\.windowID), [202], "Choose the largest main window, not a companion strip")
     }
 
     func testMinimizedWindowAlreadyInTargetSpaceIsOkWithZeroCalls() throws {
-        // 实测：12 个 Chrome 最小化窗本就在目标 Space（before space=3 = 目标 M/1），无需任何动作
+        // Already-correct minimized Chrome windows require no actions.
         let world = makeMinimizedWorld()
         world.bridge.byWindow[101] = 7
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertTrue(world.bridge.directMinimizedBatches.isEmpty, "不调直移")
-        XCTAssertTrue(world.bridge.moves.isEmpty, "不桥接")
-        XCTAssertTrue(world.mini.calls.isEmpty, "不碰 AXMinimized")
+        XCTAssertTrue(world.bridge.directMinimizedBatches.isEmpty, "No direct minimized move")
+        XCTAssertTrue(world.bridge.moves.isEmpty, "No bridge move")
+        XCTAssertTrue(world.mini.calls.isEmpty, "No AXMinimized write")
         let l4 = try XCTUnwrap(world.log.all.first { $0.contains("[restore] L4") && $0.contains("wid=101") })
-        XCTAssertTrue(l4.contains("result=ok"), "实际：\(l4)")
+        XCTAssertTrue(l4.contains("result=ok"), "Expected successful L4 record")
         XCTAssertEqual(report.okCount, 1); XCTAssertEqual(report.skipCount, 0); XCTAssertEqual(report.failCount, 0)
     }
 
     func testMinimizedWindowSkipsWithoutUnminimizeWhenBridgeUnavailableThisRound() throws {
-        // 实测：本轮桥接已被标失效，回退「取消最小化 → 桥接（必抛）→ 重新最小化」= 每窗 ~0.7s 可见闪烁
+        // Unavailable bridging must not trigger a visibly flickering unminimize/failing-bridge/minimize fallback.
         let world = makeMinimizedWorld()
         world.bridge.bridgeAvailable = false
         world.bridge.minimizedDirectMoveFails = true
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertTrue(world.mini.calls.isEmpty, "桥接不可用不得走取消最小化回退")
+        XCTAssertTrue(world.mini.calls.isEmpty, "Unavailable bridging must not unminimize windows")
         XCTAssertTrue(world.bridge.moves.isEmpty)
-        XCTAssertTrue(world.bridge.directMinimizedBatches.isEmpty, "桥接不可用也不试直移")
+        XCTAssertTrue(world.bridge.directMinimizedBatches.isEmpty, "Unavailable bridging must not attempt direct movement")
         let l4 = try XCTUnwrap(world.log.all.first { $0.contains("[restore] L4") && $0.contains("wid=101") })
-        XCTAssertTrue(l4.contains("result=skip"), "实际：\(l4)")
+        XCTAssertTrue(l4.contains("result=skip"), "Expected successful L4 record")
         XCTAssertEqual(report.okCount, 0); XCTAssertEqual(report.skipCount, 1); XCTAssertEqual(report.failCount, 0)
     }
 
     func testMinimizedFallbackStopsOnceBridgeTurnsUnavailableMidGroup() throws {
-        // 回退途中桥接被标 no-op（本轮失效）：余下的窗直接 skip，不再取消最小化
+        // When fallback degrades bridging, skip subsequent windows without unminimizing them.
         let world = makeMultiMinimizedWorld()
         world.bridge.minimizedDirectMoveFails = true
         world.bridge.moveReturnsFalse = true
         let report = try world.engine.restore(snapshot: world.snapshot)
 
-        XCTAssertEqual(world.mini.calls.map(\.value), [false, true], "仅首窗走回退（no-op 后桥接失效）")
+        XCTAssertEqual(world.mini.calls.map(\.value), [false, true], "Only the first window uses fallback before no-op degradation")
         XCTAssertEqual(report.failCount, 1)
         XCTAssertEqual(report.skipCount, 3)
     }
