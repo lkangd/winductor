@@ -1,10 +1,11 @@
 import SwiftUI
 import XCTest
+import Localization
 @testable import MenubarKit
 
-// ui-refactor 评审修复：侧栏前台/失焦样式的判定（spec §5.2「前台（key）：图标强调色…；失焦：图标与文字转次要灰」）。
-// 接缝：EnvironmentValues.isMainWindowKey(_:) —— 只有窗口本身是 key 才算前台；同应用的其他窗口（授权窗、NSAlert）为 key 时
-// 主窗口若报 .active，应转失焦样式。（直接测判定函数：EnvironmentValues 写入 .active 会被归一成 .key，无法经环境构造。）
+// Sidebar foreground/inactive appearance (ui-refactor review, spec §5.2).
+// Seam: EnvironmentValues.isMainWindowKey; only this window being key counts as foreground.
+// Test the function directly because writing .active to EnvironmentValues normalizes it to .key.
 final class MainWindowStyleTests: XCTestCase {
     func testLightContentBackgroundIsPureWhite() throws {
         let appearance = try XCTUnwrap(NSAppearance(named: .aqua))
@@ -34,7 +35,62 @@ final class MainWindowStyleTests: XCTestCase {
 
     func testOnlyKeyCountsAsForeground() {
         XCTAssertTrue(EnvironmentValues.isMainWindowKey(.key))
-        XCTAssertFalse(EnvironmentValues.isMainWindowKey(.active), "同应用其他窗口为 key 时转失焦样式")
+        XCTAssertFalse(EnvironmentValues.isMainWindowKey(.active), "Use inactive styling when another app window is key")
         XCTAssertFalse(EnvironmentValues.isMainWindowKey(.inactive))
+    }
+}
+
+final class ShellDialogLocalizationTests: XCTestCase {
+    func testRenameAliasAndDeletionPreserveUserNamesAcrossLanguages() {
+        let expected: [(Language, String, String)] = [
+            (.english, "Rename Preset", "Delete preset “工作 🧭”?"),
+            (.simplifiedChinese, "重命名预设", "删除预设「工作 🧭」？"),
+            (.traditionalChinese, "重新命名預設組合", "刪除預設組合「工作 🧭」？")
+        ]
+        for (language, renameTitle, deleteTitle) in expected {
+            var alerts: [NSAlert] = []
+            var response = NSApplication.ModalResponse.alertFirstButtonReturn
+            let dialogs = AlertPresetManagerDialogs(localization: Localization(language: language), present: { alert in
+                alerts.append(alert)
+                return response
+            })
+            XCTAssertEqual(dialogs.promptRename(currentName: "工作 🧭", message: nil), "工作 🧭")
+            XCTAssertEqual(alerts.last?.messageText, renameTitle)
+            XCTAssertEqual(dialogs.promptAlias(currentAlias: "Studio 🧭", placeholder: "DELL"), "Studio 🧭")
+            XCTAssertTrue(alerts.last!.informativeText.contains("DELL"))
+            XCTAssertTrue(dialogs.confirmDelete(presetName: "工作 🧭"))
+            XCTAssertEqual(alerts.last?.messageText, deleteTitle)
+            XCTAssertEqual(alerts.last?.buttons.first?.hasDestructiveAction, true)
+            XCTAssertTrue(dialogs.confirmDeleteTopology(name: "Studio 🧭", presetCount: 2))
+            XCTAssertTrue(alerts.last!.messageText.contains("Studio 🧭"))
+            XCTAssertTrue(alerts.last!.informativeText.contains("2"))
+            response = .alertSecondButtonReturn
+            XCTAssertNil(dialogs.promptRename(currentName: "工作 🧭", message: "External error Ω"))
+            XCTAssertEqual(alerts.last?.informativeText, "External error Ω")
+            XCTAssertFalse(dialogs.confirmDelete(presetName: "工作 🧭"))
+        }
+    }
+}
+
+final class ShellGeneralStateTests: XCTestCase {
+    // Existing public settings state from ticket 02, characterized for Shell's three-language matrix.
+    func testLoginLaunchAndUnavailableActionsRemainIndependentOfPresentationLanguage() {
+        for language in Language.allCases {
+            for loginLaunch in [false, true] {
+                let state = GeneralPageState.make(
+                    status: PermissionMonitor.Status(accessibilityGranted: false, screenCaptureGranted: false, screenCaptureNeedsReconfirm: false),
+                    loginLaunchChecked: loginLaunch, canUndo: false,
+                    presetsFolder: URL(fileURLWithPath: "/tmp/Studio Ω/presets"),
+                    logsFolder: URL(fileURLWithPath: "/tmp/Studio Ω/logs"),
+                    paneNames: .forSystem(OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0), preferredLanguages: ["en-US"]),
+                    localization: Localization(language: language))
+                XCTAssertEqual(state.loginLaunchChecked, loginLaunch)
+                XCTAssertFalse(state.canUndo)
+                XCTAssertFalse(state.accessibilityGranted)
+                XCTAssertFalse(state.screenCaptureGranted)
+                XCTAssertEqual(state.accessibilityName, "Device Control and Data Access")
+                XCTAssertTrue(state.dataCaption.contains("/tmp/Studio Ω"))
+            }
+        }
     }
 }

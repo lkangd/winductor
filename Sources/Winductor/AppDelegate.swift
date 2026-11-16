@@ -1,32 +1,32 @@
 import AppKit
 import MenubarKit
 
-// AppDelegate — 应用装配（票 19 全量接线；票 18 未就绪链路延续）。
-// 启动顺序：单实例守卫（票底缺陷：同 bundle id 活实例 → 激活旧实例并退出自身）
-// → 状态项（构造即上屏常态图）→ 全量恢复栈组装（恢复引擎 + 触发链 + 全量菜单 +
-// 通知 + 登录启动 + Finder 入口）→ 未就绪门控启动（首检决策：未就绪弹引导窗/就绪静默）→ 屏幕观察者。
-// 退出前停观察者与定时器（applicationWillTerminate）。
+// Application assembly (ticket 19), retaining the ticket 18 Not Ready flow.
+// Startup: single-instance guard activates an existing matching app and exits this process if necessary.
+// Then create the idle status item and assemble restore engine, trigger chain, menus,
+// notifications, login service, and Finder entry points; start the readiness gate before the screen observer.
+// Stop observers and timers before termination through applicationWillTerminate.
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    /// 持有整个应用生命周期；stop 停观察者/触发链/屏幕观察者
+    /// Retain coordinators for the app lifetime; stop releases observer/timer activity.
     private var gateCoordinator: NotReadyGateCoordinator?
     private var menuCoordinator: MenuRestoreCoordinator?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // 单实例守卫（票 19 修票底双实例竞态）：放行 false = 已激活旧实例，本进程退出
+        // The single-instance guard returns false after activating the old instance and exiting this one.
         guard SingleInstanceGuard.startupGuard(bundleIdentifier: Bundle.main.bundleIdentifier) else { return }
 
         let controller = StatusItemController()
 
         let monitor = PermissionMonitor()
-        // app 结构化日志在 assembleAppRoot 缺省落日志目录 app.log（「打开日志文件夹」所指）
+        // assembleAppRoot defaults structured logging to app.log in the log directory opened from General.
         let (gate, menu) = RuntimeAssembly.assembleAppRoot(
             monitor: monitor,
             statusItem: controller,
             notifier: UserNotificationPoster(),
             popoverAnchor: { [weak controller] in controller?.button })
-        gate.start()        // 票 18：首检决策（未就绪→引导窗；就绪→全量菜单常态运行）
-        menu.start()        // 票 19：didChangeScreenParameters 观察者 → 触发链 + 菜单刷新
+        gate.start()        // Initial permission decision: Not Ready shows the guide; ready starts normal full-menu operation.
+        menu.start()        // Observe display-parameter changes to drive the trigger chain and menu refresh.
 
         gateCoordinator = gate
         menuCoordinator = menu

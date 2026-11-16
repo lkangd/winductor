@@ -1,18 +1,33 @@
 import AppKit
 import XCTest
+import Localization
 @testable import MenubarKit
 
-// UI 重构票 02：菜单栏图标图像（ui-refactor spec §4.1 / §4.2）。
-// 接缝：MenuBarIconImages.make（SVG 直接生成 1x/2x → 共用裁切框的三帧模板图）。
-// 独立事实来源：原型实测尺寸 21×22pt；徽记口径「先挖一圈透明，再画实心圆并挖出 !」——按像素断言。
+// Menu icon images (ui-refactor 02, spec §4.1/§4.2).
+// Seam: MenuBarIconImages.make loads SVG-derived 1×/2× templates using one crop for all frames.
+// Independent reference: prototype 21×22pt geometry and badge pixel shape with a transparent ring and hollow exclamation mark.
 final class MenuBarIconImagesTests: XCTestCase {
+    func testAccessibilityDescriptionsFollowTheApplicationLanguage() throws {
+        let expected: [(Language, String, String)] = [
+            (.english, "Winductor (Restoring)", "Winductor (Not Ready)"),
+            (.simplifiedChinese, "Winductor（恢复中）", "Winductor（未就绪）"),
+            (.traditionalChinese, "Winductor（還原中）", "Winductor（尚未就緒）")
+        ]
+        for (language, restoring, notReady) in expected {
+            let images = try XCTUnwrap(MenuBarIconImages.make(localization: Localization(language: language)))
+            XCTAssertEqual(images.image(for: .idle).accessibilityDescription, "Winductor")
+            XCTAssertEqual(images.image(for: .restoring).accessibilityDescription, restoring)
+            XCTAssertEqual(images.image(for: .notReady).accessibilityDescription, notReady)
+        }
+    }
+
     private let frames: [MenuBarIconFrame] = [.idle, .restoring, .notReady]
 
     private func images() throws -> MenuBarIconImages {
-        try XCTUnwrap(MenuBarIconImages.make(), "仓库 Resources/Brand 三态倍率图应可加载")
+        try XCTUnwrap(MenuBarIconImages.make(), "The three scale-specific images in Resources/Brand must load")
     }
 
-    /// 三帧都是模板图（系统着色、明暗自适应），含徽记帧
+    /// All frames, including the badge, are system-tinted templates adapting to light/dark appearance.
     func testAllFramesAreTemplateImages() throws {
         let images = try images()
         for frame in frames {
@@ -20,7 +35,7 @@ final class MenuBarIconImagesTests: XCTestCase {
         }
     }
 
-    /// 三帧同尺寸（共用裁切框，切换不跳位），18pt × 1.35 裁切后约 21×22pt（原型实测）
+    /// Shared 21×22pt dimensions prevent positional jumps across states after the 18pt × 1.35 crop.
     func testFramesShareSizeOfPrototype() throws {
         let images = try images()
         for frame in frames {
@@ -28,14 +43,14 @@ final class MenuBarIconImagesTests: XCTestCase {
         }
     }
 
-    /// 主体（常态窗口组）在图像里竖直居中：上下留白相等（±0.5pt），两态切换不跳位
+    /// The idle window group is vertically centered within ±0.5pt; frame changes do not jump.
     func testIdleBodyIsVerticallyCentered() throws {
         let images = try images()
         let body = images.bodyRect
         XCTAssertEqual(body.minY, images.size.height - body.maxY, accuracy: 0.5)
     }
 
-    /// 帧图缓存：同一帧反复取是同一实例（0.6s 交替不重新生成 / 读盘）
+    /// Repeated frame lookup returns the same cached instance, avoiding rendering or disk reads during 0.6s animation.
     func testFramesAreCached() throws {
         let images = try images()
         for frame in frames {
@@ -79,13 +94,13 @@ final class MenuBarIconImagesTests: XCTestCase {
         }
     }
 
-    /// 徽记半径约 3.6pt，不随图形倍率放大
+    /// Badge radius stays approximately 3.6pt independently of image scale.
     func testBadgeRadius() {
         XCTAssertEqual(MenuBarIconImages.badgeRadius, 3.6, accuracy: 0.1)
     }
 
-    /// 徽记形态（1x/2x 像素）：圆盘不透明；「!」竖笔与点被挖空；圆外一圈镂空（常态图同处原本不透明）；
-    /// 徽记锚定主体右下角（圆心落在主体框内靠右下）；徽记之外与常态图一致
+    /// Verify 1×/2× pixels: opaque disc, hollow exclamation stroke/dot, and a transparent ring over formerly opaque content.
+    /// Anchor the badge inside the subject's lower-right bounds; all pixels outside it match idle.
     func testNotReadyBadgeIsKnockedOutExclamation() throws {
         let images = try images()
         for scale: CGFloat in [1, 2] {
@@ -95,26 +110,26 @@ final class MenuBarIconImagesTests: XCTestCase {
             let radius = MenuBarIconImages.badgeRadius
             let body = images.bodyRect
 
-            XCTAssertTrue(body.contains(center), "圆心应落在主体框内（锚主体右下角，不是画布角）")
+            XCTAssertTrue(body.contains(center), "Badge center must lie inside the subject near its lower-right corner")
             XCTAssertGreaterThan(center.x, body.midX)
             XCTAssertLessThan(center.y, body.midY)
 
-            XCTAssertGreaterThan(alpha(badge, center.x + 2.2, center.y), 0.9, "圆盘应实心")
-            XCTAssertLessThan(alpha(badge, center.x, center.y + 1.2), 0.1, "「!」竖笔应挖空")
+            XCTAssertGreaterThan(alpha(badge, center.x + 2.2, center.y), 0.9, "Badge disc must be opaque")
+            XCTAssertLessThan(alpha(badge, center.x, center.y + 1.2), 0.1, "Exclamation stroke must be transparent")
             // A 1px circular knockout retains antialiased corner coverage.
-            XCTAssertLessThan(alpha(badge, center.x, center.y - 1.65), scale == 1 ? 0.35 : 0.1, "「!」点应挖空")
+            XCTAssertLessThan(alpha(badge, center.x, center.y - 1.65), scale == 1 ? 0.35 : 0.1, "Exclamation dot must be transparent")
 
             let ring = CGPoint(x: center.x - radius - 0.55, y: center.y)
-            XCTAssertGreaterThan(alpha(idle, ring.x, ring.y), 0.9, "常态图该处应为主体（测试取点前提）")
+            XCTAssertGreaterThan(alpha(idle, ring.x, ring.y), 0.9, "The sampled idle pixel must be inside the subject")
             // At 1x the 1.1pt curved ring straddles pixel edges; it must still visibly separate the badge.
-            XCTAssertLessThan(alpha(badge, ring.x, ring.y), scale == 1 ? 0.55 : 0.1, "徽记外圈应镂空")
+            XCTAssertLessThan(alpha(badge, ring.x, ring.y), scale == 1 ? 0.55 : 0.1, "Badge outer ring must be transparent")
 
             let farPoint = CGPoint(x: body.minX + 3, y: body.midY)
             XCTAssertEqual(alpha(badge, farPoint.x, farPoint.y), alpha(idle, farPoint.x, farPoint.y), accuracy: 0.01)
         }
     }
 
-    /// 原图缺失（如 .app 漏拷）：make 返回 nil，由调用方回落
+    /// Missing assets make make() return nil for the caller's fallback.
     func testMissingSourcesReturnNil() throws {
         let empty = FileManager.default.temporaryDirectory
             .appendingPathComponent("winductor-empty-\(UUID().uuidString).app")
@@ -125,7 +140,7 @@ final class MenuBarIconImagesTests: XCTestCase {
         XCTAssertNil(MenuBarIconImages.make(bundle: bundle))
     }
 
-    // MARK: 像素读取（1x/2x，坐标 pt、y 向上）
+    // MARK: Pixel reading at 1×/2× with point coordinates and upward y.
 
     private func render(_ image: NSImage, scale: CGFloat = 2) -> NSBitmapImageRep {
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(image.size.width * scale),

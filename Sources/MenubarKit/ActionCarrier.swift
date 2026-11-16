@@ -1,8 +1,8 @@
 import AppKit
 
-// ActionCarrier.swift — 闭包 → target/action 的共用载体（ui-refactor 评审修复：合并菜单、`⋯` 菜单、恢复提示按钮、
-// 未就绪重确认状态行各自的同款私有载体）。
-// AppKit 的 target 是弱引用：调用方须强持有载体（NSMenuItem 挂 representedObject、视图 / 协调器存属性）。
+// Shared closure-to-target/action carrier for menus, overflow menus, restore prompts,
+// and the Not Ready reconfirmation status line.
+// AppKit targets are weak: retain the carrier in representedObject or an owning view/coordinator property.
 
 final class ActionCarrier: NSObject {
     private let handler: () -> Void

@@ -1,15 +1,15 @@
 import AppKit
 
-// TrafficLightPositioner.swift — 主窗口红绿灯定位（ui-refactor 票 10）。
-// 目标：三个按钮的垂直中心与内容区 header 标题中心对齐（距窗顶 barHeight / 2 = 25），关闭按钮左缘 = 侧栏菜单行高亮底左缘
-// （leading = 10），按钮间距沿用系统值。
-// 做法：把标题栏容器（按钮的祖父视图）加高到 header 高度、按钮在其中垂直居中——按钮须整个落在容器内才点得中。
-// 不用工具栏 / 标题栏附件：.unified 工具栏能加高标题栏并让按钮居中，但高度与按钮 x 由系统定（随版本变），对不准 25 / 10；
-// 附件视图不能移动系统按钮。
-// 保持：AppKit 在缩放、进出全屏、激活态变化、重新显示等布局时会把容器与按钮复位到系统默认位。对容器、标题栏视图与三个按钮
-// 开 postsFrameChangedNotifications，任何复位都同步收到 frameDidChange 并当场改回（发生在同一次布局内，绘制前已就位、不闪）；
-// 另挂窗口缩放 / 退出全屏 / key 变化 / 换屏通知兜底；视图层级被系统换掉时按新视图重新绑定。
-// 全屏时不干预（全屏标题栏是系统自动显隐的条，交给系统），退出全屏后复原。只设与目标不同的 frame，复位—改回的往返有界。
+// Main Window traffic-light placement (ui-refactor 10).
+// Align all three centers with the header center at barHeight / 2 = 25pt; close-button leading edge matches sidebar row highlights.
+// Leading inset is 10pt; retain system button spacing.
+// Raise the title-bar container to header height and center buttons within it; full containment is required for hit testing.
+// Avoid toolbars/title-bar accessories: unified toolbar sizing and button x positions vary by OS and cannot target 25/10pt exactly.
+// Accessory views cannot move the system buttons.
+// AppKit resets frames during resizing, fullscreen transitions, activation, and redisplay; observe the container, title view, and buttons.
+// postsFrameChangedNotifications gives synchronous frameDidChange callbacks, restoring positions in the same layout before drawing.
+// Window resize/fullscreen/key/screen notifications provide a fallback; rebind when the system replaces view hierarchies.
+// Do not intervene in fullscreen's auto-hiding title bar. Restore afterward, changing only mismatched frames to bound correction loops.
 
 final class TrafficLightPositioner {
     private static let buttonTypes: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
@@ -20,16 +20,16 @@ final class TrafficLightPositioner {
     ]
 
     private weak var window: NSWindow?
-    /// 关闭按钮左缘（窗口坐标）
+    /// Close-button leading edge in window coordinates.
     private let leading: CGFloat
-    /// 标题栏容器高度 = header 高度；按钮在其中垂直居中
+    /// Title-bar container matches header height, with vertically centered buttons.
     private let barHeight: CGFloat
-    /// 相邻按钮左缘之差：取系统初始布局的值
+    /// Difference between neighboring button leading edges, captured from the initial system layout.
     private var spacing: CGFloat?
     private var boundViews: [ObjectIdentifier] = []
     private var viewObservers: [NSObjectProtocol] = []
     private var windowObservers: [NSObjectProtocol] = []
-    /// 本类自己改 frame 时同步发出的 frameDidChange 不再重入
+    /// Ignore synchronous frame notifications caused by this positioner's own changes.
     private var isApplying = false
 
     init(window: NSWindow, leading: CGFloat, barHeight: CGFloat) {
@@ -48,7 +48,7 @@ final class TrafficLightPositioner {
         (windowObservers + viewObservers).forEach(NotificationCenter.default.removeObserver)
     }
 
-    /// 把标题栏容器与红绿灯放到目标位（幂等；全屏时不动）
+    /// Idempotently position the container and controls; leave fullscreen untouched.
     func apply() {
         guard !isApplying, let window, !window.styleMask.contains(.fullScreen) else { return }
         let buttons = Self.buttonTypes.compactMap { window.standardWindowButton($0) }
@@ -65,14 +65,14 @@ final class TrafficLightPositioner {
                                     width: frameView.bounds.width, height: barHeight)
         if container.frame != containerFrame { container.frame = containerFrame }
         if titlebar.frame != container.bounds { titlebar.frame = container.bounds }
-        // 标题栏视图里的 x 与窗口坐标一致（容器贴窗口左缘）；垂直居中与坐标系翻转无关
+        // Title-view x matches window x because the container is leading-aligned; vertical centering is independent of flipped coordinates.
         for (index, button) in buttons.enumerated() {
             let origin = NSPoint(x: leading + CGFloat(index) * spacing, y: (barHeight - button.frame.height) / 2)
             if button.frame.origin != origin { button.setFrameOrigin(origin) }
         }
     }
 
-    /// 观察这些视图的 frame 变化（系统换了视图则重新绑定）
+    /// Observe view frame changes and rebind if the system replaces them.
     private func bind(_ views: [NSView]) {
         let ids = views.map(ObjectIdentifier.init)
         guard ids != boundViews else { return }

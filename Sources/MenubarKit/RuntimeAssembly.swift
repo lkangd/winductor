@@ -5,24 +5,24 @@ import RestoreEngine
 import SnapshotEngine
 import SpaceAdapter
 
-// RuntimeAssembly.swift — 装配件（票 18：未就绪门控；票 19：全量恢复栈组装；display-presets 票 03：保存预设流程见 SavePresetFlow.swift；
-// display-presets 票 07：覆盖流程见 OverwritePresetFlow.swift；ui-refactor 票 03：统一主窗口见 MainWindowController.swift）。
-// app 入口 target 只依赖 MenubarKit（Package.swift 禁改，不能直 import SnapshotEngine/RestoreEngine/
-// SpaceAdapter），故生产组装全部在此：
-//   SpaceAdapter（探针/Space 归属）→ 恢复引擎 + 触发链 + 保存预设流程
-//   → MenuRestoreCoordinator（spec §6.1 菜单接线）→ NotReadyGateCoordinator（票 18 未就绪门控，
-//   就绪态菜单 = 全量菜单，未就绪 = 占位骨架 + §8.4 引导块）。
-// [degrade] 收集 sink 单实例贯穿（恢复完成通知附注 §8.5 与能力状态行同源）。
+// Production assembly: Not Ready gate, restore stack, and SavePresetFlow (display-presets 03).
+// OverwritePresetFlow covers display-presets 07; MainWindowController covers ui-refactor 03.
+// The app entry target depends on MenubarKit instead of directly importing SnapshotEngine, RestoreEngine,
+// or SpaceAdapter, so production assembly is centralized here.
+// SpaceAdapter supplies probes and Space ownership to the restore engine, trigger chain, and capture flow.
+// MenuRestoreCoordinator wires the full menu (spec §6.1); NotReadyGateCoordinator selects it when ready,
+// or the placeholder and passive reconfirmation guidance while Not Ready (spec §8.4).
+// One degrade-collecting sink supplies both completion-notification notes and capability status (spec §8.5).
 
 public enum RuntimeAssembly {
-    /// 全量应用装配（票 19）：返回（未就绪门控协调器, 菜单接线协调器）。
-    /// 调用方：gate.start()（首检决策 + 菜单）→ menuCoordinator.start()（屏幕观察者）。
+    /// Assemble the app and return its readiness-gate and menu coordinators.
+    /// Start gate first for the initial permission/menu decision, then the menu's screen observer.
     /// - Parameters:
-    ///   - statusItem: 状态项呈现（未就绪徽记归 StatusPresenting，常态/恢复中图标归 StatusIconControlling）
-    ///   - notifier: 系统通知投递（生产 UserNotificationPoster；UNUserNotificationCenter 不可单测）
-    ///   - popoverAnchor: 恢复提示 / 自动恢复告知 popover 的锚点（生产 = 状态项按钮；nil = 不弹 popover）
-    ///   - appLog: app 结构化日志 sink（缺省 = FileLogSink 落日志目录 app.log，「打开日志文件夹」所指；
-    ///     单测注入内存 sink）
+    /// - statusItem: StatusPresenting owns the readiness badge; StatusIconControlling owns idle/restoring icons.
+    /// - notifier: SystemNotifying seam; production uses UserNotificationPoster instead of directly testing UNUserNotificationCenter.
+    /// - popoverAnchor: Status button in production; nil suppresses restore and automatic-restore popovers.
+    /// - appLog: Structured sink, defaulting to FileLogSink's app.log in the log directory.
+    /// Tests inject an in-memory sink.
     public static func assembleAppRoot(
         monitor: PermissionMonitor,
         statusItem: StatusPresenting & StatusIconControlling,
@@ -35,12 +35,12 @@ public enum RuntimeAssembly {
         let sink = appLog ?? FileLogSink(directory: SnapshotStore.defaultLogDirectory, fileName: "app.log")
         let collector = DegradeCollectingLog(inner: sink)
         let adapter = SpaceAdapter(log: collector)
-        // 预设存储（回滚快照 + 触发链按预设判定 + 菜单状态行/恢复预设子菜单 + 保存预设，同一实例）
+        // Share one preset store across undo, trigger decisions, menus, and capture.
         let presetStore = PresetStore(directory: storeDirectory, log: collector)
-        // 恢复/撤销管线独占 SkyLight：拍快照与 pending 补写在管线运行期间让出
-        // （并发 SLS 读实测导致 managedSpaces 失败 → 整轮 L2 静默 skip，11-03 生产复现）
+        // Restore and Undo exclusively own SkyLight; capture and pending geometry yield during those pipelines.
+        // Concurrent SLS reads reproduced managedSpaces failure and a silent full L2 skip in production on 11-03.
         let session = SkyLightSession(log: collector)
-        // 后台窗延迟几何：恢复记录、快照覆盖、可见即补写同在一个模块（自驱轮询随 app 生命周期）
+        // One module records deferred geometry, overlays snapshots, and applies it when visible; its polling follows the app lifetime.
         let bridge = SpaceAdapterBridge(adapter)
         let deferredGeometry = DeferredGeometry(directory: storeDirectory, spaces: bridge,
                                                 session: session, log: collector)
@@ -51,28 +51,28 @@ public enum RuntimeAssembly {
                                           log: collector)
         deferredGeometry.start()
         let capabilityProbe = SpaceAdapterCapabilityProbe(adapter: adapter)
-        // 「保存新预设」：一次性拍快照（与恢复管线共用 session 独占、共用延迟几何覆盖）
+        // Save New Preset captures once using the shared exclusive session and deferred-geometry overlay.
         let savePreset = makeSavePresetFlow(gatedBy: monitor, store: presetStore, spaces: adapter, session: session,
                                             deferredGeometry: deferredGeometry, notifier: notifier, log: collector)
-        // 「覆盖预设」：主窗口与「保存预设 ▸」共用一个实例，可用性与保存同口径
+        // Main Window and Save Preset submenu share one overwrite flow with the same availability as save.
         let overwritePreset = makeOverwritePresetFlow(availability: { savePreset.availability() }, store: presetStore,
                                                       spaces: adapter, session: session,
                                                       deferredGeometry: deferredGeometry, notifier: notifier, log: collector)
-        // 撤销先于三个呈现入口构造；完成刷新只经过弱目标，不反向持有主窗口或菜单。
+        // Construct Undo before all presentation entry points; refresh only through weak targets to avoid ownership cycles.
         let coordinatorBox = WeakCoordinatorBox()
         let undo = LastRestoreUndo(performer: restoreEngine,
                                    readiness: { monitor.status.isReady },
                                    notifier: notifier,
                                    refresh: { coordinatorBox.refreshPresentations() })
-        // 统一主窗口：预设恢复 / 保存仍走菜单协调器；通用页直接使用共享撤销与专属动作。
+        // Preset restore/save use the menu coordinator; General uses shared Undo and its dedicated actions directly.
         let presetManager = PresetManagerModel(
             store: presetStore,
             overwrite: overwritePreset,
             restore: { id, key in coordinatorBox.coordinator?.restorePreset(id: id, topologyKey: key) },
-            // 拓扑页「保存当前布局…」（ui-refactor 票 04）：与菜单同一保存流程，保存后经 refreshMenu 刷新主窗口
+            // Save Current Layout on the topology page shares the menu capture flow and refreshes the window afterward.
             save: { coordinatorBox.coordinator?.saveCurrentLayout() },
             dialogs: AlertPresetManagerDialogs(),
-            // 预设块的 Space 不足对比（display-presets 票 08 / ui-refactor 票 04）：与恢复提示同一读法，管线独占时让出（读不到 = 不提示）
+            // Preset Space-shortage comparison shares the restore prompt reader; yield to exclusive pipelines and omit hints on read failure.
             currentSpaces: { session.shared { session.slsRead { try? adapter.managedSpaces() } } ?? nil },
             appName: ApplicationNames.localizedName(bundleID:))
         let mainWindow = MainWindowController(model: MainWindowModel(
@@ -86,7 +86,7 @@ public enum RuntimeAssembly {
             refreshPresentations: { coordinatorBox.refreshPresentations() },
             log: collector))
         coordinatorBox.mainWindow = mainWindow
-        // 通用页权限状态点实时跟随（观察者回调在主线程）
+        // General permission status dots track monitor updates on the main thread.
         monitor.addStatusObserver { [weak mainWindow] status in mainWindow?.model.updatePermissionStatus(status) }
 
         let menuCoordinator = MenuRestoreCoordinator(
@@ -105,9 +105,9 @@ public enum RuntimeAssembly {
             openPresetManager: { mainWindow.showCurrentTopology() },
             openSettings: { mainWindow.showGeneral() },
             overwritePreset: overwritePreset,
-            // 后台事件（恢复/保存/撤销完成、登录项切换）同时刷新开着的主窗口
+            // Restore/save/undo completion and login-item changes also refresh the visible Main Window.
             refreshMenu: { coordinatorBox.refreshPresentations() },
-            // 恢复提示的 Space 不足对比：恢复/撤销管线独占 SkyLight 时让出（读不到 = 不提示）
+            // Space-shortage comparison yields to restore/undo's exclusive SkyLight ownership; unavailable reads suppress the hint.
             currentSpaces: { session.shared { session.slsRead { try? adapter.managedSpaces() } } ?? nil },
             popover: popoverAnchor.map { StatusItemPopoverPresenter(anchor: $0) })
         coordinatorBox.coordinator = menuCoordinator
@@ -121,8 +121,8 @@ public enum RuntimeAssembly {
     }
 }
 
-/// 组装期回填、运行期只读（均在主线程）。所有目标均为弱引用，刷新回调可由撤销与主窗口安全持有。
-/// 菜单的打开窗口闭包仍负责保活主窗口；不依赖刷新回调形成隐式所有权。
+/// Filled during assembly, read during runtime on the main thread; weak targets let Undo and Main Window safely retain refresh callbacks.
+/// Menu opening callbacks retain the Main Window explicitly, without relying on refresh closures for ownership.
 final class WeakCoordinatorBox {
     weak var coordinator: MenuRestoreCoordinator?
     weak var gate: NotReadyGateCoordinator?

@@ -2,7 +2,7 @@ import AppKit
 import CoreText
 import SwiftUI
 
-/// 页头按可见内容而不是透明画布/字体行框对齐：图标使用 alpha 重心，文字使用首末行字形的可见边缘。
+/// Align visible content, not transparent canvases or font line boxes: alpha centroid for icons, glyph edges for text.
 enum PermissionHeaderAlignment {
     private enum VisualCenter: AlignmentID {
         static func defaultValue(in dimensions: ViewDimensions) -> CGFloat { dimensions[VerticalAlignment.center] }
@@ -15,7 +15,7 @@ enum PermissionHeaderAlignment {
         return (side - height) / 2 + height * alphaCentroidY(image)
     }
 
-    /// 图片行坐标自上而下；位图直接求和，避免逐像素构造 NSColor。全透明或未知格式回落几何中心。
+    /// Image rows run top to bottom. Sum bitmap values without allocating NSColor per pixel; transparent/unknown formats use the geometric center.
     static func alphaCentroidY(_ image: NSImage) -> CGFloat {
         guard let rep = image.representations.first as? NSBitmapImageRep,
               rep.hasAlpha, !rep.isPlanar, rep.bitsPerSample == 8,
@@ -33,7 +33,7 @@ enum PermissionHeaderAlignment {
         return total > 0 ? CGFloat(weighted / total / Double(rep.pixelsHigh)) : 0.5
     }
 
-    /// SwiftUI baseline 向下为正，Core Text 字形边界的 y 轴向上；支持说明折行后的末行基线。
+    /// SwiftUI baselines increase downward while Core Text glyph y increases upward; support the last baseline of wrapped captions.
     static func textCenter(firstBaseline: CGFloat, lastBaseline: CGFloat, title: String, subtitle: String) -> CGFloat {
         let top = firstBaseline - inkBounds(title, font: .systemFont(ofSize: 20, weight: .bold)).maxY
         let bottom = lastBaseline - inkBounds(subtitle, font: .systemFont(ofSize: 12)).minY

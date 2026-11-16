@@ -1,15 +1,15 @@
 import AppKit
 import SwiftUI
 
-// PermissionGuideView.swift — 授权窗 SwiftUI 视图（ui-refactor 票 05，spec §6；视觉以原型 PermissionWindow.swift 为准）。
-// 薄视图：只读 PermissionGuideModel.state、按钮只回调 model 动作；状态推导见 PermissionGuideState。
-// 对齐：页头、分组框、底部状态条共用同一左缘；行内边距 14，状态条图标列与行图标列（28pt）对齐；
-// 行间分隔线从文字列起（14 + 28 + 12）。
-// 上下留白（票 09）：内容铺进透明标题栏（宿主不传安全区，见 PermissionGuideWindow.install——否则 SwiftUI 会再让出
-// 整条标题栏高度），页头上方与底部状态条下方同为 edgeSpace；edgeSpace 须让页头避开红绿灯（macOS 27 红绿灯下缘距窗顶 23pt）。
+// SwiftUI permission guide (ui-refactor 05, spec §6), based on the PermissionWindow prototype.
+// Thin view: render model state and route button actions; PermissionGuideState derives presentation.
+// Header, group, and footer share a leading edge. Rows have 14pt insets and aligned 28pt icon columns.
+// Separators begin at the text column: 14 + 28 + 12pt.
+// Content extends into the transparent title bar; PermissionGuideWindow removes host safe-area insets.
+// Equal edgeSpace above and below balances the layout and clears traffic lights (23pt from the top on macOS 27).
 
-/// 授权窗视图模型：PermissionGuideWindow 每次 update(status:) 换新状态；视图按钮经 press* 回传
-///（按钮不可见时入口不响应，测试与视图同走这一处）
+/// PermissionGuideWindow updates the view model; buttons route through press methods.
+/// Hidden buttons are inert; tests and the view share these entry points.
 final class PermissionGuideModel: ObservableObject {
     @Published var state: PermissionGuideState
     private let openSettings: (PermissionMonitor.Kind) -> Void
@@ -22,13 +22,13 @@ final class PermissionGuideModel: ObservableObject {
         self.relaunch = relaunch
     }
 
-    /// 行尾【打开系统设置】
+    /// Open System Settings for the row.
     func pressOpenSettings(_ kind: PermissionMonitor.Kind) {
         guard state.rows.contains(where: { $0.kind == kind && $0.showsOpenSettingsButton }) else { return }
         openSettings(kind)
     }
 
-    /// 底部【立即重启】
+    /// Restart Now footer action.
     func pressRestart() {
         guard state.footer.showsRestartButton else { return }
         relaunch()
@@ -42,17 +42,17 @@ enum PermissionGuideMetrics {
     static let iconTile: CGFloat = 28
     static let iconTileRadius: CGFloat = 7
     static let columnSpacing: CGFloat = 12
-    static let trailingColumn: CGFloat = 116
+    static let trailingColumn: CGFloat = 160
     static let headerIcon: CGFloat = 64
     static let groupRadius: CGFloat = 10
-    /// 窗顶到页头、底部状态条到窗底的留白（相等，视觉平衡；= macOS 27 透明标题栏高度，页头恰在红绿灯区之下）
+    /// Equal top/bottom spacing matches the macOS 27 transparent title bar, keeping the header below traffic lights.
     static let edgeSpace: CGFloat = 32
 }
 
 struct PermissionGuideView: View {
     @ObservedObject var model: PermissionGuideModel
 
-    /// 页头只用透明主体，不加底板、边框或裁圆角；资源缺失时去掉图标。
+    /// Header uses only the transparent subject, with no plate, outline, or rounded clipping; omit missing assets.
     static let headerIcon = BrandAssets.appIconSubject()
     private static let headerIconCenter = headerIcon.map {
         PermissionHeaderAlignment.iconCenter($0, side: PermissionGuideMetrics.headerIcon)
@@ -118,22 +118,22 @@ struct PermissionGuideView: View {
             }
             .frame(width: PermissionGuideMetrics.iconTile)
             VStack(alignment: .leading, spacing: 2) {
-                if let title = footer.title {
+                if let title = model.state.footerTitle {
                     Text(title).font(.system(size: 13, weight: .semibold))
                 }
-                GuideCaption(text: footer.caption)
+                GuideCaption(text: model.state.footerCaption)
             }
             Spacer(minLength: PermissionGuideMetrics.columnSpacing)
             if footer.showsRestartButton {
-                Button(footer.restartButtonTitle) { model.pressRestart() }
-                    .buttonStyle(.borderedProminent)
+                Button(model.state.restartButtonTitle) { model.pressRestart() }
+                    .buttonStyle(.borderedProminent).fixedSize()
             }
         }
         .padding(.horizontal, PermissionGuideMetrics.rowInset)
     }
 }
 
-/// 分组列表一行：彩色图标块 + 名称/说明/路径 + 固定宽行尾列（按钮或「✓ 已授权」）
+/// Permission row: colored icon, name/detail/path, and a fixed-width trailing button or granted indicator.
 private struct PermissionGuideRowView: View {
     let row: PermissionGuideState.Row
     let onOpenSettings: () -> Void
@@ -154,15 +154,16 @@ private struct PermissionGuideRowView: View {
                     .foregroundStyle(.white))
             VStack(alignment: .leading, spacing: 3) {
                 Text(row.name).font(.system(size: 13, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
                 GuideCaption(text: row.detail)
                 if let path = row.settingsPath {
-                    Text(path).font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1)
+                    Text(path).font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: PermissionGuideMetrics.columnSpacing)
             Group {
                 if row.showsOpenSettingsButton {
-                    Button(PermissionGuideState.Row.openSettingsButtonTitle, action: onOpenSettings)
+                    Button(row.settingsButtonTitle, action: onOpenSettings)
                 } else {
                     Label(row.grantedText, systemImage: "checkmark.circle.fill")
                         .font(.system(size: 12, weight: .medium)).foregroundStyle(.green)
@@ -175,7 +176,7 @@ private struct PermissionGuideRowView: View {
     }
 }
 
-/// 说明文字：12pt 次要色，可换行
+/// Wrapping 12pt secondary explanatory text.
 private struct GuideCaption: View {
     let text: String
     var body: some View {

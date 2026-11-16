@@ -1,9 +1,9 @@
 import XCTest
 @testable import MenubarKit
 
-// UI 重构票 02：菜单栏图标三态（ui-refactor spec §4.2）。
-// 接缝：MenuBarIconState.derive（纯推导）与 MenuBarIconAnimator（未就绪 / 恢复中两个开关 → 当前帧 + 交替计时器）。
-// 计时器经 makeTimer 注入假件：记录间隔、手动触发 tick、记录作废——不跑真实 RunLoop。
+// Three-state menu icon tests (ui-refactor 02, spec §4.2).
+// Seams: pure state derivation and animator switches producing frames and timers.
+// Inject a timer fake to record interval, manually tick, and observe invalidation without a real RunLoop.
 final class MenuBarIconAnimatorTests: XCTestCase {
     private final class FakeTimer: MenuBarIconTimer {
         let interval: TimeInterval
@@ -30,9 +30,9 @@ final class MenuBarIconAnimatorTests: XCTestCase {
         }, display: { [unowned self] frame in displayed.append(frame) })
     }
 
-    // MARK: 态推导
+    // MARK: State derivation
 
-    /// 未就绪优先于恢复中（spec §4.2：接口上同时置位时未就绪优先）
+    /// Not Ready takes precedence if both flags are set (spec §4.2).
     func testStateDerivation() {
         XCTAssertEqual(MenuBarIconState.derive(notReady: false, restoring: false), .idle)
         XCTAssertEqual(MenuBarIconState.derive(notReady: false, restoring: true), .restoring)
@@ -40,14 +40,14 @@ final class MenuBarIconAnimatorTests: XCTestCase {
         XCTAssertEqual(MenuBarIconState.derive(notReady: true, restoring: true), .notReady)
     }
 
-    /// 交替帧长 0.6s（常量）
+    /// Each animation frame lasts 0.6s.
     func testRestoringFrameIntervalIsPointSix() {
         XCTAssertEqual(MenuBarIconAnimator.restoringFrameInterval, 0.6)
     }
 
-    // MARK: 交替计时器
+    // MARK: Animation timer
 
-    /// 初始：常态图立即上屏，无计时器
+    /// Initially display idle immediately without a timer.
     func testStartsIdleWithoutTimer() {
         let animator = makeAnimator()
         XCTAssertEqual(animator.state, .idle)
@@ -55,7 +55,7 @@ final class MenuBarIconAnimatorTests: XCTestCase {
         XCTAssertTrue(timers.isEmpty)
     }
 
-    /// 恢复开始：立即换恢复中图并起 0.6s 计时器；每跳在恢复中 ↔ 常态间交替
+    /// Restoration immediately displays its frame, starts a 0.6s timer, and alternates with idle.
     func testRestoringAlternatesEveryTick() throws {
         let animator = makeAnimator()
         animator.setRestoring(true)
@@ -73,7 +73,7 @@ final class MenuBarIconAnimatorTests: XCTestCase {
         XCTAssertEqual(displayed, [.idle, .restoring, .idle, .restoring, .idle])
     }
 
-    /// 恢复结束：立即作废计时器并回常态（停在交替的任一帧都一样）
+    /// Completion immediately invalidates the timer and displays idle, regardless of the current animation frame.
     func testRestoreEndStopsTimerAndReturnsToIdleImmediately() throws {
         for ticks in 0 ... 1 {
             timers = []
@@ -89,7 +89,7 @@ final class MenuBarIconAnimatorTests: XCTestCase {
             XCTAssertEqual(animator.frame, .idle)
             XCTAssertEqual(displayed.last, .idle)
 
-            // 作废后残留的一跳（已入队的回调）不得再换图
+            // A queued tick after invalidation must not change the frame.
             let count = displayed.count
             timer.tick()
             XCTAssertEqual(displayed.count, count, "ticks=\(ticks)")
@@ -97,7 +97,7 @@ final class MenuBarIconAnimatorTests: XCTestCase {
         }
     }
 
-    /// 重复置位恢复中不重起计时器、不重复换图
+    /// Repeated restoring input neither restarts the timer nor displays duplicate frames.
     func testRepeatedRestoringIsIdempotent() {
         let animator = makeAnimator()
         animator.setRestoring(true)
@@ -109,9 +109,9 @@ final class MenuBarIconAnimatorTests: XCTestCase {
         XCTAssertEqual(displayed, [.idle, .restoring, .idle])
     }
 
-    // MARK: 未就绪
+    // MARK: Not Ready
 
-    /// 未就绪：徽记图，无计时器；恢复就绪回常态
+    /// Not Ready displays its badge without a timer; readiness recovery displays idle.
     func testNotReadyShowsBadgeWithoutTimer() {
         let animator = makeAnimator()
         animator.setNotReady(true)
@@ -122,7 +122,7 @@ final class MenuBarIconAnimatorTests: XCTestCase {
         XCTAssertEqual(displayed, [.idle, .notReady, .idle])
     }
 
-    /// 恢复中途变未就绪：未就绪优先，交替停；未就绪解除而恢复仍在 → 重新交替；恢复结束 → 常态
+    /// Not Ready interrupts animation; clearing it resumes any active restore, and finishing restores idle.
     func testNotReadyWinsOverRestoring() throws {
         let animator = makeAnimator()
         animator.setRestoring(true)
@@ -142,7 +142,7 @@ final class MenuBarIconAnimatorTests: XCTestCase {
         XCTAssertEqual(displayed.last, .idle)
     }
 
-    /// 未就绪期间置位恢复中：仍是徽记，不起计时器
+    /// Starting restoration while Not Ready keeps the badge and creates no timer.
     func testRestoringWhileNotReadyKeepsBadge() {
         let animator = makeAnimator()
         animator.setNotReady(true)

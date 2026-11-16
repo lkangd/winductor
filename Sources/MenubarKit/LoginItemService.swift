@@ -1,11 +1,11 @@
 import Foundation
 import ServiceManagement
 
-// LoginItemService.swift — 登录时启动（票 19，spec §8.2/09 三：唯一设置项）。
-// 生产实现：SMAppService.mainApp（macOS 13+；非沙盒直接可用，票面已注明）。
-// 勾选态 = status == .enabled；切换 = register/unregister，失败抛错由协调器记日志并保持现状。
+// Launch at login (ticket 19, spec §8.2/09 §3).
+// Production uses SMAppService.mainApp on macOS 13+ outside the sandbox.
+// Checked means enabled; register/unregister errors propagate to the coordinator for logging without changing the state.
 
-/// 登录项接缝：生产用 SMAppService，通用页测试替换为本地假件。
+/// Login-item seam: SMAppService in production, local fakes in General page tests.
 public protocol LoginItemServicing: AnyObject {
     var isEnabled: Bool { get }
     func enable() throws
@@ -15,7 +15,7 @@ public protocol LoginItemServicing: AnyObject {
 public final class SMAppServiceLoginItem: LoginItemServicing {
     public init() {}
 
-    /// 菜单勾选态（requiresApproval/notRegistered 等一律视为未勾选）
+    /// Only enabled is checked; requiresApproval and notRegistered remain unchecked.
     public var isEnabled: Bool { SMAppService.mainApp.status == .enabled }
 
     public func enable() throws {

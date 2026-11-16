@@ -1,14 +1,15 @@
 import AppKit
 import XCTest
+import Localization
 @testable import MenubarKit
 
-// 票 18：未就绪链路协调器测试（spec §4.6/§8.3/§8.4 的呈现决策）。
-// 接缝：NotReadyGateCoordinator 对 StatusPresenting / GuideWindowPresenting 两个呈现接缝的输出：
-//   - 未就绪 → 状态项未就绪徽记（ui-refactor §4.2）
-//   - 首启未就绪 → 弹引导窗一次；启动时就绪 → 不弹（重启后不再弹）
-//   - 运行中重确认降级 → 菜单内引导块（§8.4 逐字），不弹窗
+// Not Ready coordinator tests (ticket 18, spec §4.6/§8.3/§8.4).
+// Seams: outputs to StatusPresenting and GuideWindowPresenting.
+// Not Ready displays the status-item badge (ui-refactor §4.2).
+// A Not Ready launch opens the guide once; a ready launch, including after restart, does not.
+// Runtime reconfirmation adds passive menu guidance without opening a window (spec §8.4).
 final class NotReadyGateCoordinatorTests: XCTestCase {
-    // MARK: 假件
+    // MARK: Fakes
 
     private final class StatusSpy: StatusPresenting {
         private(set) var notReadyBadgeVisible = false
@@ -21,7 +22,7 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
     private final class GuideSpy: GuideWindowPresenting {
         private(set) var showCount = 0
         private(set) var updates: [PermissionMonitor.Status] = []
-        /// 每次推进带的「本次运行中出现过未就绪」（决定齐备态是否要重启）
+        /// Record each readiness-history input, which controls restart guidance.
         private(set) var hasBeenNotReadyFlags: [Bool] = []
         func show() { showCount += 1 }
         func update(status: PermissionMonitor.Status, hasBeenNotReady: Bool) {
@@ -30,7 +31,7 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
         }
     }
 
-    // MARK: 状态
+    // MARK: State
 
     private let accessibilityGranted = Unboxed(false)
     private let screenCaptureGranted = Unboxed(false)
@@ -47,7 +48,7 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
             screenCaptureProbe: { [screenCaptureGranted] in screenCaptureGranted.value },
             titleSampler: { [titles] in titles.value }
         )
-        coordinator = NotReadyGateCoordinator(monitor: monitor,
+        coordinator = NotReadyGateCoordinator(localization: Localization(language: .simplifiedChinese), monitor: monitor,
                                               statusItem: statusSpy,
                                               makeGuideWindow: { [guideSpy] in guideSpy })
     }
@@ -65,7 +66,7 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
         var opened = 0
         var readyBuilds = 0
         var restored: [String] = []
-        coordinator = NotReadyGateCoordinator(monitor: coordinator.monitor, statusItem: statusSpy,
+        coordinator = NotReadyGateCoordinator(localization: Localization(language: .simplifiedChinese), monitor: coordinator.monitor, statusItem: statusSpy,
             makeGuideWindow: { [guideSpy] in guideSpy! },
             makeReadyMenu: {
                 readyBuilds += 1
@@ -74,7 +75,7 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
                     restorePresets: [.init(id: "work", name: "工作", isAuto: true)], canUndo: false,
                     capabilityTitle: "能力", onSavePreset: {},
                     onRestorePreset: { restored.append($0) }, onUndo: {}, onManagePresets: nil,
-                    onOpenSettings: { opened += 1 }))
+                    onOpenSettings: { opened += 1 }), localization: Localization(language: .simplifiedChinese))
                 menu.addItem(withTitle: "ready-menu", action: nil, keyEquivalent: "")
                 return menu
             }, onOpenSettings: { opened += 1 })
@@ -91,7 +92,7 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
         XCTAssertTrue(settings.isEnabled)
         _ = settings.target?.perform(try XCTUnwrap(settings.action), with: settings)
         XCTAssertEqual(opened, 1)
-        XCTAssertEqual(readyBuilds, readyBefore, "设置不构建就绪菜单、不绕过门控")
+        XCTAssertEqual(readyBuilds, readyBefore, "Settings must not build a ready menu or bypass the gate")
         XCTAssertEqual(menu.item(withTitle: "恢复预设")?.isEnabled, false)
         XCTAssertTrue(menu.item(withTitle: "保存预设")!.submenu!.items.allSatisfy { !$0.isEnabled })
         titles.value = ["邮件"]
@@ -102,15 +103,15 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
         let restoredMenu = try XCTUnwrap(statusSpy.lastMenu?.item(withTitle: "恢复预设")?.submenu)
         let work = try XCTUnwrap(restoredMenu.item(withTitle: "工作（自动）"))
         _ = work.target?.perform(try XCTUnwrap(work.action), with: work)
-        XCTAssertEqual(restored, ["work"], "权限恢复后重新接好恢复菜单回调")
+        XCTAssertEqual(restored, ["work"], "Permission recovery reconnects restore menu callbacks")
     }
 
-    // MARK: 首启决策（§8.3：启动时 notReady→先弹引导窗；ready→直接常态运行，重启后不再弹）
+    // MARK: Initial decision: Not Ready opens the guide; ready starts normally (spec §8.3).
 
-    /// 启动未就绪：未就绪徽记 + 弹引导窗一次 + 引导窗跟随状态
+    /// Not Ready launch displays the badge, opens the guide once, and continues updating it.
     func testStartNotReadyShowsGuideAndNotReadyBadge() throws {
         var settingsOpened = 0
-        coordinator = NotReadyGateCoordinator(monitor: coordinator.monitor, statusItem: statusSpy,
+        coordinator = NotReadyGateCoordinator(localization: Localization(language: .simplifiedChinese), monitor: coordinator.monitor, statusItem: statusSpy,
             makeGuideWindow: { [guideSpy] in guideSpy! }, onOpenSettings: { settingsOpened += 1 })
         accessibilityGranted.value = false
         screenCaptureGranted.value = false
@@ -118,7 +119,7 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
         coordinator.start()
 
         XCTAssertTrue(statusSpy.notReadyBadgeVisible)
-        XCTAssertEqual(guideSpy.showCount, 1, "首启未就绪必须弹一次引导窗")
+        XCTAssertEqual(guideSpy.showCount, 1, "Not Ready launch must show the guide once")
         XCTAssertEqual(guideSpy.updates.last?.isReady, false)
         let settings = try XCTUnwrap(statusSpy.lastMenu?.item(withTitle: "设置"))
         XCTAssertTrue(settings.isEnabled)
@@ -127,7 +128,7 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
         XCTAssertEqual(statusSpy.lastMenu?.item(withTitle: "恢复预设")?.isEnabled, false)
     }
 
-    /// 启动已就绪：不弹窗、无未就绪徽记（重启后授权生效的常态路径）
+    /// Ready launch shows neither guide nor badge, as expected after permissions take effect on restart.
     func testStartReadyRunsQuietly() {
         accessibilityGranted.value = true
         screenCaptureGranted.value = true
@@ -135,28 +136,28 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
         coordinator.start()
 
         XCTAssertFalse(statusSpy.notReadyBadgeVisible)
-        XCTAssertEqual(guideSpy.showCount, 0, "启动时就绪不得弹引导窗（重启后不再弹）")
+        XCTAssertEqual(guideSpy.showCount, 0, "Ready launch must not show the guide again")
     }
 
-    /// 主窗口「授权引导…」（ui-refactor 票 03）：就绪后也能按需打开，带上现状；再次打开复用同一窗口
+    /// General can open the guide even when ready, using current state and reusing the same window.
     func testShowPermissionGuideOnDemand() {
         accessibilityGranted.value = true
         screenCaptureGranted.value = true
         titles.value = ["邮件"]
         coordinator.start()
         var made = 0
-        let factoryCoordinator = NotReadyGateCoordinator(monitor: coordinator.monitor, statusItem: statusSpy,
+        let factoryCoordinator = NotReadyGateCoordinator(localization: Localization(language: .simplifiedChinese), monitor: coordinator.monitor, statusItem: statusSpy,
                                                          makeGuideWindow: { [guideSpy] in made += 1; return guideSpy! })
 
         factoryCoordinator.showPermissionGuide()
         factoryCoordinator.showPermissionGuide()
 
-        XCTAssertEqual(made, 1, "单实例")
+        XCTAssertEqual(made, 1, "Single instance")
         XCTAssertEqual(guideSpy.showCount, 2)
         XCTAssertEqual(guideSpy.updates.last?.isReady, true)
     }
 
-    /// 启动即就绪后按需打开：本次运行从未未就绪 → 窗内齐备态无需重启
+    /// A ready launch with no permission loss needs no restart when opening the guide on demand.
     func testShowPermissionGuideWhenLaunchedReadyNeedsNoRestart() {
         accessibilityGranted.value = true
         screenCaptureGranted.value = true
@@ -169,7 +170,7 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
         XCTAssertEqual(guideSpy.hasBeenNotReadyFlags.last, false)
     }
 
-    /// 运行中降级又恢复后按需打开：出现过未就绪 → 齐备态仍提示重启（§8.4 引导语「然后重启应用」）
+    /// Runtime degradation followed by recovery still requires restart when the guide is opened (spec §8.4).
     func testShowPermissionGuideAfterRuntimeLapseRequiresRestart() {
         accessibilityGranted.value = true
         screenCaptureGranted.value = true
@@ -186,7 +187,7 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
         XCTAssertEqual(guideSpy.hasBeenNotReadyFlags.last, true)
     }
 
-    /// 齐备推进：引导窗未关闭，收到就绪状态（窗内换「✓ …【立即重启】」文案）
+    /// Readiness updates the existing guide to its restart state without closing it.
     func testGuideWindowFollowsReadiness() {
         coordinator.start()
         accessibilityGranted.value = true
@@ -194,15 +195,15 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
         titles.value = ["邮件"]
         checkNow()
 
-        XCTAssertEqual(guideSpy.showCount, 1, "不重复弹窗")
+        XCTAssertEqual(guideSpy.showCount, 1, "Do not present the guide again")
         XCTAssertEqual(guideSpy.updates.last?.isReady, true)
-        XCTAssertEqual(guideSpy.hasBeenNotReadyFlags.last, true, "首启未就绪后齐备：需重启")
+        XCTAssertEqual(guideSpy.hasBeenNotReadyFlags.last, true, "A Not Ready launch that becomes ready requires restart")
         XCTAssertFalse(statusSpy.notReadyBadgeVisible)
     }
 
-    // MARK: 运行中重确认降级（§8.4：菜单内引导、不弹窗）
+    // MARK: Runtime reconfirmation: passive menu guidance, no popup (spec §8.4).
 
-    /// 就绪运行中标题全空 → 未就绪徽记 + 菜单顶部 §8.4 逐字引导块 + 不弹窗
+    /// Readable titles becoming empty show the Not Ready badge and top menu guidance without a window.
     func testRuntimeLapseInstallsMenuBlockWithoutPopup() {
         accessibilityGranted.value = true
         screenCaptureGranted.value = true
@@ -213,17 +214,17 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
         checkNow()
 
         XCTAssertTrue(statusSpy.notReadyBadgeVisible)
-        XCTAssertEqual(guideSpy.showCount, 0, "重确认降级走菜单引导，不弹窗（§8.4）")
+        XCTAssertEqual(guideSpy.showCount, 0, "Reconfirmation uses passive menu guidance, without a popup (§8.4)")
         XCTAssertEqual(lastMenuTitles.prefix(2), [
             "屏幕录制权限需重新确认",
             "macOS 会定期要求重新确认屏幕录制权限。请在系统设置中重新打开开关，然后重启应用。",
         ])
-        // 状态行可点，说明行置灰
+        // The status line is actionable; the explanation is disabled.
         XCTAssertEqual(statusSpy.lastMenu?.items.first?.isEnabled, true)
         XCTAssertEqual(statusSpy.lastMenu?.items[1].isEnabled, false)
     }
 
-    /// 标题恢复可读 → 菜单回到占位骨架（「状态行（占位）」回归）、未就绪徽记撤下
+    /// Recovered titles restore the placeholder menu and remove the Not Ready badge.
     func testLapseRecoveryRestoresPlaceholderMenu() {
         accessibilityGranted.value = true
         screenCaptureGranted.value = true
@@ -236,7 +237,7 @@ final class NotReadyGateCoordinatorTests: XCTestCase {
         checkNow()
 
         XCTAssertFalse(statusSpy.notReadyBadgeVisible)
-        XCTAssertEqual(lastMenuTitles.first, "状态行（占位）")
+        XCTAssertEqual(lastMenuTitles.first, "未就绪")
         XCTAssertFalse(lastMenuTitles.contains("屏幕录制权限需重新确认"))
     }
 }

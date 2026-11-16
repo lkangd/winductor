@@ -5,56 +5,57 @@ import Localization
 
 struct GeneralPage: View {
     @ObservedObject var model: MainWindowModel
+    var localization: Localization = L10n.current
 
     var body: some View {
         let general = model.general
         PageScroll {
-            SectionHeader(title: L10n.tr("title", table: "Language"))
-            SettingRow(caption: L10n.tr(model.languageRestartRequired ? "restartRequired" : "restartHint", table: "Language")) {
-                Picker(L10n.tr("title", table: "Language"), selection: Binding(
+            SectionHeader(title: localization.text("title", table: "Language"))
+            SettingRow(caption: localization.text(model.languageRestartRequired ? "restartRequired" : "restartHint", table: "Language")) {
+                Picker(localization.text("title", table: "Language"), selection: Binding(
                     get: { model.languageSelection }, set: { model.selectLanguage($0) }
                 )) {
                     ForEach(LanguagePreference.allCases, id: \.self) { preference in
-                        Text(L10n.tr(preference.rawValue, table: "Language")).tag(preference)
+                        Text(localization.text(preference.rawValue, table: "Language")).tag(preference)
                     }
                 }
-                .accessibilityLabel(L10n.tr("title", table: "Language"))
-                .accessibilityHint(L10n.tr("accessibilityHint", table: "Language"))
+                .accessibilityLabel(localization.text("title", table: "Language"))
+                .accessibilityHint(localization.text("accessibilityHint", table: "Language"))
             }
             SectionDivider()
-            SectionHeader(title: "系统")
+            SectionHeader(title: localization.text("general.system", table: "Shell"))
             SettingRow(caption: general.permissionCaption) {
                 permission(general.accessibilityName, granted: general.accessibilityGranted)
                 permission(general.screenCaptureName, granted: general.screenCaptureGranted)
-                Button("授权引导…", action: model.openPermissionGuide).contentButtonStyle()
+                Button(localization.text("general.guide", table: "Shell"), action: model.openPermissionGuide).contentButtonStyle()
             }
-            SettingRow(caption: "开机后常驻菜单栏；屏幕排列变化时才能自动恢复。") {
+            SettingRow(caption: localization.text("general.loginCaption", table: "Shell")) {
                 HStack(spacing: 8) {
-                    FieldLabel(text: "登录时启动")
-                    Toggle("登录时启动", isOn: Binding(get: { general.loginLaunchChecked },
+                    FieldLabel(text: localization.text("general.login", table: "Shell"))
+                    Toggle(localization.text("general.login", table: "Shell"), isOn: Binding(get: { general.loginLaunchChecked },
                                                    set: { _ in model.toggleLoginLaunch() }))
                         .toggleStyle(.checkbox)
                         .labelsHidden()
                 }
             }
             SectionDivider()
-            SectionHeader(title: "恢复")
-            SettingRow(caption: "把窗口放回最近一次恢复之前的位置。") {
+            SectionHeader(title: localization.text("general.restore", table: "Shell"))
+            SettingRow(caption: localization.text("general.undoCaption", table: "Shell")) {
                 HStack(spacing: 8) {
-                    FieldLabel(text: "撤销上次恢复")
-                    Button("撤销", action: model.undoLastRestore).contentButtonStyle().disabled(!general.canUndo)
+                    FieldLabel(text: localization.text("menu.undo", table: "Shell"))
+                    Button(localization.text("general.undo", table: "Shell"), action: model.undoLastRestore).contentButtonStyle().disabled(!general.canUndo)
                 }
             }
             SectionDivider()
-            SectionHeader(title: "数据")
+            SectionHeader(title: localization.text("general.data", table: "Shell"))
             SettingRow(caption: general.dataCaption) {
                 HStack(spacing: 8) {
-                    FieldLabel(text: "预设文件夹")
-                    Button("在访达中显示", action: model.openPresetsFolder).contentButtonStyle()
+                    FieldLabel(text: localization.text("general.presetsFolder", table: "Shell"))
+                    Button(localization.text("general.finder", table: "Shell"), action: model.openPresetsFolder).contentButtonStyle()
                 }
                 HStack(spacing: 8) {
-                    FieldLabel(text: "日志")
-                    Button("在访达中显示", action: model.openLogsFolder).contentButtonStyle()
+                    FieldLabel(text: localization.text("general.logs", table: "Shell"))
+                    Button(localization.text("general.finder", table: "Shell"), action: model.openLogsFolder).contentButtonStyle()
                 }
             }
         }
@@ -64,7 +65,7 @@ struct GeneralPage: View {
         HStack(spacing: 6) {
             FieldLabel(text: name)
             StatusDot(color: granted ? .green : .yellow)
-                .help(GeneralPageState.permissionDotHelp(granted: granted))
+                .help(GeneralPageState.permissionDotHelp(granted: granted, localization: localization))
         }
     }
 }
