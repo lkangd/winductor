@@ -1,10 +1,19 @@
 import CoreGraphics
 import XCTest
+import Localization
 @testable import Core
 
-// PresetListingTests — DebugCLI list-presets 的人读输出（全部拓扑与预设，标当前拓扑、自动、最近恢复）。
-// 接缝：PresetListing.render（真实临时目录 PresetStore 造数据，期望输出为手写字面量）。
+// PresetListing.render behavior using real temporary PresetStore records and independently written expected
+// output, covering current/Auto/Last Restored markers.
 final class PresetListingTests: XCTestCase {
+    func testDateFormatUsesRegionIndependentOfMessageLanguage() {
+        let date = Date(timeIntervalSince1970: 0)
+        let us = PresetDateFormat.defaultName.formatter(timeZone: utc, locale: Locale(identifier: "en_US"))
+        let de = PresetDateFormat.defaultName.formatter(timeZone: utc, locale: Locale(identifier: "de_DE"))
+        XCTAssertEqual(us.string(from: date).replacingOccurrences(of: "\u{202f}", with: " "), "Jan 1, 1970 at 12:00 AM")
+        XCTAssertEqual(de.string(from: date), "01.01.1970, 00:00")
+    }
+
     private var root: URL!
     private var store: PresetStore!
     private var clock: Date!
@@ -44,11 +53,11 @@ final class PresetListingTests: XCTestCase {
         Snapshot(capturedAt: Date(timeIntervalSince1970: 0), topology: [], spaces: [], windows: [])
     }
 
-    /// 两个拓扑：当前拓扑带别名、自动与最近恢复标记；另一拓扑无标记
+    /// Two topologies: current has alias, Auto and Last Restored markers; the other has no current marker.
     func testListsAllTopologiesMarkingCurrentAutoAndLastRestored() throws {
-        let work = try store.addPreset(name: "工作", snapshot: snap(), topology: dual())      // 13:47，自动
+        let work = try store.addPreset(name: "工作", snapshot: snap(), topology: dual())      // 13:47, Auto
         let demo = try store.addPreset(name: "演示", snapshot: snap(), topology: dual())      // 13:48
-        _ = try store.addPreset(name: "单屏", snapshot: snap(), topology: single())           // 13:49，自动
+        _ = try store.addPreset(name: "单屏", snapshot: snap(), topology: single())           // 13:49, Auto
         try store.recordRestored(presetID: demo.id, topologyKey: dual().identity.key)
         try store.setAlias("办公室", topologyKey: dual().identity.key)
         XCTAssertTrue(work.isAuto)
@@ -56,37 +65,37 @@ final class PresetListingTests: XCTestCase {
         let dualKey = dual().identity.key, singleKey = single().identity.key
         let blocks = [
             (dualKey, """
-            拓扑 \(dualKey)（办公室）  ← 当前
-              屏：内置 2000×1600 · DELL 2000×1600
-              · 工作  1970-01-12 13:47  [自动]  id=P1
-              · 演示  1970-01-12 13:48  [最近恢复]  id=P2
+            屏幕排列 \(dualKey)（办公室）  ← 当前
+              屏幕：内置 2,000×1,600 · DELL 2,000×1,600
+              · 工作  1970年1月12日 13:47  [自动]  id=P1
+              · 演示  1970年1月12日 13:48  [最近恢复]  id=P2
             """),
             (singleKey, """
-            拓扑 \(singleKey)
-              屏：内置 2000×1600
-              · 单屏  1970-01-12 13:49  [自动]  id=P3
+            屏幕排列 \(singleKey)
+              屏幕：内置 2,000×1,600
+              · 单屏  1970年1月12日 13:49  [自动]  id=P3
             """),
         ].sorted { $0.0 < $1.0 }.map(\.1)
 
-        XCTAssertEqual(PresetListing.render(store.topologies(), current: dual(), timeZone: utc),
+        XCTAssertEqual(PresetListing.render(store.topologies(), current: dual(), timeZone: utc, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))),
                        blocks.joined(separator: "\n\n"))
     }
 
-    /// 当前拓扑没存过 → 末尾补一行说明；空库同理；镜像中说明无当前拓扑
+    /// Explain an unsaved current topology, an empty store and mirrored displays explicitly.
     func testCurrentTopologyWithoutPresetsAndMirroredAreSpelledOut() throws {
-        XCTAssertEqual(PresetListing.render([], current: single(), timeZone: utc),
-                       "当前拓扑 \(single().identity.key)：无预设")
+        XCTAssertEqual(PresetListing.render([], current: single(), timeZone: utc, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))),
+                       "当前排列 \(single().identity.key)：无预设")
 
         _ = try store.addPreset(name: "工作", snapshot: snap(), topology: dual())
         let dualKey = dual().identity.key
         let dualBlock = """
-        拓扑 \(dualKey)
-          屏：内置 2000×1600 · DELL 2000×1600
-          · 工作  1970-01-12 13:47  [自动]  id=P1
+        屏幕排列 \(dualKey)
+          屏幕：内置 2,000×1,600 · DELL 2,000×1,600
+          · 工作  1970年1月12日 13:47  [自动]  id=P1
         """
-        XCTAssertEqual(PresetListing.render(store.topologies(), current: single(), timeZone: utc),
-                       dualBlock + "\n\n当前拓扑 \(single().identity.key)：无预设")
-        XCTAssertEqual(PresetListing.render(store.topologies(), current: dual(mirrored: true), timeZone: utc),
-                       dualBlock + "\n\n当前：镜像中，无拓扑")
+        XCTAssertEqual(PresetListing.render(store.topologies(), current: single(), timeZone: utc, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))),
+                       dualBlock + "\n\n当前排列 \(single().identity.key)：无预设")
+        XCTAssertEqual(PresetListing.render(store.topologies(), current: dual(mirrored: true), timeZone: utc, localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN"))),
+                       dualBlock + "\n\n当前：镜像中，无排列")
     }
 }

@@ -1,29 +1,31 @@
 import Foundation
+import Localization
 
-// PresetSummary.swift — 从预设快照推导的人读摘要（display-presets spec §6.2 恢复提示摘要、§5.3 Space 不足提示）。
-// 纯函数，恢复提示（display-presets 票 05）与预设详情（display-presets 票 08）共用同一推导与文案。
-// 口径：
-//   - 屏顺序 = 快照 topology 按 frame 自左而右（同 x 自上而下），与排列直觉一致
-//   - 屏名 = 拓扑展示数据（TopologyDisplayInfo.name）优先，缺失回退快照 localizedName；同名屏按顺序加「#n」区分
-//   - 应用数按 bundleID 去重；窗口数含最小化窗口；全屏 Space 的应用计 1 个应用、1 个窗口（快照 schema
-//     不把全屏应用放进 windows，§7.3）
+// Pure snapshot summaries shared by restore prompts and preset details (display-presets §6.2/§5.3). Order
+// displays by frame, left to right then top to bottom. Prefer metadata names, falling back to snapshot
+// localizedName; duplicate names receive #n suffixes. Apps are distinct bundle IDs; windows include
+// minimized windows. Each fullscreen app, stored on its Space rather than in windows, contributes one app
+// and one window (§7.3).
 
-/// 单屏摘要（恢复提示「各屏应用/窗口计数」）
+/// Per-display app and window summary for restore prompts.
 public struct PresetDisplaySummary: Equatable, Sendable {
     public let displayUUID: String
     public let displayName: String
     public let appCount: Int
     public let windowCount: Int
 
-    /// 「DELL：3 个应用 · 7 个窗口」/「DELL：无窗口」
-    public var text: String {
-        guard windowCount > 0 else { return "\(displayName)：无窗口" }
-        return "\(displayName)：\(appCount) 个应用 · \(windowCount) 个窗口"
+    /// Display name with counts, or an empty-window description.
+    public var text: String { text(localization: L10n.current) }
+    public func text(localization: Localization) -> String {
+        let counts = windowCount > 0
+            ? PresetText.count(appCount, kind: "app", localization: localization) + " · " + PresetText.count(windowCount, kind: "window", localization: localization)
+            : localization.text("summary.noWindows", table: "Presets")
+        return localization.format("summary.display", table: "Presets", displayName, counts)
     }
 }
 
 public enum PresetSummary {
-    /// 各屏应用/窗口计数（屏自左而右）
+    /// Per-display counts ordered from left to right.
     public static func displays(of snapshot: Snapshot, displays: [TopologyDisplayInfo]) -> [PresetDisplaySummary] {
         TopologyNaming.orderedDisplays(of: snapshot, displays: displays).map { uuid, name in
             let windows = snapshot.windows.filter { $0.displayUUID == uuid }
@@ -37,7 +39,7 @@ public enum PresetSummary {
     }
 }
 
-/// 整个预设的计数（ui-refactor 票 04 拓扑页预设块摘要「N 块屏幕 · N 个应用 · N 个窗口」）
+/// Totals for the entire preset, displayed in its summary row.
 public struct PresetTotals: Equatable, Sendable {
     public let displayCount: Int
     public let appCount: Int
@@ -47,13 +49,20 @@ public struct PresetTotals: Equatable, Sendable {
         self.displayCount = displayCount; self.appCount = appCount; self.windowCount = windowCount
     }
 
-    /// 「3 块屏幕 · 9 个应用 · 15 个窗口」
-    public var text: String { "\(displayCount) 块屏幕 · \(appCount) 个应用 · \(windowCount) 个窗口" }
+    /// Localized display, app and window totals.
+    public var text: String { text(localization: L10n.current) }
+
+    public func text(localization: Localization) -> String {
+        [PresetText.count(displayCount, kind: "display", localization: localization),
+         PresetText.count(appCount, kind: "app", localization: localization),
+         PresetText.count(windowCount, kind: "window", localization: localization)].joined(separator: " · ")
+    }
 }
 
 extension PresetSummary {
-    /// 整个预设的计数：屏 = 快照里的屏；应用按 bundleID 跨屏去重（含全屏应用）；窗口含最小化，全屏应用各计 1 个窗口
-    /// （与 displays(of:) 逐屏口径一致，只是应用跨屏去重）
+    /// Count snapshot displays, distinct apps across all displays (including fullscreen), and all
+    /// windows (including minimized and one per fullscreen app). Same semantics as displays(of:),
+    /// except app deduplication crosses displays.
     public static func totals(of snapshot: Snapshot) -> PresetTotals {
         let fullscreenApps = snapshot.spaces.filter { $0.kind == .fullscreen }.compactMap(\.fullscreenAppBundleID)
         return PresetTotals(displayCount: snapshot.topology.count,
@@ -62,23 +71,24 @@ extension PresetSummary {
     }
 }
 
-/// 单屏 Space 不足（spec §5.3：预设多出的用户桌面上的窗口并入同屏最后一个用户桌面，不补建）。
-/// 只数用户桌面，与恢复落位（Core.UserDesktopMapping 按用户桌面序号映射）同口径
+/// Missing user desktops on one display (spec §5.3). Extra windows merge into its final existing user
+/// desktop; no new desktops are created. Matches UserDesktopMapping ordinal semantics.
 public struct SpaceShortage: Equatable, Sendable {
     public let displayUUID: String
     public let displayName: String
-    /// 当前比预设少的用户桌面数（> 0）
+    /// Positive number of user desktops missing from the current display.
     public let missingCount: Int
 
-    /// §5.3 文案（恢复提示与预设详情同源）
-    public var text: String {
-        "屏幕「\(displayName)」当前 Space 比预设少 \(missingCount) 个，多出的窗口将合并"
+    /// Shared missing-desktop explanation for restore prompts and preset details.
+    public var text: String { text(localization: L10n.current) }
+    public func text(localization: Localization) -> String {
+        localization.format("summary.shortage.\(missingCount == 1 ? "one" : "other")", table: "Presets", displayName, localization.number(Double(missingCount)))
     }
 }
 
 extension PresetSummary {
-    /// 各屏 Space 不足提示（屏自左而右）。只比用户桌面数：全屏 Space 由恢复重新进入全屏时生成，不算缺。
-    /// currentSpaces = 实时受管 Space 清单；nil / 空 = 本轮读不到，不猜、不提示。
+    /// Compare user-desktop counts only, ordered by display. Fullscreen Spaces are recreated during
+    /// restore. A nil/empty live Space list is unavailable evidence, so show no guessed warning.
     public static func spaceShortages(of snapshot: Snapshot, displays: [TopologyDisplayInfo],
                                       currentSpaces: [SpaceEntry]?) -> [SpaceShortage] {
         guard let currentSpaces, !currentSpaces.isEmpty else { return [] }
@@ -91,13 +101,13 @@ extension PresetSummary {
     }
 }
 
-/// 拓扑与屏的人读命名（spec §3.2：别名优先，默认屏幕名组合）
+/// Human-readable topology/display names: alias first, otherwise combined display names (spec §3.2).
 public enum TopologyNaming {
-    /// 拓扑名：别名优先；否则屏幕名自左而右，同名合并为「名 ×n」（「内置 + DELL U2723QE ×2」）
-    public static func title(alias: String?, displays: [TopologyDisplayInfo]) -> String {
+    /// Prefer an alias; otherwise combine left-to-right display names, grouping duplicates as name ×n.
+    public static func title(alias: String?, displays: [TopologyDisplayInfo], localization: Localization = L10n.current) -> String {
         if let alias, !alias.isEmpty { return alias }
         let names = displays.sorted { ($0.frame.x, $0.frame.y) < ($1.frame.x, $1.frame.y) }.map(\.name)
-        guard !names.isEmpty else { return "当前屏幕组合" }
+        guard !names.isEmpty else { return localization.text("arrangement.default", table: "Presets") }
         var groups: [(name: String, count: Int)] = []
         for name in names {
             if let index = groups.firstIndex(where: { $0.name == name }) {
@@ -106,10 +116,10 @@ public enum TopologyNaming {
                 groups.append((name, 1))
             }
         }
-        return groups.map { $0.count > 1 ? "\($0.name) ×\($0.count)" : $0.name }.joined(separator: " + ")
+        return groups.map { $0.count > 1 ? "\($0.name) ×\(localization.number(Double($0.count)))" : $0.name }.joined(separator: " + ")
     }
 
-    /// 快照中的屏（自左而右）及其人读名（同名加「#n」）
+    /// Snapshot displays ordered left to right, with duplicate names suffixed #n.
     public static func orderedDisplays(of snapshot: Snapshot,
                                        displays: [TopologyDisplayInfo]) -> [(uuid: String, name: String)] {
         let ordered = snapshot.topology.sorted {
@@ -121,7 +131,8 @@ public enum TopologyNaming {
         return zip(ordered, disambiguated(names)).map { ($0.uuid, $1) }
     }
 
-    /// 同名屏按出现顺序加「#1」「#2」…；不重名的保持原样（拓扑页排列图与详情卡片同一口径）
+    /// Suffix repeated names #1, #2, etc. in encounter order; leave unique names unchanged,
+    /// consistently across diagrams and detail cards.
     public static func disambiguated(_ names: [String]) -> [String] {
         var seen: [String: Int] = [:]
         return names.map { name in
@@ -129,5 +140,26 @@ public enum TopologyNaming {
             seen[name, default: 0] += 1
             return "\(name) #\(seen[name]!)"
         }
+    }
+}
+
+/// Shared Preset presentation vocabulary; quantities follow the region, grammar follows the language.
+public enum PresetText {
+    public static func count(_ value: Int, kind: String, localization: Localization = L10n.current) -> String {
+        localization.format("count.\(kind).\(value == 1 ? "one" : "other")", table: "Presets",
+                            localization.number(Double(value)))
+    }
+}
+
+/// Equatable presentation context for value states without capturing a mutable process preference.
+public struct PresetLocalization: Equatable, Sendable {
+    private let language: String
+    private let region: Locale
+    public init(_ localization: Localization = L10n.current) {
+        language = localization.language.rawValue
+        region = localization.region
+    }
+    public var value: Localization {
+        Localization(language: Language(rawValue: language) ?? .english, region: region)
     }
 }

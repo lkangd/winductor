@@ -1,13 +1,12 @@
+import Localization
 import Core
 import SwiftUI
 
-// PresetDetailView.swift — 预设块展开详情（display-presets 票 08；ui-refactor 票 04 按 spec §5.4 改为等高卡片，数值取原型
-// Prototypes/UIRefactor MainWindow.swift PresetBlock.detail）。渲染 PresetManagerModel 的详情与拖动占位，
-// 持有临时拖动会话并安装原生拖放视图；预览推导和草稿提交由模型负责
-// （推导与行内短文案见 Core/PresetDetail：屏 → Space → 应用，随排列图点屏筛选）。
-//   每块屏一张卡片横排、等高；卡片头 = 屏图标（内置屏笔记本、其余显示器）+ 屏名；
-//   内部按 Space 分组（「桌面 N」/「全屏」小标题），每个应用一行：真实应用图标 16pt + 名称 +「×N」（N>1）+「N 个最小化」；
-//   无应用的用户桌面显示「空桌面」。Space 不足提示挂在预设块上（PresetRowState.spaceShortageTexts），不在此重复。
+// Expanded preset details (display-presets 08; ui-refactor §5.4), following Prototypes/UIRefactor's
+// equal-height display cards. Render model-derived details and drag placeholders; the model owns preview
+// computation and draft commits. Each display card contains a built-in/external icon, display name, Space
+// headings and app rows with real 16pt icons, names and counts. Empty user desktops show a placeholder.
+// Missing-Space warnings remain on the preset row.
 
 struct PresetDetailView: View {
     let detail: PresetDetail
@@ -32,7 +31,7 @@ struct PresetDetailView: View {
                 DisplayCard(display: display, model: model, presetID: presetID, dragSession: dragSession, motion: motion)
             }
         }
-        .fixedSize(horizontal: false, vertical: true)  // 卡片等高：取最高一张
+        .fixedSize(horizontal: false, vertical: true)  // Equalize card heights to the tallest card.
         .animation(motion, value: detail)
         .animation(motion, value: dragSession.target)
         .animation(motion, value: dragSession.item)
@@ -84,8 +83,9 @@ private struct DisplayCard: View {
         .coordinateSpace(name: coordinateSpace)
         .onPreferenceChange(PresetDropRegionsKey.self) { dropRegions = $0 }
         .overlay {
-            // HeaderBackdrop 的只读页面副本也会构造详情。allowsHitTesting(false) 无法取消
-            // AppKit 的拖放注册，因此禁用环境下根本不创建原生交互视图。
+            // HeaderBackdrop also constructs a read-only copy. allowsHitTesting(false) does not
+            // unregister AppKit drag targets, so omit native interaction views entirely when
+            // disabled.
             if isEnabled {
                 PresetDisplayDropTarget(session: dragSession, displayUUID: display.uuid, regions: dropRegions,
                                         model: model, presetID: presetID, animation: motion)
@@ -145,7 +145,9 @@ private struct SpaceGroup: View {
                         }
                     }
                     .overlay {
-                        // 返回源桌面显示占位时，仍保留原生拖动源直到会话结束。
+                        // Keep the native drag source alive until the session ends,
+                        // including while showing a placeholder on its original
+                        // desktop.
                         if isEnabled, !space.isFullscreen, !isPlaceholder(app) || isSource(app),
                            let key = model.state.selectedKey {
                             PresetAppDragSource(
@@ -156,8 +158,9 @@ private struct SpaceGroup: View {
                                 .accessibilityHidden(true)
                         }
                     }
-                    // 保留源 NSView 直到原生会话结束，但把它占用的布局高度动画收至零。
-                    // 周围行沿真实布局移动；目标占位使用最终布局的顺序和窗口数。
+                    // Keep the source NSView alive until native dragging ends, animating
+                    // its layout height to zero. Neighbors follow actual layout; the
+                    // target placeholder uses final ordering and counts.
                     .frame(height: isLifted(app) ? 0 : 22, alignment: .top)
                     .opacity(isLifted(app) ? 0 : 1)
                     .clipped()
@@ -165,7 +168,7 @@ private struct SpaceGroup: View {
                     .transition(.opacity)
             }
             if isEmpty {
-                Text("空桌面").font(.system(size: 12)).foregroundStyle(.tertiary).frame(height: 22)
+                Text(model.localization.text("empty.desktop", table: "Presets")).font(.system(size: 12)).foregroundStyle(.tertiary).frame(height: 22)
                     .transition(.opacity)
             }
         }
@@ -174,7 +177,7 @@ private struct SpaceGroup: View {
         .background(RoundedRectangle(cornerRadius: 6)
             .fill(Color.accentColor.opacity(isTargeted ? 0.06 : 0)))
         .contentShape(Rectangle())
-        .help(space.isFullscreen ? "全屏 Space 暂不支持拖放" : "拖动应用到同一屏幕的其他桌面")
+        .help(space.isFullscreen ? model.localization.text("drag.fullscreen", table: "Presets") : model.localization.text("drag.help", table: "Presets"))
     }
 }
 

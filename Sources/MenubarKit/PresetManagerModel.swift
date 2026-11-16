@@ -1,30 +1,27 @@
+import Localization
 import Combine
 import Core
 import Foundation
 
-// PresetManagerModel.swift — 主窗口拓扑页的操作与状态源（display-presets 票 07 起；ui-refactor spec §5.4）。
-// 视图（主窗口拓扑页 TopologyPage）只读 state、只调本类方法；规则全在存储（§4.1/§4.2：同拓扑唯一名、自动互斥、
-// 删自动不转移）与 PresetManagerState（排序/高亮/逐行可用性）。本类编排存储操作并管理每个预设的编辑草稿：
-//   改名 / 改别名 → 输入框（撞名/空名提示后重弹）→ PresetStore.renamePreset / setAlias；
-//   删除 → 确认框 → deletePreset；自动开关 → setAuto；
-//   恢复 → 注入的 restore（生产 = MenuRestoreCoordinator.restorePreset，与菜单同一管线）；
-//   用当前布局覆盖 → OverwritePresetFlow（与菜单「保存预设 ▸」同一流程）；
-//   拓扑页 `⋯` 菜单（ui-refactor 票 04）→ perform(_:presetID:) 分派到覆盖 / 改名 / 删除；
-//   保存当前布局… → 注入的 save（生产 = MenuRestoreCoordinator.saveCurrentLayout，与菜单同一流程）；
-//   应用拖放 → 内存草稿；悬停仅推导预览，保存才写盘，撤销或关闭窗口丢弃草稿。
-// 存储无变更通知：每次操作后、窗口激活时、拓扑变化时 reload 重读（拓扑实时刷新）。
-// 选择：未手动选拓扑时跟随当前拓扑；手动选过则保留（该拓扑消失时回落）。
+// Coordinate topology-page actions and per-preset editing drafts (display-presets 07; ui-refactor §5.4).
+// Storage enforces unique names and exclusive Auto status; PresetManagerState derives sorting, highlighting
+// and availability. Rename/alias and delete use dialog seams; restore/save share menu actions; overwrite
+// shares OverwritePresetFlow. Hover computes previews, dropping changes an in-memory draft, saving persists,
+// and discarding/closing clears drafts. Reload after operations, activation and topology changes because
+// storage has no notifications. Follow the current topology until the user selects another; fall back if
+// that selection disappears.
 
-/// 拓扑页的对话框接缝（生产：AlertPresetManagerDialogs；测试：脚本假件）
+/// Dialog seam: native alerts in production, scripted responses in tests.
 public protocol PresetManagerDialogs: AnyObject {
-    /// 改名输入框：预填 currentName；message = 上次输入的问题（首次 nil）。返回 nil = 取消
+    /// Prefill currentName; message describes the previous invalid input, initially nil. Nil response cancels.
     func promptRename(currentName: String, message: String?) -> String?
-    /// 别名输入框：预填 currentAlias（nil = 未设），placeholder = 默认屏名组合。返回 nil = 取消，空白 = 清除别名
+    /// Prefill currentAlias; nil means no alias. The placeholder is the default display-name title. Nil
+    /// cancels; blank clears the alias.
     func promptAlias(currentAlias: String?, placeholder: String) -> String?
-    /// 删除确认框。返回 true = 删除
+    /// True confirms deletion.
     func confirmDelete(presetName: String) -> Bool
     func confirmDeleteTopology(name: String, presetCount: Int) -> Bool
-    /// 操作失败提示
+    /// Present an operation failure.
     func showError(_ message: String)
 }
 
@@ -34,10 +31,10 @@ public extension PresetManagerDialogs {
 
 public final class PresetManagerModel: ObservableObject {
     @Published public private(set) var state: PresetManagerState = .empty
-    /// 选中拓扑的存储记录（含预设快照；当前拓扑尚无预设时为 nil）。display-presets 票 08 预设详情据此展开「屏幕 → Space → 应用」
+    /// Selected topology's stored records, including snapshots; nil for a current arrangement with no saved presets.
     public private(set) var selectedTopologyRecord: PresetTopology?
-    /// 各展开预设块的详情（display-presets 票 08：屏 → Space → 应用，随点屏筛选；键 = 预设 ID）。
-    /// 详情默认展开（ui-refactor 票 10），收起的块不推导
+    /// Details keyed by preset ID, filtered by selected display. Expanded by default; collapsed presets
+    /// are not derived.
     @Published public private(set) var expandedDetails: [String: PresetDetail] = [:]
     private struct DraftKey: Hashable {
         let topology: String
@@ -58,22 +55,23 @@ public final class PresetManagerModel: ObservableObject {
     private let dialogs: PresetManagerDialogs
     private let currentSpaces: () -> [SpaceEntry]?
     private let appName: (String) -> String?
+    public let localization: Localization
     private let timeZone: TimeZone
 
-    /// 用户手动选中的拓扑（nil = 跟随当前拓扑）
+    /// User-selected topology; nil follows the current topology.
     private var manualSelectedKey: String?
     private var selectedDisplayUUID: String?
-    /// 用户收起详情的预设（切换拓扑清空 = 重新全部展开）
+    /// Collapsed preset IDs; switching topology clears them and expands all details.
     private var collapsedPresetIDs: Set<String> = []
 
     /// - Parameters:
-    ///   - topologyProvider: 当前观测拓扑（生产 = ObservedTopology.current）
-    ///   - overwrite: 覆盖流程；其 availability() 同时作恢复/覆盖按钮的可用性门（与保存同口径）
-    ///   - restore: 手动恢复（生产 = MenuRestoreCoordinator.restorePreset(id:topologyKey:)）
-    ///   - save: 「保存当前布局…」（生产 = MenuRestoreCoordinator.saveCurrentLayout；保存完成经外部事件 reloadIfVisible 刷新）
-    ///   - currentSpaces: 实时受管 Space 清单（预设块的 Space 不足提示用；nil = 读不到，不提示）。
-    ///     仅选中当前拓扑且有预设时每次重读读一次
-    ///   - appName: bundleID → 应用名（生产 = ApplicationNames.localizedName；nil = 回退 bundleID）
+    /// - topologyProvider: Current observed topology.
+    /// - overwrite: Shared overwrite flow and restore/overwrite availability gate.
+    /// - restore: Manual restore action shared with menus.
+    /// - save: Shared save action; external events reload after completion.
+    /// - currentSpaces: Live managed Spaces, read once per reload only for a current topology with
+    /// presets; nil suppresses warnings.
+    /// - appName: External application-name lookup; nil preserves the bundle ID.
     public init(store: PresetStore,
                 topologyProvider: @escaping () -> ObservedTopology = ObservedTopology.current,
                 overwrite: OverwritePresetFlow,
@@ -82,7 +80,8 @@ public final class PresetManagerModel: ObservableObject {
                 dialogs: PresetManagerDialogs,
                 currentSpaces: @escaping () -> [SpaceEntry]? = { nil },
                 appName: @escaping (String) -> String? = { _ in nil },
-                timeZone: TimeZone = .current) {
+                timeZone: TimeZone = .current, localization: Localization = L10n.current) {
+        self.localization = localization
         self.store = store
         self.topologyProvider = topologyProvider
         self.overwriteFlow = overwrite
@@ -95,13 +94,14 @@ public final class PresetManagerModel: ObservableObject {
         reload()
     }
 
-    // MARK: 刷新与选择
+    // MARK: Refresh and selection
 
-    /// 重读存储与当前拓扑
+    /// Reload storage and the current topology.
     public func reload() {
         let topologies = store.topologies()
-        // 容错读取可能暂时返回空记录，不能据此丢弃草稿。
-        // 仅显式删除成功、保存、撤销或关闭窗口时清理，草稿寿命不超过一次窗口会话。
+        // Tolerant reads may temporarily return no records; never discard drafts for that reason.
+        // Only explicit successful delete/save/discard/close clears them. Drafts last at most one
+        // window session.
         let current = topologyProvider()
         let availability = overwriteFlow.availability()
         let make = { (spaces: [SpaceEntry]?) in
@@ -109,10 +109,11 @@ public final class PresetManagerModel: ObservableObject {
                                     selectedKey: self.manualSelectedKey,
                                     selectedDisplayUUID: self.selectedDisplayUUID,
                                     collapsedPresetIDs: self.collapsedPresetIDs,
-                                    currentSpaces: spaces, timeZone: self.timeZone)
+                                    currentSpaces: spaces, timeZone: self.timeZone, localization: self.localization)
         }
         var fresh = make(nil)
-        // 实时 Space 只在选中当前拓扑且有预设时读（SLS 读；非当前拓扑的 Space 不足无意义）
+        // Read live Spaces only for a selected current topology with presets; other topologies
+        // cannot have meaningful live shortages.
         if let selected = fresh.selected, selected.isCurrent, !selected.rows.isEmpty, let spaces = currentSpaces() {
             fresh = make(spaces)
         }
@@ -123,7 +124,7 @@ public final class PresetManagerModel: ObservableObject {
         state = fresh
     }
 
-    /// 侧栏选中拓扑（清除屏筛选与收起，详情重新全部展开）
+    /// Select a topology and clear display filtering/collapsed rows, expanding details again.
     public func selectTopology(_ key: String) {
         manualSelectedKey = key
         selectedDisplayUUID = nil
@@ -131,7 +132,7 @@ public final class PresetManagerModel: ObservableObject {
         reload()
     }
 
-    /// 回到跟随当前拓扑（主窗口经菜单「管理预设…」打开时；清除屏筛选与收起，ui-refactor 票 03）
+    /// Follow the current topology when Manage Presets opens the window; clear display filtering and collapsed rows.
     public func selectCurrentTopology() {
         manualSelectedKey = nil
         selectedDisplayUUID = nil
@@ -139,19 +140,19 @@ public final class PresetManagerModel: ObservableObject {
         reload()
     }
 
-    /// 排列图点选屏：再点同一块 = 取消筛选（display-presets 票 08 预设详情据 state.selectedDisplayUUID 只显示该屏）
+    /// Select a display; selecting it again clears filtering.
     public func selectDisplay(_ uuid: String?) {
         selectedDisplayUUID = uuid == selectedDisplayUUID ? nil : uuid
         reload()
     }
 
-    /// 收起/展开预设详情（display-presets 票 08；默认展开，ui-refactor 票 10）
+    /// Toggle preset details, initially expanded.
     public func toggleExpanded(presetID: String) {
         if collapsedPresetIDs.remove(presetID) == nil { collapsedPresetIDs.insert(presetID) }
         reload()
     }
 
-    /// 某预设块展开时的详情（收起或不存在为 nil）
+    /// Expanded details for a preset; nil if collapsed or missing.
     public func detail(presetID: String) -> PresetDetail? { expandedDetails[presetID] }
 
     public func hasChanges(presetID: String) -> Bool {
@@ -168,17 +169,17 @@ public final class PresetManagerModel: ObservableObject {
         return true
     }
 
-    /// 使用与提交相同的快照变换推导悬停布局，预览不会写入草稿或磁盘。
+    /// Preview using the same snapshot transformation as commit, without changing drafts or disk.
     func previewDetail(for drag: PresetAppDrag, toDisplay displayUUID: String, spaceIndex: Int,
                        presetID: String) -> PresetDetail? {
         guard let selected = state.selected,
               let (_, draft) = editedDraft(for: drag, toDisplay: displayUUID,
                                            spaceIndex: spaceIndex, presetID: presetID) else { return nil }
         return PresetDetail.make(snapshot: draft.snapshot, displays: selected.displays,
-                                 displayFilter: state.selectedDisplayUUID, appName: appName)
+                                 displayFilter: state.selectedDisplayUUID, appName: appName, localization: localization)
     }
 
-    /// 预览和提交共用身份校验、草稿基线和快照变换。
+    /// Preview and commit share identity validation, draft baseline and snapshot transformation.
     private func editedDraft(for drag: PresetAppDrag, toDisplay displayUUID: String, spaceIndex: Int,
                              presetID: String) -> (DraftKey, Draft)? {
         guard drag.sessionID == dragSessionID, drag.topologyKey == state.selectedKey,
@@ -198,7 +199,7 @@ public final class PresetManagerModel: ObservableObject {
         reload()
     }
 
-    /// 草稿只在本次窗口打开期间保留，关闭时同时放弃其他预设、其他拓扑的未保存修改。
+    /// Drafts last only for this window session. Closing also discards drafts for other presets and topologies.
     func discardAllChanges() {
         guard !drafts.isEmpty else { return }
         drafts.removeAll()
@@ -213,19 +214,19 @@ public final class PresetManagerModel: ObservableObject {
             try store.saveEditedSnapshot(id: presetID, topologyKey: topology,
                                          original: draft.original, snapshot: draft.snapshot)
             drafts.removeValue(forKey: key)
-        } catch { fail("保存变更失败", error) }
+        } catch { fail(localization.text("error.edit", table: "Presets"), error) }
         reload()
     }
 
-    // MARK: 预设块操作
+    // MARK: Preset actions
 
-    /// 「保存当前布局…」（仅当前拓扑且可用）
+    /// Save Current Layout, available only for the current topology.
     public func savePreset() {
         guard state.selected?.canSavePreset == true else { return }
         saveAction()
     }
 
-    /// 预设块 `⋯` 菜单项（ui-refactor 票 04）：分派到覆盖 / 改名 / 删除，可用性仍由各操作自行把关
+    /// Dispatch row menu actions; each operation independently checks availability.
     public func perform(_ action: PresetRowAction, presetID: String) {
         switch action {
         case .overwrite: overwrite(presetID: presetID)
@@ -248,17 +249,17 @@ public final class PresetManagerModel: ObservableObject {
         guard let (key, row) = selectedRow(presetID) else { return }
         var proposed = row.name
         var message: String?
-        // 撞名/空名：提示后带着刚输入的名称重弹，直到改成或取消（spec §4.1）
+        // Retry duplicate/empty names with the entered value until valid or cancelled (spec §4.1).
         while let name = dialogs.promptRename(currentName: proposed, message: message) {
             do {
                 try store.renamePreset(id: presetID, topologyKey: key, to: name)
                 break
             } catch PresetStoreError.duplicateName(let existing) {
-                message = "已有名为「\(existing)」的预设，请换一个名称"
+                message = localization.format("error.duplicate", table: "Presets", existing)
             } catch PresetStoreError.emptyName {
-                message = "名称不能为空"
+                message = localization.text("error.empty", table: "Presets")
             } catch {
-                fail("改名失败", error)
+                fail(localization.text("error.rename", table: "Presets"), error)
                 break
             }
             proposed = name
@@ -268,7 +269,7 @@ public final class PresetManagerModel: ObservableObject {
 
     public func delete(presetID: String) {
         guard let (key, row) = selectedRow(presetID), dialogs.confirmDelete(presetName: row.name) else { return }
-        perform("删除失败") {
+        perform(localization.text("error.delete", table: "Presets")) {
             try store.deletePreset(id: presetID, topologyKey: key)
             drafts.removeValue(forKey: DraftKey(topology: key, preset: presetID))
         }
@@ -277,37 +278,37 @@ public final class PresetManagerModel: ObservableObject {
     public func deleteTopology() {
         guard let record = selectedTopologyRecord, let selected = state.selected,
               dialogs.confirmDeleteTopology(name: selected.title, presetCount: record.presets.count) else { return }
-        perform("删除屏幕排列失败") {
+        perform(localization.text("error.deleteArrangement", table: "Presets")) {
             try store.deleteTopology(key: record.key)
             drafts = drafts.filter { $0.key.topology != record.key }
         }
     }
 
-    /// 自动开关（设为自动 = 同拓扑其他预设自动清除，存储保证互斥）
+    /// Set Auto exclusively within the topology; storage enforces this invariant.
     public func setAuto(_ isAuto: Bool, presetID: String) {
         guard let key = state.selectedKey else { return }
-        perform("设置自动失败") { try store.setAuto(isAuto, presetID: presetID, topologyKey: key) }
+        perform(localization.text("error.auto", table: "Presets")) { try store.setAuto(isAuto, presetID: presetID, topologyKey: key) }
     }
 
-    /// 改选中拓扑的别名（空白 = 清除，回到默认屏名组合）
+    /// Edit the selected topology alias; whitespace clears it and restores the default display-name title.
     public func editAlias() {
         guard let selected = state.selected, selected.canEditAlias else { return }
         let alias = store.topology(key: selected.key)?.alias
-        let placeholder = PresetManagerState.defaultTitle(for: selected.displays)
+        let placeholder = PresetManagerState.defaultTitle(for: selected.displays, localization: localization)
         guard let answer = dialogs.promptAlias(currentAlias: alias, placeholder: placeholder) else { return }
-        perform("修改名称失败") { try store.setAlias(answer, topologyKey: selected.key) }
+        perform(localization.text("error.alias", table: "Presets")) { try store.setAlias(answer, topologyKey: selected.key) }
     }
 
-    // MARK: 内部
+    // MARK: Internal helpers
 
-    /// 各展开预设块的详情推导（纯计算在 PresetDetail）
+    /// Derive each expanded preset's details through the pure PresetDetail boundary.
     private func details(for state: PresetManagerState) -> [String: PresetDetail] {
         guard let selected = state.selected, let presets = selectedTopologyRecord?.presets else { return [:] }
         var details: [String: PresetDetail] = [:]
         for preset in presets where state.isDetailExpanded(presetID: preset.id) {
             let snapshot = drafts[DraftKey(topology: selected.key, preset: preset.id)]?.snapshot ?? preset.snapshot
             details[preset.id] = PresetDetail.make(snapshot: snapshot, displays: selected.displays,
-                                                   displayFilter: state.selectedDisplayUUID, appName: appName)
+                                                   displayFilter: state.selectedDisplayUUID, appName: appName, localization: localization)
         }
         return details
     }
@@ -327,11 +328,11 @@ public final class PresetManagerModel: ObservableObject {
     private func fail(_ title: String, _ error: Error) {
         let reason: String
         switch error as? PresetStoreError {
-        case .presetNotFound?: reason = "预设不存在（可能已被删除）"
-        case .topologyNotFound?: reason = "该屏幕排列尚无记录"
-        case .snapshotChanged?: reason = "预设已被其他操作覆盖。草稿已保留，请撤销变更后重新编辑"
+        case .presetNotFound?: reason = localization.text("error.missing", table: "Presets")
+        case .topologyNotFound?: reason = localization.text("error.arrangement", table: "Presets")
+        case .snapshotChanged?: reason = localization.text("error.changed", table: "Presets")
         default: reason = String(describing: error)
         }
-        dialogs.showError("\(title)：\(reason)")
+        dialogs.showError(localization.format("error.reason", table: "Presets", title, reason))
     }
 }

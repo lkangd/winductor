@@ -1,17 +1,15 @@
 import Foundation
+import Localization
 
-// PresetStore.swift — 预设存储（spec §3.2/§4.1/§4.2/§4.4）。取代 SnapshotStore 的 live/history 布局，旧文件不读取。
-// 目录布局（每拓扑一个目录，目录名 = 拓扑键，见 TopologyIdentity）：
-//   <presets>/<拓扑键>/topology.json        拓扑元数据：规范化描述 + 展示数据 + 别名 + 自动预设 id + 最近恢复预设 id
-//   <presets>/<拓扑键>/preset-<id>.json     单个预设：id、名称、保存时间、快照（每预设一文件，损坏只殃及自身）
-//   <presets>/<拓扑键>/undo.json            回滚快照（每拓扑一份，恢复引擎读写）
-// 自动标记只存在 topology.json 的 autoPresetID 一处：「至多一个自动」由结构保证，设/取消自动只写一个文件。
-// 写入一律原子（SnapshotStore.atomicWrite）；解析失败 = 损坏 → 隔离改名（SnapshotStore.quarantine 口径）后跳过；
-// 版本拒用不隔离、原位保留跳过。读-改-写在写锁内：进程内 NSLock + 根目录 .write.lock 的 flock（跨进程）。
+// Preset storage replaces the legacy live/history layout (spec §3.2/§4.1/§4.2/§4.4); old files are not read.
+// Each <presets>/<topology-key>/ directory contains topology.json metadata, one preset-<id>.json per preset,
+// and an independent undo.json. A single autoPresetID in metadata enforces at most one Auto Preset. Writes
+// are atomic. Malformed files are quarantined; unsupported versions remain untouched. Read-modify-write
+// holds both an in-process NSLock and cross-process .write.lock flock.
 
 public let presetSchemaVersion = 1
 
-/// 预设（spec §4.1）
+/// A saved Preset (spec §4.1).
 public struct Preset: Equatable, Sendable {
     public let id: String
     public var name: String
@@ -20,47 +18,47 @@ public struct Preset: Equatable, Sendable {
     public var snapshot: Snapshot
 }
 
-/// 一个拓扑下的全部存储内容
+/// All stored records for one topology.
 public struct PresetTopology: Equatable, Sendable {
     public let key: String
-    /// 规范化描述（TopologyIdentity.canonicalDescription，人读用；元数据损坏时为空）
+    /// Canonical topology description; empty when metadata is corrupt.
     public var canonicalDescription: String
-    /// 展示数据（spec §3.2，随保存/覆盖预设刷新）
+    /// Display metadata refreshed on save or overwrite (spec §3.2).
     public var displays: [TopologyDisplayInfo]
-    /// 用户别名（nil = 默认显示屏幕名组合）
+    /// User alias; nil falls back to display names.
     public var alias: String?
-    /// 预设，按保存时间升序（同秒按名称）
+    /// Presets sorted by save time, then name for equal timestamps.
     public var presets: [Preset]
-    /// 最近一次恢复所用预设 id（spec §4.4；该预设已删/不可读时为 nil）
+    /// Last restored preset ID; nil when that preset is deleted or unreadable (spec §4.4).
     public var lastRestoredPresetID: String?
 
     public var autoPreset: Preset? { presets.first(where: \.isAuto) }
 }
 
 public enum PresetStoreError: Error, Equatable {
-    /// 拓扑或预设不存在
+    /// The requested preset does not exist under this topology.
     case presetNotFound(topologyKey: String, presetID: String)
-    /// 同拓扑内已有同名预设（spec §4.1：撞名提示改名）
+    /// A preset with this name already exists in the topology (spec §4.1).
     case duplicateName(String)
-    /// 名称去首尾空白后为空
+    /// The name is empty after trimming whitespace.
     case emptyName
-    /// 拓扑不存在（既无元数据也无预设）
+    /// Neither topology metadata nor presets exist.
     case topologyNotFound(String)
-    /// 镜像中禁止保存（spec §3.3）
+    /// Saving is disabled while displays are mirrored (spec §3.3).
     case mirrored
-    /// 编辑期间原快照被其他操作覆盖，不能静默覆盖它。
+    /// Another operation replaced the original snapshot during editing; never overwrite it silently.
     case snapshotChanged
 }
 
 public struct PresetStore: Sendable {
-    /// 预设根目录
+    /// Root preset directory.
     public let directory: URL
     private let files: SnapshotStore
     private let log: LogWriting?
     private let now: @Sendable () -> Date
     private let makeID: @Sendable () -> String
-    /// 进程内写串行（读-改-写多文件；菜单/主窗口与恢复管线线程可能并发写同一拓扑元数据）；
-    /// 跨进程（app 与 DebugCLI 同写一个目录）另由 writeLockURL 上的 flock 串行，见 acquireWriteLock
+    /// Serialize in-process read-modify-write across UI and restore threads. Cross-process writers also
+    /// acquire flock on writeLockURL; see acquireWriteLock.
     private static let processWriteLock = NSLock()
 
     public init(directory: URL, log: LogWriting? = nil,
@@ -73,14 +71,14 @@ public struct PresetStore: Sendable {
         self.makeID = makeID
     }
 
-    /// 默认目录：~/Library/Application Support/Winductor/presets/
+    /// Default directory: ~/Library/Application Support/Winductor/presets/.
     public static var defaultDirectory: URL {
         SnapshotStore.applicationSupportRoot().appendingPathComponent("presets", isDirectory: true)
     }
 
-    // MARK: 读取
+    // MARK: Reading
 
-    /// 列出全部拓扑（含无预设但有元数据者；只有回滚快照的目录不列）
+    /// List all topologies, including metadata-only records; exclude undo-only directories.
     public func topologies() -> [PresetTopology] {
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.isDirectoryKey]) else { return [] }
@@ -91,7 +89,7 @@ public struct PresetStore: Sendable {
             .compactMap(topology(key:))
     }
 
-    /// 读一个拓扑；目录不存在或既无元数据又无预设返回 nil
+    /// Read one topology; return nil when the directory or both metadata and presets are absent.
     public func topology(key: String) -> PresetTopology? {
         let meta = loadMeta(key: key)
         let records = loadPresetFiles(key: key)
@@ -110,10 +108,10 @@ public struct PresetStore: Sendable {
                 ? meta?.lastRestoredPresetID : nil)
     }
 
-    // MARK: 写入
+    // MARK: Writing
 
-    /// 新增预设到观测拓扑；拓扑下无任何预设时默认自动（spec §4.2）。同时刷新展示数据。
-    /// 名称去首尾空白；同拓扑撞名抛 duplicateName。
+    /// Add a preset to the observed topology and refresh display metadata. The first preset becomes
+    /// Auto (spec §4.2). Trim names and reject duplicates within the topology.
     @discardableResult
     public func addPreset(name: String, snapshot: Snapshot, topology: ObservedTopology) throws -> Preset {
         let held = try acquireWriteLock(); defer { held.release() }
@@ -133,8 +131,9 @@ public struct PresetStore: Sendable {
         return Preset(id: record.id, name: name, savedAt: record.savedAt, isAuto: isAuto, snapshot: snapshot)
     }
 
-    /// 用当前布局覆盖预设（spec §4.2）：保留名称与自动标记，更新快照与保存时间；展示数据随之刷新。
-    /// 只能覆盖观测拓扑下的预设（调用方保证「仅当前拓扑」）。
+    /// Overwrite a preset in the observed topology, preserving its name and Auto flag while refreshing
+    /// the snapshot, timestamp and display metadata (spec §4.2). The caller enforces the
+    /// current-topology requirement.
     @discardableResult
     public func overwritePreset(id: String, snapshot: Snapshot, topology: ObservedTopology) throws -> Preset {
         let held = try acquireWriteLock(); defer { held.release() }
@@ -154,7 +153,7 @@ public struct PresetStore: Sendable {
                       isAuto: meta.autoPresetID == id, snapshot: snapshot)
     }
 
-    /// 改名（spec §4.1）：同拓扑唯一；改成自己现有名字为空操作
+    /// Rename uniquely within a topology; the existing name is a no-op (spec §4.1).
     public func renamePreset(id: String, topologyKey key: String, to newName: String) throws {
         let held = try acquireWriteLock(); defer { held.release() }
         let records = loadPresetFiles(key: key)
@@ -166,7 +165,7 @@ public struct PresetStore: Sendable {
         log?.write("[preset] action=rename topology=\(key) preset=\(id) result=ok")
     }
 
-    /// 设/取消自动（spec §4.2）：设为自动 = 同拓扑其他预设自动清除；取消非自动预设为空操作
+    /// Set Auto exclusively within the topology. Clearing a non-Auto preset is a no-op (spec §4.2).
     public func setAuto(_ isAuto: Bool, presetID: String, topologyKey key: String) throws {
         let held = try acquireWriteLock(); defer { held.release() }
         var meta = try metaForExistingPreset(presetID, key: key)
@@ -179,14 +178,14 @@ public struct PresetStore: Sendable {
         log?.write("[preset] action=set-auto topology=\(key) preset=\(presetID) result=ok detail=auto=\(isAuto)")
     }
 
-    /// 删除预设（spec §4.2）：删的是自动预设则拓扑变为「无自动」，不转移；最近恢复记录同步清除。
-    /// 最后一个预设删除后，同时删除记录的拓扑。
+    /// Delete without transferring Auto status; clear the last-restored reference when applicable.
+    /// Deleting the final preset also removes the topology record (spec §4.2).
     public func deletePreset(id: String, topologyKey key: String) throws {
         let held = try acquireWriteLock(); defer { held.release() }
         var meta = try metaForExistingPreset(id, key: key)
         try FileManager.default.removeItem(at: presetURL(key, id: id))
         let remaining = try FileManager.default.contentsOfDirectory(atPath: topologyDirectory(key).path)
-        // 未知版本的预设也算记录，不能因为当前版本无法解码就连带删除。
+        // Unsupported preset versions still count as records; inability to decode must not delete them.
         if !remaining.contains(where: { $0.hasPrefix("preset-") && $0.hasSuffix(".json") }) {
             try removeTopologyRecords(key: key)
         } else if meta.autoPresetID == id || meta.lastRestoredPresetID == id {
@@ -197,7 +196,7 @@ public struct PresetStore: Sendable {
         log?.write("[preset] action=delete topology=\(key) preset=\(id) result=ok")
     }
 
-    /// 删除记录的拓扑及其预设；独立的恢复回滚快照仍可用于撤销上次恢复。
+    /// Delete topology metadata and presets, preserving the independent undo snapshot.
     public func deleteTopology(key: String) throws {
         let held = try acquireWriteLock(); defer { held.release() }
         guard topology(key: key) != nil else { throw PresetStoreError.topologyNotFound(key) }
@@ -205,7 +204,7 @@ public struct PresetStore: Sendable {
         log?.write("[preset] action=delete-topology topology=\(key) result=ok")
     }
 
-    /// 调用方持有写锁。只有回滚快照的目录不会被列为记录的拓扑。
+    /// The caller holds the write lock. Undo-only directories do not appear in topology listings.
     private func removeTopologyRecords(key: String) throws {
         let folder = topologyDirectory(key)
         let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
@@ -217,7 +216,7 @@ public struct PresetStore: Sendable {
         }
     }
 
-    /// 保存预设编辑草稿；不依赖当前接入的屏幕，也不改别名、名称和自动标记。
+    /// Save an editing draft independently of connected displays, preserving aliases, names and Auto status.
     public func saveEditedSnapshot(id: String, topologyKey key: String,
                                    original: Snapshot, snapshot: Snapshot) throws {
         let held = try acquireWriteLock(); defer { held.release() }
@@ -231,7 +230,7 @@ public struct PresetStore: Sendable {
         log?.write("[preset] action=edit topology=\(key) preset=\(id) result=ok")
     }
 
-    /// 改别名（spec §3.2）：去首尾空白，空 = 清除（回到默认屏名组合）
+    /// Trim the alias; an empty alias restores the default display-name title (spec §3.2).
     public func setAlias(_ alias: String?, topologyKey key: String) throws {
         let held = try acquireWriteLock(); defer { held.release() }
         guard topology(key: key) != nil else { throw PresetStoreError.topologyNotFound(key) }
@@ -242,7 +241,7 @@ public struct PresetStore: Sendable {
         log?.write("[preset] action=alias topology=\(key) result=ok")
     }
 
-    /// 记录最近一次恢复所用预设（spec §4.4，验证器默认基准）
+    /// Record the last restored preset, which is the verifier's default baseline (spec §4.4).
     public func recordRestored(presetID: String, topologyKey key: String) throws {
         let held = try acquireWriteLock(); defer { held.release() }
         var meta = try metaForExistingPreset(presetID, key: key)
@@ -251,15 +250,15 @@ public struct PresetStore: Sendable {
         log?.write("[preset] action=record-restored topology=\(key) preset=\(presetID) result=ok")
     }
 
-    // MARK: 写锁
+    // MARK: Write lock
 
-    /// 跨进程写锁文件（存储根目录下；文件不是目录，不会被当作拓扑列出）。
-    /// 所有写入方（app、DebugCLI）对它 flock(LOCK_EX) 后才做读-改-写
+    /// Cross-process lock file under the storage root; it cannot be listed as a topology directory.
+    /// Every app and CLI writer holds flock(LOCK_EX) during read-modify-write.
     public var writeLockURL: URL {
         directory.appendingPathComponent(".write.lock")
     }
 
-    /// 持有中的写锁（release 依次放 flock 与进程内锁）
+    /// Held write lock; release flock before the in-process lock.
     private struct WriteLockHold {
         let fd: Int32
 
@@ -270,7 +269,7 @@ public struct PresetStore: Sendable {
         }
     }
 
-    /// 取写锁：先进程内 NSLock（同进程多线程不必各开 fd 排队），再对锁文件 flock 阻塞等待（跨进程）
+    /// Acquire NSLock first to serialize local writers, then block on flock for cross-process writers.
     private func acquireWriteLock() throws -> WriteLockHold {
         Self.processWriteLock.lock()
         func fail(_ what: String, _ code: Int32) -> Error {
@@ -296,7 +295,7 @@ public struct PresetStore: Sendable {
         return WriteLockHold(fd: fd)
     }
 
-    /// 去首尾空白 + 同拓扑唯一（excluding = 改名时自身 id）
+    /// Trim and validate uniqueness; excluding identifies the preset being renamed.
     private func validatedName(_ raw: String, among records: [PresetFile], excluding id: String?) throws -> String {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw PresetStoreError.emptyName }
@@ -306,7 +305,7 @@ public struct PresetStore: Sendable {
         return name
     }
 
-    /// 预设须存在；返回其拓扑元数据（元数据缺失/损坏时以空元数据起步）
+    /// Require an existing preset; missing or corrupt metadata starts from empty metadata.
     private func metaForExistingPreset(_ presetID: String, key: String) throws -> TopologyMeta {
         guard loadPresetFiles(key: key).contains(where: { $0.id == presetID }) else {
             throw PresetStoreError.presetNotFound(topologyKey: key, presetID: presetID)
@@ -314,20 +313,20 @@ public struct PresetStore: Sendable {
         return loadMeta(key: key) ?? TopologyMeta(key: key)
     }
 
-    // MARK: 回滚快照
+    // MARK: Undo snapshot
 
-    /// 回滚快照路径（每拓扑一份，恢复引擎恢复前写、撤销读）
+    /// One undo snapshot per topology, written before restore and read by undo.
     public func undoURL(topologyKey key: String) -> URL {
         topologyDirectory(key).appendingPathComponent("undo.json")
     }
 
-    /// 损坏隔离（SnapshotStore.quarantine 口径：改名 "<原名>.corrupt-<时间戳>"）
+    /// Quarantine using SnapshotStore semantics: rename to <original>.corrupt-<timestamp>.
     @discardableResult
     public func quarantine(_ url: URL) -> URL? {
         files.quarantine(url)
     }
 
-    // MARK: 路径
+    // MARK: Paths
 
     private func topologyDirectory(_ key: String) -> URL {
         directory.appendingPathComponent(key, isDirectory: true)
@@ -341,7 +340,7 @@ public struct PresetStore: Sendable {
         topologyDirectory(key).appendingPathComponent("preset-\(id).json")
     }
 
-    // MARK: 文件编解码
+    // MARK: File encoding and decoding
 
     private func loadMeta(key: String) -> TopologyMeta? {
         decodeFile(metaURL(key), as: TopologyMeta.self)
@@ -365,7 +364,8 @@ public struct PresetStore: Sendable {
         try SnapshotStore.atomicWrite(try Self.encode(record), to: presetURL(key, id: record.id))
     }
 
-    /// 读 + 版本守卫：缺失 → nil；版本拒用（文件或内嵌快照）→ 原位保留 nil；解析失败 → 隔离 nil
+    /// Missing files return nil. Unsupported file/snapshot versions remain in place; corrupt files are
+    /// quarantined before returning nil.
     private func decodeFile<T: VersionedFile>(_ url: URL, as type: T.Type) -> T? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         let decoder = JSONDecoder()
@@ -374,20 +374,20 @@ public struct PresetStore: Sendable {
             let found = try decoder.decode(VersionPeek.self, from: data).version
             guard found == presetSchemaVersion else {
                 log?.write("[preset] action=load path=\(url.lastPathComponent) result=fail "
-                    + "detail=unsupported-version found=\(found) supported=\(presetSchemaVersion) 拒用不迁移")
+                    + "detail=unsupported-version found=\(found) supported=\(presetSchemaVersion) rejected-without-migration")
                 return nil
             }
             let value = try decoder.decode(T.self, from: data)
             if let snapshotVersion = value.embeddedSnapshotVersion, snapshotVersion != snapshotSchemaVersion {
                 log?.write("[preset] action=load path=\(url.lastPathComponent) result=fail "
-                    + "detail=unsupported-snapshot-version found=\(snapshotVersion) supported=\(snapshotSchemaVersion) 拒用不迁移")
+                    + "detail=unsupported-snapshot-version found=\(snapshotVersion) supported=\(snapshotSchemaVersion) rejected-without-migration")
                 return nil
             }
             return value
         } catch {
             let moved = files.quarantine(url)
             log?.write("[preset] action=quarantine path=\(url.lastPathComponent) result=ok "
-                + "detail=corrupt → \(moved?.lastPathComponent ?? "隔离失败")")
+                + "detail=corrupt → \(moved?.lastPathComponent ?? "quarantine-failed")")
             return nil
         }
     }
@@ -400,12 +400,12 @@ public struct PresetStore: Sendable {
     }
 }
 
-// MARK: - 落盘形态
+// MARK: Persisted records
 
 private struct VersionPeek: Decodable { let version: Int }
 
 private protocol VersionedFile: Codable {
-    /// 内嵌快照的 schema 版本（无内嵌快照为 nil）
+    /// Embedded snapshot schema version; nil when no snapshot is embedded.
     var embeddedSnapshotVersion: Int? { get }
 }
 
@@ -438,4 +438,18 @@ private struct PresetFile: VersionedFile {
     var snapshot: Snapshot
 
     var embeddedSnapshotVersion: Int? { snapshot.version }
+}
+
+public extension PresetStoreError {
+    /// User-facing explanation; String(describing:) retains stable diagnostic enum identifiers.
+    func message(localization: Localization = L10n.current) -> String {
+        switch self {
+        case .presetNotFound: return localization.text("error.missing", table: "Presets")
+        case .duplicateName(let name): return localization.format("error.duplicate", table: "Presets", name)
+        case .emptyName: return localization.text("error.empty", table: "Presets")
+        case .topologyNotFound: return localization.text("error.arrangement", table: "Presets")
+        case .mirrored: return localization.text("error.mirrored", table: "Presets")
+        case .snapshotChanged: return localization.text("error.changed", table: "Presets")
+        }
+    }
 }

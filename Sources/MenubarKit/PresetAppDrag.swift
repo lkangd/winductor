@@ -1,6 +1,7 @@
+import Localization
 import UniformTypeIdentifiers
 
-/// 自有拖放类型：不能把其他应用的文本或其他预设的应用行当作移动请求。
+/// Private drag payload: text from other apps and rows from other presets cannot become move requests.
 struct PresetAppDrag: Codable, Equatable {
     let sessionID: String
     let topologyKey: String

@@ -10,6 +10,7 @@ import Localization
 public final class MainWindowModel: ObservableObject {
     @Published public private(set) var languageSelection: LanguagePreference = .system
     @Published public private(set) var languageRestartRequired = false
+    private let localization: Localization
     private let languageSettings: LanguageSettings
     /// State source for preset-management pages.
     public let presets: PresetManagerModel
@@ -47,7 +48,9 @@ public final class MainWindowModel: ObservableObject {
                 refreshPresentations: @escaping () -> Void,
                 log: LogWriting? = nil,
                 version: String = AppVersion.current(),
+                localization: Localization = L10n.current,
                 languageSettings: LanguageSettings = LanguageSettings(store: .shared, startupPreference: L10n.startupPreference)) {
+        self.localization = localization
         self.languageSettings = languageSettings
         self.languageSelection = languageSettings.selection
         self.languageRestartRequired = languageSettings.restartRequired
@@ -63,7 +66,7 @@ public final class MainWindowModel: ObservableObject {
         self.logsFolder = logsFolder
         self.version = version
         self.general = GeneralPageState.make(status: permissionStatus, loginLaunchChecked: false, canUndo: false,
-                                             presetsFolder: presetsFolder, logsFolder: logsFolder)
+                                             presetsFolder: presetsFolder, logsFolder: logsFolder, localization: localization)
         // Preset reloads update the sidebar; @Published emits before assignment.
         presetsObservation = presets.$state.sink { [weak self] fresh in self?.recomputeSidebar(entries: fresh.entries) }
         refreshGeneral()
@@ -145,7 +148,7 @@ public final class MainWindowModel: ObservableObject {
     // MARK: Internal state
 
     private func recomputeSidebar(entries: [TopologyListEntry]) {
-        let fresh = MainWindowState.make(entries: entries, requested: requested, isReady: permissionStatus.isReady)
+        let fresh = MainWindowState.make(entries: entries, requested: requested, isReady: permissionStatus.isReady, localization: localization)
         if fresh != state { state = fresh }
     }
 
@@ -154,7 +157,7 @@ public final class MainWindowModel: ObservableObject {
         let fresh = GeneralPageState.make(status: permissionStatus,
                                           loginLaunchChecked: loginItem.isEnabled,
                                           canUndo: undo.isAvailable(),
-                                          presetsFolder: presetsFolder, logsFolder: logsFolder)
+                                          presetsFolder: presetsFolder, logsFolder: logsFolder, localization: localization)
         if fresh != general { general = fresh }
     }
 }

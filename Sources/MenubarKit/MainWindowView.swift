@@ -1,9 +1,10 @@
+import Localization
 import SwiftUI
 
-// MainWindowView.swift — 统一主窗口根视图（ui-refactor 票 03，spec §5.1/§5.2）。薄视图：只读 MainWindowModel.state、
-// 只调 model 方法（侧栏分组/选中/状态点推导在 MainWindowState）。
-// 布局（Swish 式）：通高 150pt 实底侧栏（红绿灯带、可滚分组、固定「退出」）| 内容区；内容区左边框通高，与 header 底框共用样式。
-// 内容区顶部固定玻璃 header（票 10，MainWindowHeader），页面内容从其下方起排、上滚时从其下穿过；按选中页切换：拓扑页（TopologyPage，票 04 替换）/ 通用页（GeneralPage）/ 关于页（AboutPage）。
+// Thin main-window root (ui-refactor §5.1/§5.2): render MainWindowModel state and invoke model actions. A
+// full-height 150pt sidebar contains traffic lights, scrollable groups and a fixed Quit button. The
+// content's left separator shares header styling. Pages scroll beneath a fixed glass MainWindowHeader and
+// switch between Topology, General and About.
 
 struct MainWindowView: View {
     @ObservedObject var model: MainWindowModel
@@ -16,7 +17,7 @@ struct MainWindowView: View {
                 .background(MainContentBackground())
                 .overlay(alignment: .leading) { MainWindowSeparator(axis: .vertical) }
         }
-        .ignoresSafeArea()  // 全尺寸内容：侧栏通到窗口顶，红绿灯浮在侧栏上
+        .ignoresSafeArea()  // Full-height sidebar with floating traffic lights.
         .frame(minWidth: MainWindowController.minimumSize.width, minHeight: MainWindowController.minimumSize.height)
     }
 
@@ -32,7 +33,8 @@ struct MainWindowView: View {
     }
 }
 
-/// 侧栏：红绿灯带（与 header 同高，红绿灯由 TrafficLightPositioner 垂直居中其中）→ 分组（可滚动）→ 底部「退出」
+/// Sidebar: header-height traffic-light area, scrollable groups, then Quit. TrafficLightPositioner centers
+/// window controls vertically.
 private struct MainSidebar: View {
     @ObservedObject var model: MainWindowModel
 

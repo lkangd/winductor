@@ -1,12 +1,12 @@
+import Localization
 import Core
 import Foundation
 import SnapshotEngine
 import XCTest
 @testable import MenubarKit
 
-// OverwritePresetFlowTests — 「用当前布局覆盖」（display-presets 票 07，spec §4.2/§4.3；主窗口与「恢复预设 ▸」共用）。
-// 接缝：OverwritePresetFlow 公共接口（run / runAsync）；拍快照经注入闭包（fake 快照 + 观测拓扑），
-// 确认框经 PresetOverwriteConfirming（fake 按脚本应答），存储用真实 PresetStore（临时目录）。
+// Public OverwritePresetFlow run/runAsync behavior (display-presets §4.2/§4.3), shared by main-window/menu
+// actions. Inject capture and scripted confirmation; use real temporary storage.
 final class OverwritePresetFlowTests: XCTestCase {
     private final class ScriptedConfirm: PresetOverwriteConfirming {
         var answers: [Bool]
@@ -42,7 +42,7 @@ final class OverwritePresetFlowTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
     }
 
-    /// 确认后：快照换成当前布局、保存时间更新，名称与自动标记保留（spec §4.2）
+    /// Confirmation replaces snapshot/time and preserves name/Auto (§4.2).
     func testConfirmedOverwriteReplacesSnapshotKeepingNameAndAuto() throws {
         let work = try store.addPreset(name: "工作", snapshot: snapshot(marker: "old"), topology: topology(["A", "B"]))
         clock = clock.addingTimeInterval(3600)
@@ -61,7 +61,7 @@ final class OverwritePresetFlowTests: XCTestCase {
         XCTAssertEqual(stored.savedAt, clock)
     }
 
-    /// 确认框取消：不拍快照、不写
+    /// Cancellation performs no capture or write.
     func testDeclinedConfirmationTouchesNothing() throws {
         let work = try store.addPreset(name: "工作", snapshot: snapshot(marker: "old"), topology: topology(["A"]))
         let counter = Counter()
@@ -75,7 +75,7 @@ final class OverwritePresetFlowTests: XCTestCase {
         XCTAssertEqual(store.topology(key: key(["A"]))?.presets.first?.snapshot, snapshot(marker: "old"))
     }
 
-    /// 禁用态（未就绪 / 镜像中 / 恢复进行中）：不弹确认、不拍快照
+    /// Not-ready, mirrored and restoring states perform no confirmation or capture.
     func testUnavailableSkipsConfirmationAndCapture() throws {
         let work = try store.addPreset(name: "工作", snapshot: snapshot(marker: "old"), topology: topology(["A"]))
         let counter = Counter()
@@ -90,7 +90,7 @@ final class OverwritePresetFlowTests: XCTestCase {
         XCTAssertEqual(counter.captures, 0)
     }
 
-    /// 拍快照时的拓扑 ≠ 预设所属拓扑（仅当前拓扑可覆盖）：不写，通知用户
+    /// A different capture topology refuses writes and notifies the user.
     func testCaptureUnderAnotherTopologyIsRefused() throws {
         let work = try store.addPreset(name: "工作", snapshot: snapshot(marker: "old"), topology: topology(["A", "B"]))
         let flow = makeFlow(confirm: ScriptedConfirm([true]), capture: {
@@ -99,23 +99,24 @@ final class OverwritePresetFlowTests: XCTestCase {
 
         XCTAssertEqual(flow.run(presetID: work.id, topologyKey: key(["A", "B"])), .topologyChanged)
         XCTAssertEqual(store.topology(key: key(["A", "B"]))?.presets.first?.snapshot, snapshot(marker: "old"))
-        XCTAssertNil(store.topology(key: key(["A"])), "不得写进另一拓扑")
+        XCTAssertNil(store.topology(key: key(["A"])), "Do not write under a different topology")
         XCTAssertEqual(notifier.deliveries.map(\.title), ["覆盖预设失败"])
         XCTAssertEqual(notifier.deliveries.map(\.body), ["屏幕排列已变化，只能覆盖当前屏幕排列下的预设"])
     }
 
-    /// 拍快照失败：通知用户、不写
+    /// Capture failure notifies and writes nothing.
     func testCaptureFailureNotifiesAndWritesNothing() throws {
         let work = try store.addPreset(name: "工作", snapshot: snapshot(marker: "old"), topology: topology(["A"]))
         let flow = makeFlow(confirm: ScriptedConfirm([true]),
                             capture: { throw SnapshotCaptureError.topologyChangedWhileComposing })
 
-        guard case .failed = flow.run(presetID: work.id, topologyKey: key(["A"])) else { return XCTFail("应为失败") }
+        guard case .failed = flow.run(presetID: work.id, topologyKey: key(["A"])) else { return XCTFail("Expected failure") }
         XCTAssertEqual(notifier.deliveries.map(\.body), ["拍快照失败：拍快照期间屏幕排列发生变化，请稍后重试"])
         XCTAssertEqual(store.topology(key: key(["A"]))?.presets.first?.snapshot, snapshot(marker: "old"))
     }
 
-    /// 异步路径：确认在调用线程，拍快照经后台执行器，写盘与回调经主线程执行器；进行中不受理第二次
+    /// Async confirmation runs on the caller, capture on background executor, write/completion on main
+    /// executor; reject a concurrent round.
     func testRunAsyncCapturesInBackgroundAndRejectsReentry() throws {
         let work = try store.addPreset(name: "工作", snapshot: snapshot(marker: "old"), topology: topology(["A"]))
         let background = ManualExecutor(), main = ManualExecutor()
@@ -129,7 +130,7 @@ final class OverwritePresetFlowTests: XCTestCase {
 
         XCTAssertTrue(flow.runAsync(presetID: work.id, topologyKey: key(["A"])) { outcomes.append($0) })
         XCTAssertEqual(confirm.asked, ["工作"])
-        XCTAssertEqual(counter.captures, 0, "拍快照不在调用线程执行")
+        XCTAssertEqual(counter.captures, 0, "Capture does not run on the calling thread")
         XCTAssertFalse(flow.runAsync(presetID: work.id, topologyKey: key(["A"])) { outcomes.append($0) })
 
         background.drain()
@@ -138,12 +139,12 @@ final class OverwritePresetFlowTests: XCTestCase {
         main.drain()
         XCTAssertEqual(outcomes, [.overwritten(name: "工作", topologyKey: key(["A"]))])
         XCTAssertEqual(store.topology(key: key(["A"]))?.presets.first?.snapshot, snapshot(marker: "new"))
-        XCTAssertEqual(confirm.asked.count, 1, "被拒的第二次不弹确认")
+        XCTAssertEqual(confirm.asked.count, 1, "Rejected concurrent request does not prompt")
     }
 
-    // MARK: 工具
+    // MARK: Helpers
 
-    /// 并排贴合的若干屏（每屏 1000×600）
+    /// Adjacent displays, each 1000×600.
     private func topology(_ uuids: [String]) -> ObservedTopology {
         ObservedTopology(screens: uuids.enumerated().map { index, uuid in
             TopologyScreen(uuid: uuid, name: "屏 \(uuid)", frame: CGRect(x: index * 1000, y: 0, width: 1000, height: 600),
@@ -153,7 +154,7 @@ final class OverwritePresetFlowTests: XCTestCase {
 
     private func key(_ uuids: [String]) -> String { topology(uuids).identity.key }
 
-    /// marker 写进 Space 的全屏应用字段，区分新旧快照
+    /// Put a marker in a fullscreen app field to distinguish old/new snapshots.
     private func snapshot(marker: String) -> Snapshot {
         Snapshot(capturedAt: Date(timeIntervalSince1970: 1_794_000_000), topology: [],
                  spaces: [SnapshotSpace(displayUUID: "A", index: 1, kind: .user, fullscreenAppBundleID: marker)],
@@ -170,7 +171,7 @@ final class OverwritePresetFlowTests: XCTestCase {
                             availability: availability,
                             confirm: confirm,
                             notifier: notifier,
-                            captureExecutor: { work in background.map { $0.enqueue(work) } ?? work() },
+                            localization: Localization(language: .simplifiedChinese, region: Locale(identifier: "zh_CN")), captureExecutor: { work in background.map { $0.enqueue(work) } ?? work() },
                             mainExecutor: { work in main.map { $0.enqueue(work) } ?? work() })
     }
 }

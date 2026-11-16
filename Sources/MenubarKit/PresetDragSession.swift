@@ -1,9 +1,10 @@
+import Localization
 import AppKit
 import Core
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 拖动预览与预设草稿分离：经过桌面只预览，松手才调用 moveApp。
+/// Drag previews are separate from preset drafts: hovering previews; dropping calls moveApp.
 final class PresetDragSession: ObservableObject {
     struct Target: Equatable {
         let displayUUID: String
@@ -49,8 +50,8 @@ final class PresetDragSession: ObservableObject {
     }
 }
 
-/// 原生 draggingSession 提供明确的结束回调，取消、拖出窗口或无效落点都能清除预览。
-/// 透明覆盖层只负责拖动；应用行的绘制和辅助功能仍由 SwiftUI 提供。
+/// Native draggingSession completion clears previews after cancellation, leaving the window or invalid
+/// drops. The transparent overlay handles dragging only; SwiftUI draws app rows and exposes accessibility.
 struct PresetAppDragSource: NSViewRepresentable {
     let item: PresetAppDrag
     let app: PresetDetailApp
@@ -127,7 +128,7 @@ struct PresetAppDragSource: NSViewRepresentable {
     }
 }
 
-/// SwiftUI 只上报桌面几何；原生接收面固定在整张屏幕卡片上，生命周期不随应用行迁移。
+/// SwiftUI reports desktop geometry; the native target spans the display card and survives app-row movement.
 struct PresetDropRegion: Equatable {
     let target: PresetDragSession.Target
     let frame: CGRect
@@ -156,7 +157,8 @@ struct PresetDisplayDropTarget: NSViewRepresentable {
         }
         view.onEnter = { target in
             guard session.target != target, let item = session.item else { return }
-            // 返回源桌面只预览当前布局，不走必须改变 Space 的快照变换。
+            // Returning to the source desktop previews the current layout; it does not invoke a
+            // transformation requiring a different Space.
             let preview = item.spaceIndex == target.spaceIndex
                 ? model.detail(presetID: presetID)
                 : model.previewDetail(for: item, toDisplay: target.displayUUID,
@@ -206,8 +208,9 @@ struct PresetDisplayDropTarget: NSViewRepresentable {
             session?.item == nil ? nil : super.hitTest(point)
         }
 
-        /// 水平方向覆盖整张卡片；桌面之间的间隙和卡片底部空白归最近的桌面。
-        /// 全屏区域也参与划分，避免把全屏或其他屏幕误当成普通桌面。
+        /// Span the card horizontally. Assign gaps and bottom padding to the nearest desktop,
+        /// including fullscreen regions so they cannot be mistaken for user desktops or another
+        /// display.
         private func nearestTarget(at point: NSPoint) -> PresetDragSession.Target? {
             guard bounds.contains(point) else { return nil }
             func distance(_ region: PresetDropRegion) -> CGFloat {
@@ -221,7 +224,7 @@ struct PresetDisplayDropTarget: NSViewRepresentable {
                   let data = sender.draggingPasteboard.data(forType: Self.pasteboardType),
                   let item = try? JSONDecoder().decode(PresetAppDrag.self, from: data) else { return nil }
             let location = sender.draggingLocation
-            // 鼠标静止时，列表让位动画不能把已命中的桌面从鼠标下面移走。
+            // When the pointer is stationary, layout animation must not move the selected desktop out from under it.
             let target = lastLocation == location ? lastTarget : nearestTarget(at: convert(location, from: nil))
             guard let target, validate?(item, target) == true else { return nil }
             return (item, target)
