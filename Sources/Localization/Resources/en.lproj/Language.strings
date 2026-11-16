@@ -1,0 +1,10 @@
+"title" = "Language";
+"system" = "Follow System";
+"en" = "English";
+"zh-Hans" = "Simplified Chinese";
+"zh-Hant" = "Traditional Chinese";
+"restartHint" = "Language changes take effect after restarting Winductor.";
+"restartRequired" = "Restart Winductor to apply the selected language.";
+"accessibilityHint" = "Choose the language used the next time Winductor starts.";
+"debugHelp" = "debug: subcommands";
+"verifyHelp" = "Verifier help";

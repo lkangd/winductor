@@ -1,10 +1,7 @@
 import SwiftUI
+import Localization
 
-// GeneralPage.swift — 主窗口「通用」页（ui-refactor 票 03，spec §5.5）。薄视图：只读 MainWindowModel.general、只调 model 动作
-// （撤销与菜单共用 LastRestoreUndo；登录项与目录动作归通用页；授权引导… 打开授权窗）。
-//   系统：辅助功能 ● / 录屏与系统录音 ●（名称按系统版本，macOS 27 起第一项称「设备控制和数据访问」；绿 = 已授权，黄 = 待授权，随 PermissionMonitor 实时）+「授权引导…」；登录时启动 ☐
-//   恢复：撤销上次恢复 [撤销]（不可撤销时置灰）
-//   数据：预设文件夹 / 日志 [在访达中显示] + 路径说明
+// General settings render model state and delegate all actions to MainWindowModel.
 
 struct GeneralPage: View {
     @ObservedObject var model: MainWindowModel
@@ -12,6 +9,19 @@ struct GeneralPage: View {
     var body: some View {
         let general = model.general
         PageScroll {
+            SectionHeader(title: L10n.tr("title", table: "Language"))
+            SettingRow(caption: L10n.tr(model.languageRestartRequired ? "restartRequired" : "restartHint", table: "Language")) {
+                Picker(L10n.tr("title", table: "Language"), selection: Binding(
+                    get: { model.languageSelection }, set: { model.selectLanguage($0) }
+                )) {
+                    ForEach(LanguagePreference.allCases, id: \.self) { preference in
+                        Text(L10n.tr(preference.rawValue, table: "Language")).tag(preference)
+                    }
+                }
+                .accessibilityLabel(L10n.tr("title", table: "Language"))
+                .accessibilityHint(L10n.tr("accessibilityHint", table: "Language"))
+            }
+            SectionDivider()
             SectionHeader(title: "系统")
             SettingRow(caption: general.permissionCaption) {
                 permission(general.accessibilityName, granted: general.accessibilityGranted)
