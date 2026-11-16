@@ -9,7 +9,7 @@ import SpaceAdapter
 L10n.initialize()
 
 // This read-only probe also verifies resources in a relocated application bundle.
-if CommandLine.arguments.contains("--localization-check") {
+if LocalizationProbe.isInvocation(Array(CommandLine.arguments.dropFirst())) {
     print("\(L10n.current.language.rawValue): \(L10n.tr("title", table: "Language"))")
     print(Localization.resources.bundleURL.path)
     exit(0)
@@ -161,15 +161,7 @@ func main() {
     let axOk = AXIsProcessTrusted()
     let screenOk = CGPreflightScreenCaptureAccess()
     guard axOk, screenOk else {
-        fputs("""
-        verify: \(text("missingPermissions"))
-          \(text("accessibility")): \(axOk ? "✓" : "✗")
-          \(text("screenRecording")): \(screenOk ? "✓" : "✗")
-        \(text("enablePermissions"))
-        \(text("accessibility")): x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility
-        \(text("screenRecording")): x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture
-
-        """, stderr)
+        fputs(VerifyPermissionGuidance.message(accessibilityGranted: axOk, screenCaptureGranted: screenOk), stderr)
         exit(3)
     }
 

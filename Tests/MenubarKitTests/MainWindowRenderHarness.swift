@@ -11,7 +11,7 @@ import Vision
 // WINDUCTOR_MAINWINDOW_RENDER_DIR; use the matched-SDK runner for acceptance.
 // Captures include General/About, arrangements, header blur/borders and draft actions.
 // Composited test-owned windows preserve materials, corners and traffic lights without
-// Screen Recording permission. cacheDisplay is the explicit non-vibrant fallback.
+// Screen Recording permission. Captures must settle at the actual backing size or fail.
 final class MainWindowRenderHarness: XCTestCase {
     private final class KeyWindow: NSWindow {
         override var canBecomeKey: Bool { true }
@@ -149,11 +149,52 @@ final class MainWindowRenderHarness: XCTestCase {
         defer { window.orderOut(nil); withExtendedLifetime(lights) {} }
         func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.4)) }
         settle()
+        let backdrop = NSHostingView(rootView: HeaderBackdrop { MainWindowView(model: fixture.model) })
+        let backdropWindow = KeyWindow(contentRect: window.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        backdropWindow.contentView = backdrop
+        backdropWindow.orderFront(nil)
+        settle()
+        XCTAssertTrue(descendants(backdrop).compactMap { $0 as? PresetAppDragSource.DragSourceView }.isEmpty,
+                      "Read-only backdrop must not create native drag sources")
+        XCTAssertTrue(descendants(backdrop).compactMap { $0 as? PresetDisplayDropTarget.DropTargetView }.isEmpty,
+                      "Read-only backdrop must not register native drop destinations")
+        backdropWindow.orderOut(nil)
         for targetIndex in [2, 1, 2, 1] {
-            let sources = descendants(host).compactMap { $0 as? PresetAppDragSource.DragSourceView }
-                .filter { $0.item?.bundleID == "com.apple.dt.Xcode" && $0.item?.presetID == fixture.workID }
-            XCTAssertEqual(sources.count, 1, "Read-only copies must not create drag sources")
-            let source = try XCTUnwrap(sources.first)
+            let expectedSpace = try XCTUnwrap(model.detail(presetID: fixture.workID)?.displays
+                .first { $0.uuid == "DELL-1" }?.spaces.first { $0.apps.contains { $0.bundleID == "com.apple.dt.Xcode" } }?.index)
+            let started = Date(), deadline = started.addingTimeInterval(2)
+            var interactive: [PresetAppDragSource.DragSourceView] = []
+            repeat {
+                let sources = descendants(host).compactMap { $0 as? PresetAppDragSource.DragSourceView }
+                    .filter { $0.item?.bundleID == "com.apple.dt.Xcode" && $0.item?.presetID == fixture.workID }
+                // An outgoing lifted row can remain in the tree while the incoming row is not
+                // yet hit-test-ready. Only actual mouse targets count; ambiguity fails immediately.
+                interactive = sources.filter { source in
+                    guard source.window === window, !source.visibleRect.isEmpty,
+                          !source.isHiddenOrHasHiddenAncestor else { return false }
+                    let point = source.convert(NSPoint(x: source.visibleRect.midX, y: source.visibleRect.midY), to: host.superview)
+                    return host.hitTest(point) === source
+                }
+                if interactive.count == 1, interactive[0].item?.spaceIndex == expectedSpace {
+                    if Date().timeIntervalSince(started) >= 0.05 {
+                        print("[native-source-ready] source=\(expectedSpace) elapsed=\(Date().timeIntervalSince(started))")
+                    }
+                    break
+                }
+                let geometry = sources.map { source in
+                    "space=\(source.item?.spaceIndex ?? -1) bounds=\(source.bounds) visible=\(source.visibleRect) hit=\(interactive.contains { $0 === source })"
+                }
+                print("[native-source-readiness] target=\(targetIndex) expectedSource=\(expectedSpace) elapsed=\(Date().timeIntervalSince(started)) candidates=\(geometry)")
+                if interactive.count > 1 {
+                    XCTFail("Multiple production rows accept the same drag: \(geometry)")
+                    throw NSError(domain: "NativeDragReadiness", code: 1)
+                }
+                window.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            } while Date() < deadline
+            XCTAssertEqual(interactive.count, 1, "A unique production row must become hit-test-ready within two seconds")
+            let source = try XCTUnwrap(interactive.first)
+            XCTAssertEqual(source.item?.spaceIndex, expectedSpace, "The interactive source must reflect the committed Desktop")
             let item = try XCTUnwrap(source.item)
             source.onBegin?()
             settle()
@@ -664,8 +705,15 @@ final class MainWindowRenderHarness: XCTestCase {
             for dark in [false, true] {
                 var captures: [(CGRect, CGFloat)] = []
                 let data = try png(MainWindowView(model: model), dark: dark, inactive: false, inspect: { host, window in
+                    // Content actions are bordered push buttons in the content pane. Sidebar
+                    // navigation, borderless disclosure controls and the language picker are
+                    // different public control roles; no fixed bezel insets identify these controls.
                     let buttons = self.descendants(host).compactMap { $0 as? NSButton }
-                        .filter { $0.isEnabled && $0.alignmentRectInsets.top == 5 && $0.alignmentRectInsets.bottom == 7 }
+                        .filter { button in
+                            let frame = button.convert(button.bounds, to: host)
+                            return button.isEnabled && button.isBordered && !(button is NSPopUpButton)
+                                && frame.minX >= MainWindowMetrics.sidebarWidth && !button.visibleRect.isEmpty
+                        }
                         .sorted {
                             let a = $0.convert($0.bounds, to: nil), b = $1.convert($1.bounds, to: nil)
                             return abs(a.midY - b.midY) > 1 ? a.midY > b.midY : a.minX < b.minX
@@ -679,7 +727,8 @@ final class MainWindowRenderHarness: XCTestCase {
                     }
                 })
                 try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent("ui-button-centers-\(page)-\(dark ? "dark" : "light").png"))
-                XCTAssertEqual(captures.count, labels.count, "All production content buttons must be inspected")
+                XCTAssertEqual(captures.count, labels.count, "All production content buttons must be inspected: \(captures.map { $0.0 })")
+                guard captures.count == labels.count else { continue }
                 for (capture, label) in zip(captures, labels) {
                     let (face, scale) = capture
                     let rep = try XCTUnwrap(NSBitmapImageRep(data: data))
@@ -688,39 +737,42 @@ final class MainWindowRenderHarness: XCTestCase {
                     let image = try XCTUnwrap(rep.cgImage?.cropping(to: crop))
                     try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])).write(to:
                         URL(fileURLWithPath: dir).appendingPathComponent("button-\(label.0)-\(dark ? "dark" : "light").png"))
-                    var ink: [Int] = []
+                    var ink: [(x: Int, y: Int)] = []
                     for y in Int((face.minY + 2) * scale)..<Int((face.maxY - 2) * scale) {
                         for x in Int((face.minX + 3) * scale)..<Int((face.maxX - 3) * scale) {
                             let color = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
                             let value = (color.redComponent + color.greenComponent + color.blueComponent) / 3
-                            if dark ? value > 0.55 : value < 0.55 { ink.append(y) }
+                            if dark ? value > 0.55 : value < 0.55 { ink.append((x, y)) }
                         }
                     }
-                    let top = try XCTUnwrap(ink.min()), bottom = try XCTUnwrap(ink.max())
-                    // Normalize native raster glyph extents to the original CJK centering reference.
-                    // Native cell baseline placement cancels out; neither reference uses the SwiftUI style.
+                    // The public system font's capital box supplies the optical center. Its CJK
+                    // fallback runs share the same ascent/descent but have different ink extents.
+                    // Compare native raster offsets from H, whose ink spans that capital box;
+                    // neither independent reference uses ContentButtonStyle or its label offset.
                     func referenceOffset(_ title: String, suffix: String) throws -> CGFloat {
                         let reference = NSButton(title: title, target: nil, action: nil)
                         reference.font = NSFont.systemFont(ofSize: 13)
                         reference.bezelStyle = .rounded
                         reference.controlSize = .regular
-                        reference.frame.size = NSSize(width: face.width + 14, height: face.height + 12)
+                        reference.frame.size = reference.frame(forAlignmentRect: CGRect(origin: .zero, size: face.size)).size
                         reference.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-                        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil,
-                            pixelsWide: Int(ceil(reference.frame.width * scale)), pixelsHigh: Int(ceil(reference.frame.height * scale)),
-                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
-                        bitmap.size = reference.frame.size
-                        NSGraphicsContext.saveGraphicsState()
-                        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-                        reference.appearance?.performAsCurrentDrawingAppearance {
-                            reference.cell?.draw(withFrame: reference.bounds, in: reference)
-                        }
-                        NSGraphicsContext.restoreGraphicsState()
+                        let screen = try RenderEnvironment.screen()
+                        let nativeWindow = KeyWindow(contentRect: NSRect(x: screen.frame.midX, y: screen.frame.maxY - 1,
+                            width: reference.frame.width, height: reference.frame.height),
+                            styleMask: [.borderless], backing: .buffered, defer: false, screen: screen)
+                        nativeWindow.animationBehavior = .none
+                        nativeWindow.appearance = reference.appearance
+                        nativeWindow.contentView = reference
+                        nativeWindow.makeKeyAndOrderFront(nil)
+                        defer { nativeWindow.orderOut(nil) }
+                        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+                        XCTAssertEqual(nativeWindow.backingScaleFactor, scale, "Native reference must use the production backing scale")
+                        let bitmap = NSBitmapImageRep(cgImage: try Self.settledComposited(nativeWindow))
                         try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to:
                             URL(fileURLWithPath: dir).appendingPathComponent("reference-\(label.0)-\(suffix)-\(dark ? "dark" : "light").png"))
-                        let alignment = reference.alignmentRect(forFrame: reference.bounds)
-                        let top = reference.isFlipped ? alignment.minY : reference.bounds.height - alignment.maxY
+                        let alignment = reference.convert(reference.alignmentRect(forFrame: reference.frame), from: reference.superview)
+                        let nativeFace = reference.convert(alignment, to: nil)
+                        let top = nativeWindow.frame.height - nativeFace.maxY
                         var rows: [Int] = []
                         for y in Int((top + 2) * scale)..<Int((top + alignment.height - 2) * scale) {
                             for x in Int((alignment.minX + 3) * scale)..<Int((alignment.maxX - 3) * scale) {
@@ -732,11 +784,62 @@ final class MainWindowRenderHarness: XCTestCase {
                         let first = try XCTUnwrap(rows.min()), last = try XCTUnwrap(rows.max())
                         return CGFloat(first + last + 1) / (2 * scale) - (top + alignment.height / 2)
                     }
-                    let expected = label.2 ? 0 : try referenceOffset(label.1, suffix: "label") - referenceOffset("中", suffix: "cjk")
-                    let delta = (CGFloat(top + bottom + 1) / (2 * scale)) - face.midY
-                    print("[button-centering] \(label.0) dark=\(dark) inkMinusAlignmentCenter=\(delta)pt expectedFromNativeReference=\(expected)pt alignment=\(face) ink=\(top)...\(bottom)")
-                    XCTAssertEqual(delta, expected, accuracy: 0.5 / scale,
-                                   "\(label.0): typographic center must agree within half a physical pixel")
+                    func symbolReferenceOffset() throws -> CGFloat {
+                        let screen = try RenderEnvironment.screen()
+                        let symbol = try XCTUnwrap(NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)?
+                            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)))
+                        let view = NSImageView(frame: NSRect(origin: .zero, size: face.size))
+                        view.image = symbol
+                        view.imageScaling = .scaleNone
+                        view.imageAlignment = .alignCenter
+                        view.contentTintColor = .labelColor
+                        let nativeWindow = KeyWindow(contentRect: NSRect(x: screen.frame.midX, y: screen.frame.maxY - 1,
+                            width: face.width, height: face.height), styleMask: [.borderless], backing: .buffered, defer: false, screen: screen)
+                        nativeWindow.animationBehavior = .none
+                        nativeWindow.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                        nativeWindow.backgroundColor = dark ? .black : .white
+                        nativeWindow.contentView = view
+                        nativeWindow.orderFront(nil)
+                        defer { nativeWindow.orderOut(nil) }
+                        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+                        XCTAssertEqual(nativeWindow.backingScaleFactor, scale)
+                        let bitmap = NSBitmapImageRep(cgImage: try Self.settledComposited(nativeWindow))
+                        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to:
+                            URL(fileURLWithPath: dir).appendingPathComponent("reference-\(label.0)-symbol-\(dark ? "dark" : "light").png"))
+                        var rows: [Int] = []
+                        for y in 0..<bitmap.pixelsHigh {
+                            for x in 0..<bitmap.pixelsWide {
+                                let color = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
+                                let value = (color.redComponent + color.greenComponent + color.blueComponent) / 3
+                                if dark ? value > 0.55 : value < 0.55 { rows.append(y) }
+                            }
+                        }
+                        return CGFloat(try XCTUnwrap(rows.min()) + XCTUnwrap(rows.max()) + 1) / (2 * scale) - face.height / 2
+                    }
+                    let textReference = label.2 ? 0 : try referenceOffset(label.1, suffix: "label")
+                    let anchor = "H"
+                    let anchorReference = label.2 ? 0 : try referenceOffset(anchor, suffix: "anchor")
+                    let expected = label.2 ? try symbolReferenceOffset() : textReference - anchorReference
+                    var components = [(label.0, ink, expected)]
+                    if page == .about {
+                        // The trailing chevron is the final contiguous ink-column component.
+                        // Its separating whitespace is discovered from this localized raster.
+                        let columns = Set(ink.map(\.x))
+                        var arrowLeft = try XCTUnwrap(columns.max())
+                        while columns.contains(arrowLeft - 1) { arrowLeft -= 1 }
+                        let textInk = ink.filter { $0.x < arrowLeft }
+                        let arrowInk = ink.filter { $0.x >= arrowLeft }
+                        XCTAssertFalse(textInk.isEmpty)
+                        XCTAssertFalse(arrowInk.isEmpty)
+                        components = [("release-notes-label", textInk, expected), ("release-notes-arrow", arrowInk, 0)]
+                    }
+                    for (name, pixels, reference) in components {
+                        let top = try XCTUnwrap(pixels.map(\.y).min()), bottom = try XCTUnwrap(pixels.map(\.y).max())
+                        let delta = CGFloat(top + bottom + 1) / (2 * scale) - face.midY
+                        print("[button-centering] \(name) dark=\(dark) inkMinusAlignmentCenter=\(delta)pt expectedFromNativeReference=\(reference)pt alignment=\(face) ink=\(top)...\(bottom)")
+                        XCTAssertEqual(delta, reference, accuracy: 0.5 / scale,
+                                       "\(name): typographic center must agree within half a physical pixel")
+                    }
                 }
                 let disabled = try png(MainWindowView(model: model).disabled(true), dark: dark, inactive: false)
                 try disabled.write(to: URL(fileURLWithPath: dir).appendingPathComponent("ui-button-centers-\(page)-\(dark ? "dark" : "light")-disabled.png"))
@@ -1036,7 +1139,9 @@ final class MainWindowRenderHarness: XCTestCase {
         window.appearance = appearance
         window.animationBehavior = .none
         let trafficLights = MainWindowController.install(host, in: window)
-        if wants1x, let screen {
+        if inspect != nil, let screen {
+            window.setFrameOrigin(NSPoint(x: screen.frame.midX - size.width / 2, y: screen.frame.midY - size.height / 2))
+        } else if wants1x, let screen {
             // Keep one point on the requested display; fully offscreen windows fall back to Retina backing.
             window.setFrameOrigin(NSPoint(x: screen.frame.midX - size.width / 2, y: screen.frame.maxY - 1))
         } else if wants2x, let screen {
@@ -1046,6 +1151,7 @@ final class MainWindowRenderHarness: XCTestCase {
         }
         NSApplication.shared.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); withExtendedLifetime(trafficLights) {} }
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         print("[render-environment] backingScale=\(window.backingScaleFactor) requestedScale=\(scaleSetting ?? "0") dark=\(dark) width=\(size.width) height=\(size.height)")
         if wants1x { XCTAssertEqual(window.backingScaleFactor, 1) }
@@ -1057,25 +1163,40 @@ final class MainWindowRenderHarness: XCTestCase {
             RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         }
         try inspect?(host, window)
-        defer { window.orderOut(nil) }
-        withExtendedLifetime(trafficLights) {}
-        if let image = Self.composited(window) {
-            print("[render-pixels] frame=\(window.frame.size) pixels=\(image.width)x\(image.height) backing=\(window.backingScaleFactor)")
-            XCTAssertEqual(CGFloat(image.width), window.frame.width * window.backingScaleFactor, accuracy: 1)
-            XCTAssertEqual(CGFloat(image.height), window.frame.height * window.backingScaleFactor, accuracy: 1)
-            return try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
-        }
-        let frameView = try XCTUnwrap(host.superview)  // Fallback: whole window frame view, without background blur.
-        frameView.layoutSubtreeIfNeeded()
+        let image = try Self.settledComposited(window)
+        print("[render-pixels] frame=\(window.frame.size) pixels=\(image.width)x\(image.height) backing=\(window.backingScaleFactor)")
+        XCTAssertEqual(CGFloat(image.width), window.frame.width * window.backingScaleFactor, accuracy: 1)
+        XCTAssertEqual(CGFloat(image.height), window.frame.height * window.backingScaleFactor, accuracy: 1)
+        return try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+    }
 
-        let scale: CGFloat = ProcessInfo.processInfo.environment["WINDUCTOR_MAINWINDOW_RENDER_SCALE"] == "1" ? 1 : 2
-        let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale),
-                                                 pixelsHigh: Int(size.height * scale), bitsPerSample: 8,
-                                                 samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                                 colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
-        rep.size = size
-        frameView.cacheDisplay(in: frameView.bounds, to: rep)
-        return try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+    /// A WindowServer transform may outlive opening animation. Require two exact-size captures
+    /// at unchanged geometry; a bounded failure preserves the invalid dimensions as evidence.
+    private static func settledComposited(_ window: NSWindow) throws -> CGImage {
+        let deadline = Date().addingTimeInterval(2)
+        var previousFrame: NSRect?
+        var previousScale: CGFloat?
+        var ready = false
+        var lastSize = "unavailable"
+        repeat {
+            window.layoutIfNeeded()
+            let frame = window.frame, scale = window.backingScaleFactor
+            if let image = composited(window) {
+                lastSize = "\(image.width)x\(image.height)"
+                let exact = image.width == Int((frame.width * scale).rounded())
+                    && image.height == Int((frame.height * scale).rounded())
+                if exact, ready, previousFrame == frame, previousScale == scale { return image }
+                if !exact {
+                    print("[render-settle] rejectedPixels=\(lastSize) frame=\(frame.size) backing=\(scale)")
+                }
+                ready = exact
+            } else { ready = false }
+            previousFrame = frame
+            previousScale = scale
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        } while Date() < deadline
+        XCTFail("Window capture did not settle: frame=\(window.frame) backing=\(window.backingScaleFactor) pixels=\(lastSize)")
+        throw NSError(domain: "RenderCapture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unsettled window capture"])
     }
 
     /// Window-server image without shadows. dlsym retains the own-process capture path

@@ -5,6 +5,24 @@ import XCTest
 @testable import VerifyCLI
 
 final class VerifyReportTests: XCTestCase {
+    func testHumanQuantitiesFollowRegionWithoutChangingTechnicalFields() {
+        let snapshot = Snapshot(capturedAt: Date(timeIntervalSince1970: 0), topology: [], spaces: [], windows: [])
+        let live = (0..<1234).map { LiveWindow(cgWindowID: UInt32(1000 + $0), bundleID: "external.app", title: "User 1234",
+                                             x: 0, y: 0, w: 0.5, h: 0.5, minimized: false) }
+        for language in Language.allCases {
+            for (region, count, omitted) in [("en_US", "1,234", "1,229"), ("de_DE", "1.234", "1.229")] {
+                let localization = Localization(language: language, region: Locale(identifier: region))
+                let lines = VerifyReport(localization: localization).lines(snapshot: snapshot, baselineLabel: "fixture",
+                    topologyKey: "stable-key", displayCount: 1, cgWindowCount: 1234, axWindowCount: 1234,
+                    slsAvailable: true, results: [], liveWindows: live, displayUUIDByWindowID: [:], spaceEntryByWindowID: [:])
+                XCTAssertTrue(lines.contains { $0.hasPrefix(localization.text("outsideSnapshot", table: "VerifyCLI")) && $0.hasSuffix(count) }, lines.joined(separator: "\n"))
+                XCTAssertTrue(lines.contains { $0.hasPrefix("  … ") && $0.contains(omitted) })
+                XCTAssertTrue(lines.contains { $0.contains("wid=1000 app=external.app") && $0.contains("User 1234") })
+                XCTAssertTrue(lines.last!.contains("PASS 0 + FAIL 0 + SKIP 0"))
+            }
+        }
+    }
+
     func testReportPreservesVerdictsOrderAndExternalTextAcrossLanguages() {
         let windows = (0..<3).map { index in
             SnapshotWindow(bundleID: "external.app.\(index)", title: "使用者 title \(index)", siblingIndex: 0,

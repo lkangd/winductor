@@ -253,7 +253,8 @@ private struct MoreMenuButton: View {
 
     var body: some View {
         Button(action: popUp) {
-            Image(systemName: "ellipsis").frame(width: 16, height: 16)
+            // The symbol's optical frame needs half a point less descent than the shared text baseline.
+            Image(systemName: "ellipsis").frame(width: 16, height: 16).offset(y: -0.5)
         }
         .contentButtonStyle()
         .help(localization.text("more", table: "Presets"))
