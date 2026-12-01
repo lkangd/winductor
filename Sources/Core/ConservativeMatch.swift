@@ -3,6 +3,7 @@ import Foundation
 // ConservativeMatch.swift — Conservative Match core (spec §7.1). Owned by ticket 11.
 // Shared by the verify CLI and app restore pipeline (08 #1; do not create a second implementation).
 // Matching rules:
+//   Reserve surviving windows by process-scoped identity before using titles or coordinates.
 //   Level 1: match key = bundleID + window title + Sibling Order; same-app, same-title windows are ranked
 //         by y, then x (snapshot order is persisted; live order is computed here).
 //   Level 2 (Geometry Fallback): after title mismatch, consider only the same app and targets not claimed by another snapshot entry;
@@ -12,6 +13,7 @@ import Foundation
 /// Minimal live-window matching description (shared by restore live collection and verify enumeration).
 /// x/y/w/h are proportions normalized to the owning display; cgWindowID is session-only assistance, not part of the match key (spec §7.1).
 public struct LiveWindow: Equatable, Sendable {
+    public let sessionIdentity: WindowSessionIdentity?
     public let cgWindowID: UInt32
     public let bundleID: String
     public let title: String
@@ -19,7 +21,9 @@ public struct LiveWindow: Equatable, Sendable {
     public let minimized: Bool
 
     public init(cgWindowID: UInt32, bundleID: String, title: String,
-                x: Double, y: Double, w: Double, h: Double, minimized: Bool) {
+                x: Double, y: Double, w: Double, h: Double, minimized: Bool,
+                sessionIdentity: WindowSessionIdentity? = nil) {
+        self.sessionIdentity = sessionIdentity
         self.cgWindowID = cgWindowID
         self.bundleID = bundleID
         self.title = title
@@ -63,85 +67,151 @@ public enum ConservativeMatcher {
     }
 
     /// Conservative Match entry point (shared by app and verify).
-    /// Level 1 (match key), then level 2 (Geometry Fallback), with exclusive claims across both rounds:
-    /// a live window may be claimed by at most one snapshot entry; snapshot array order breaks ties within a round.
+    /// Reserve surviving windows first. Older presets and relaunched apps use title and geometry.
     public static func match(snapshotWindows: [SnapshotWindow], liveWindows: [LiveWindow]) -> MatchOutcome {
-        // 1) Group live windows by (bundleID, title), rank by y then x for Sibling Order (retain original indices before sorting).
-        var liveSiblingIndex = [Int: Int]()
-        var grouped: [BundleTitleKey: [Int]] = [:]
-        for (index, window) in liveWindows.enumerated() {
-            grouped[BundleTitleKey(bundleID: window.bundleID, title: window.title), default: []].append(index)
-        }
-        for (_, members) in grouped {
-            let tagged = members.map { TaggedIndex(index: $0, x: liveWindows[$0].x, y: liveWindows[$0].y) }
-            for (rank, tagged) in siblingOrder(tagged).enumerated() {
-                liveSiblingIndex[tagged.index] = rank
-            }
-        }
-
         var occupied = Set<Int>()
         var matched = [WindowMatch]()
-        var fallbackCandidates = [Int]()
-
-        // 2) Level-1 match: bundleID + title + Sibling Order (duplicate snapshot keys are first-come-first-served in array order).
-        var claimedLiveKeys = Set<BundleTitleSibling>()
         for (s, snapshot) in snapshotWindows.enumerated() {
-            let key = BundleTitleSibling(bundleID: snapshot.bundleID, title: snapshot.title,
-                                         siblingIndex: snapshot.siblingIndex)
-            var found: Int?
-            if !claimedLiveKeys.contains(key) {
-                for (li, window) in liveWindows.enumerated() where !occupied.contains(li) {
-                    if window.bundleID == snapshot.bundleID,
-                       window.title == snapshot.title,
-                       liveSiblingIndex[li] == snapshot.siblingIndex {
-                        found = li
-                        break
+            guard let identity = snapshot.sessionIdentity,
+                  let l = liveWindows.firstIndex(where: {
+                      $0.bundleID == snapshot.bundleID && $0.sessionIdentity == identity
+                  }), occupied.insert(l).inserted else { continue }
+            matched.append(WindowMatch(snapshotIndex: s, liveIndex: l, viaGeometryFallback: false))
+        }
+        let capturedProcesses = Set(snapshotWindows.compactMap { $0.sessionIdentity?.process })
+        let runningProcesses = Set(liveWindows.compactMap { $0.sessionIdentity?.process })
+        let identified = Set(matched.map(\.snapshotIndex))
+        var remaining = Set(snapshotWindows.indices.filter { s in
+            guard !identified.contains(s) else { return false }
+            // Its process is still here, but the saved window is gone.
+            return snapshotWindows[s].sessionIdentity.map { !runningProcesses.contains($0.process) } ?? true
+        })
+        var available = Set(liveWindows.indices).subtracting(occupied)
+        func eligible(_ s: Int, _ l: Int) -> Bool {
+            guard snapshotWindows[s].bundleID == liveWindows[l].bundleID else { return false }
+            // A known process that survived capture cannot be a relaunch of another process.
+            guard snapshotWindows[s].sessionIdentity != nil, let current = liveWindows[l].sessionIdentity else { return true }
+            return !capturedProcesses.contains(current.process)
+        }
+        func claim(_ pair: WindowMatch) {
+            matched.append(pair)
+            remaining.remove(pair.snapshotIndex)
+            available.remove(pair.liveIndex)
+            occupied.insert(pair.liveIndex)
+        }
+
+        let savedByTitle = Dictionary(grouping: remaining) { s in
+            BundleTitleKey(bundleID: snapshotWindows[s].bundleID, title: snapshotWindows[s].title)
+        }
+        let liveByTitle = Dictionary(grouping: available) { l in
+            BundleTitleKey(bundleID: liveWindows[l].bundleID, title: liveWindows[l].title)
+        }
+        for (key, saved) in savedByTitle {
+            guard let live = liveByTitle[key] else { continue }
+            let candidates = live.filter { l in saved.contains { eligible($0, l) } }
+            let entries = saved.filter { s in candidates.contains { eligible(s, $0) } }
+            guard !entries.isEmpty else { continue }
+
+            // Inserting or closing a sibling shifts every later rank. Use rank only for
+            // equally sized groups. An arbitrary order is harmless for identical placements.
+            if entries.count == candidates.count {
+                let orderedSaved = entries.sorted { snapshotWindows[$0].siblingIndex < snapshotWindows[$1].siblingIndex }
+                let orderedLive = siblingOrder(candidates.sorted().map {
+                    TaggedIndex(index: $0, x: liveWindows[$0].x, y: liveWindows[$0].y)
+                })
+                let first = snapshotWindows[orderedSaved[0]]
+                let interchangeable = orderedSaved.allSatisfy { first.hasSamePlacement(as: snapshotWindows[$0]) }
+                for (rank, s) in orderedSaved.enumerated() {
+                    let l = orderedLive[rank].index
+                    guard eligible(s, l) else { continue }
+                    if !interchangeable {
+                        let snapshot = snapshotWindows[s]
+                        let savedTie = entries.contains { $0 != s && snapshot.hasSameOrigin(as: snapshotWindows[$0]) }
+                        let liveTie = candidates.contains { $0 != l && liveWindows[l].hasSameOrigin(as: liveWindows[$0]) }
+                        if savedTie || liveTie { continue }
                     }
+                    claim(WindowMatch(snapshotIndex: s, liveIndex: l, viaGeometryFallback: false))
                 }
             }
-            if let found {
-                claimedLiveKeys.insert(key)
-                occupied.insert(found)
-                matched.append(WindowMatch(snapshotIndex: s, liveIndex: found, viaGeometryFallback: false))
-            } else {
-                fallbackCandidates.append(s)
+
+            let unmatched = entries.filter(remaining.contains)
+            let unclaimed = candidates.filter(available.contains)
+            for pair in geometryMatches(unmatched, unclaimed, snapshotWindows, liveWindows,
+                                        changedTitle: false, eligible: eligible) { claim(pair) }
+
+            // An unresolved exact title is stronger evidence than another title's position.
+            let stillAvailable = unclaimed.filter(available.contains)
+            for s in unmatched where remaining.contains(s) {
+                let ambiguous = stillAvailable.filter { eligible(s, $0) }
+                if !ambiguous.isEmpty {
+                    remaining.remove(s)
+                    available.subtract(ambiguous)
+                }
             }
         }
 
-        // 3) Level-2 Geometry Fallback: same app, unclaimed, nearest proportional position, distance ≤ threshold (snapshot order breaks ties).
-        for s in fallbackCandidates {
-            let snapshot = snapshotWindows[s]
-            var best: (index: Int, distance: Double)?
-            for (l, window) in liveWindows.enumerated() {
-                guard window.bundleID == snapshot.bundleID, !occupied.contains(l) else { continue }
-                let d = hypot(snapshot.x - window.x, snapshot.y - window.y)
-                if d <= geometryFallbackThreshold, best == nil || d < best!.distance {
-                    best = (l, d)
-                }
-            }
-            if let best {
-                occupied.insert(best.index)
-                matched.append(WindowMatch(snapshotIndex: s, liveIndex: best.index, viaGeometryFallback: true))
-            }
-        }
-
+        for pair in geometryMatches(Array(remaining), Array(available), snapshotWindows, liveWindows,
+                                    changedTitle: true, eligible: eligible) { claim(pair) }
         let matchedSnapshots = Set(matched.map(\.snapshotIndex))
         return MatchOutcome(
             matches: matched.sorted { $0.snapshotIndex < $1.snapshotIndex },
             unmatchedSnapshotIndexes: snapshotWindows.indices.filter { !matchedSnapshots.contains($0) },
             unmatchedLiveIndexes: liveWindows.indices.filter { !occupied.contains($0) })
     }
+
+    /// Resolve shorter distances first on both sides. Equal distances sharing an endpoint
+    /// reserve their candidates so a weaker match cannot place an ambiguous window.
+    private static func geometryMatches(_ saved: [Int], _ live: [Int], _ snapshots: [SnapshotWindow],
+                                        _ windows: [LiveWindow], changedTitle: Bool,
+                                        eligible: (Int, Int) -> Bool) -> [WindowMatch] {
+        var candidates: [(saved: Int, live: Int, distance: Double)] = []
+        for s in saved {
+            for l in live where eligible(s, l) {
+                let distance = hypot(snapshots[s].x - windows[l].x, snapshots[s].y - windows[l].y)
+                if distance <= geometryFallbackThreshold { candidates.append((s, l, distance)) }
+            }
+        }
+        candidates.sort { $0.distance < $1.distance }
+        var usedSaved = Set<Int>(), usedLive = Set<Int>()
+        var result = [WindowMatch]()
+        var start = 0
+        while start < candidates.count {
+            var end = start + 1
+            // Normalization and subtraction can round mathematically equal distances differently.
+            while end < candidates.count && candidates[end].distance - candidates[start].distance <= 1e-12 {
+                end += 1
+            }
+            let nearest = candidates[start..<end].filter { !usedSaved.contains($0.saved) && !usedLive.contains($0.live) }
+            let bySaved = Dictionary(grouping: nearest, by: \.saved)
+            let byLive = Dictionary(grouping: nearest, by: \.live)
+            for candidate in nearest {
+                usedSaved.insert(candidate.saved)
+                usedLive.insert(candidate.live)
+                if bySaved[candidate.saved]?.count == 1 && byLive[candidate.live]?.count == 1 {
+                    result.append(WindowMatch(snapshotIndex: candidate.saved, liveIndex: candidate.live,
+                                              viaGeometryFallback: changedTitle))
+                }
+            }
+            start = end
+        }
+        return result
+    }
+}
+
+private extension SiblingSortable {
+    func hasSameOrigin(as other: Self) -> Bool { x == other.x && y == other.y }
+}
+
+private extension SnapshotWindow {
+    func hasSamePlacement(as other: Self) -> Bool {
+        displayUUID == other.displayUUID && spaceIndex == other.spaceIndex && hasSameOrigin(as: other)
+            && w == other.w && h == other.h && minimized == other.minimized
+    }
 }
 
 private struct BundleTitleKey: Hashable {
     let bundleID: String
     let title: String
-}
-
-private struct BundleTitleSibling: Hashable {
-    let bundleID: String
-    let title: String
-    let siblingIndex: Int
 }
 
 /// Sorting helper: carry the original index through Sibling Order sorting.

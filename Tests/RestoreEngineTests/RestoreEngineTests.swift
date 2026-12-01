@@ -60,6 +60,30 @@ final class RestorePipelineTests: XCTestCase {
 
     // MARK: - A7/A8 and Undo Snapshot safety (spec §7.4)
 
+    func testRestoreKeepsFourOverlappingWindowsOnTheirSavedSpacesAfterReordering() throws {
+        var world = makeWorld()
+        defer { try? FileManager.default.removeItem(at: world.store.directory) }
+        let savedSpaces: [UInt32: Int64] = [101: 5, 102: 5, 103: 6, 104: 6]
+        world.bridge.entries = [World.entry("A-uuid", index: 1, id: 5),
+                                World.entry("A-uuid", index: 2, id: 6)]
+        world.bridge.byWindow = savedSpaces
+        func sample(_ id: UInt32) -> CGWindowSample {
+            CGWindowSample(windowID: id, pid: 100, bundleID: "com.t.cursor", title: "Editor",
+                           bounds: CGRect(origin: aOrigin, size: screenSize), isOnscreen: true,
+                           launchDate: Date(timeIntervalSince1970: 1_700_000_000.123))
+        }
+        let composer = SnapshotComposer(spaces: world.bridge, ax: FakeAX())
+        let snapshot = composer.compose(sample: [101, 102, 103, 104].map(sample),
+                                        displays: World.displays(), capturedAt: Date())
+        world.samples = [101, 103, 102, 104].map(sample)
+        world.bridge.byWindow = [101: 6, 102: 6, 103: 5, 104: 5]
+
+        let report = try makeEngine(world).restore(snapshot: Snapshot.decode(from: snapshot.encoded()))
+
+        XCTAssertEqual(report.matchedCount, 4)
+        XCTAssertEqual(world.bridge.byWindow, savedSpaces)
+    }
+
     func testRestoreMovesMatchedSkipsQuitAppAndNeverTouchesOutOfSnapshotWindows() throws {
         let world = makeWorld()
         let engine = makeEngine(world)
@@ -447,7 +471,7 @@ extension RestorePipelineTests {
                 World.snapshotWindow(bundleID: "com.t.a", title: "Doc", sibling: 0,
                                      display: "A-uuid", space: 1, x: 0.1, y: 0.1, w: 0.4, h: 0.4),
                 World.snapshotWindow(bundleID: "com.t.a", title: "Doc", sibling: 1,
-                                     display: "B-uuid", space: 1, x: 0.1, y: 0.1, w: 0.4, h: 0.4),
+                                     display: "B-uuid", space: 1, x: 0.1, y: 0.5, w: 0.4, h: 0.4),
             ])
         // Window 111 is above window 222, giving sibling indices zero and one.
         let samples = [

@@ -193,7 +193,7 @@ func main() {
         let title = lw.sample.title ?? axByWid[wid]?.title ?? ""
         liveWindows.append(LiveWindow(cgWindowID: wid, bundleID: lw.sample.bundleID, title: title,
                                       x: lw.x, y: lw.y, w: lw.w, h: lw.h,
-                                      minimized: member.minimized))
+                                      minimized: member.minimized, sessionIdentity: lw.sample.sessionIdentity))
         displayUUIDByWindowID[wid] = lw.display.uuid
         spaceEntryByWindowID[wid] = lw.space
     }

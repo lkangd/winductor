@@ -55,6 +55,7 @@ public struct SnapshotComposer: Sendable {
 
         var fullscreenBySpaceID: [Int64: String] = [:]
         struct Draft: SiblingSortable {
+            let sessionIdentity: WindowSessionIdentity?
             let bundleID: String
             let title: String
             let displayUUID: String
@@ -76,6 +77,7 @@ public struct SnapshotComposer: Sendable {
             // Pending windows: override geometry only after reaching the target display (Display Ownership remains live; never fabricate placement).
             let override = geometryOverrides[window.windowID].flatMap { $0.displayUUID == display.uuid ? $0 : nil }
             drafts.append(Draft(
+                sessionIdentity: window.sessionIdentity,
                 bundleID: window.bundleID,
                 title: window.title ?? "",
                 displayUUID: display.uuid ?? "",
@@ -98,7 +100,8 @@ public struct SnapshotComposer: Sendable {
                 windows.append(SnapshotWindow(
                     bundleID: draft.bundleID, title: draft.title, siblingIndex: rank,
                     displayUUID: draft.displayUUID, spaceIndex: draft.spaceIndex,
-                    x: draft.x, y: draft.y, w: draft.w, h: draft.h, minimized: draft.minimized))
+                    x: draft.x, y: draft.y, w: draft.w, h: draft.h, minimized: draft.minimized,
+                    sessionIdentity: draft.sessionIdentity))
             }
         }
         windows.sort { ($0.bundleID, $0.title, $0.siblingIndex) < ($1.bundleID, $1.title, $1.siblingIndex) }

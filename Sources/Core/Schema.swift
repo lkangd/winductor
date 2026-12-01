@@ -72,6 +72,7 @@ public enum SnapshotSpaceKind: String, Codable, Equatable, Sendable {
 }
 
 public struct SnapshotWindow: Codable, Equatable, Sendable {
+    public var sessionIdentity: WindowSessionIdentity?
     public var bundleID: String
     public var title: String
     public var siblingIndex: Int
@@ -81,7 +82,9 @@ public struct SnapshotWindow: Codable, Equatable, Sendable {
     public var minimized: Bool
     public init(bundleID: String, title: String, siblingIndex: Int,
                 displayUUID: String, spaceIndex: Int,
-                x: Double, y: Double, w: Double, h: Double, minimized: Bool) {
+                x: Double, y: Double, w: Double, h: Double, minimized: Bool,
+                sessionIdentity: WindowSessionIdentity? = nil) {
+        self.sessionIdentity = sessionIdentity
         self.bundleID = bundleID; self.title = title; self.siblingIndex = siblingIndex
         self.displayUUID = displayUUID; self.spaceIndex = spaceIndex
         self.x = x; self.y = y; self.w = w; self.h = h; self.minimized = minimized

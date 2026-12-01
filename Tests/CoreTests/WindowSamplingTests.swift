@@ -28,4 +28,14 @@ final class WindowSamplingTests: XCTestCase {
         let samples = CGWindowListEnumerator.sample(from: [dict(1, pid: 7), dict(2, pid: 8)], hiddenPIDs: [8])
         XCTAssertEqual(samples.map(\.appHidden), [false, true])
     }
+
+    func testSampleScopesWindowIdentityToKnownAppLaunch() throws {
+        let launch = Date(timeIntervalSince1970: 1_700_000_000.123456)
+        let samples = CGWindowListEnumerator.sample(from: [dict(1), dict(2), dict(3, pid: 8)],
+                                                    hiddenPIDs: [], launchDates: [7: launch])
+        let identity = try XCTUnwrap(samples[0].sessionIdentity)
+        XCTAssertEqual(identity, WindowSessionIdentity(pid: 7, launchDate: launch, windowID: 1))
+        XCTAssertNotEqual(identity, samples[1].sessionIdentity)
+        XCTAssertNil(samples[2].sessionIdentity)
+    }
 }

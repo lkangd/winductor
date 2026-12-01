@@ -114,6 +114,7 @@ public struct UndoReport: Equatable, Sendable {
 
 /// A live window with exactly one Space. Sticky and unowned auxiliary windows are conservatively excluded (spec §5.3).
 public struct LiveRestoreWindow: Equatable, Sendable {
+    public let sessionIdentity: WindowSessionIdentity?
     public let cgWindowID: UInt32
     public let bundleID: String
     public let title: String
@@ -359,7 +360,7 @@ public final class RestoreEngine: @unchecked Sendable {
             snapshotWindows: snapshot.windows,
             liveWindows: live.map { LiveWindow(cgWindowID: $0.cgWindowID, bundleID: $0.bundleID,
                                                title: $0.title, x: $0.x, y: $0.y, w: $0.w, h: $0.h,
-                                               minimized: $0.minimized) })
+                                               minimized: $0.minimized, sessionIdentity: $0.sessionIdentity) })
 
         // A live fullscreen Space cannot be exited in the background; bridging or geometry writes are ineffective and may poison L2. Remove ordinary snapshot entries whose live windows are fullscreen: Restore counts skips; Undo counts first-stage pending entries.
         let entryBySpaceID = Dictionary(entries.map { ($0.spaceID, $0) }, uniquingKeysWith: { a, _ in a })
@@ -1083,6 +1084,7 @@ public final class RestoreEngine: @unchecked Sendable {
             let lw = member.window, sample = lw.sample
             guard let spaceID = spaceByWindow[sample.windowID] else { return nil }
             return LiveRestoreWindow(
+                sessionIdentity: sample.sessionIdentity,
                 cgWindowID: sample.windowID, bundleID: sample.bundleID, title: sample.title ?? "",
                 displayUUID: lw.display.uuid ?? "", spaceID: spaceID,
                 x: lw.x, y: lw.y, w: lw.w, h: lw.h,
