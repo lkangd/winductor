@@ -150,13 +150,43 @@ public enum ConservativeMatcher {
             }
         }
 
-        for pair in geometryMatches(Array(remaining), Array(available), snapshotWindows, liveWindows,
+        // Cursor changes its title when the active file changes or the editor is empty.
+        // A project must be unique on both sides. Keep conflicting or duplicate projects
+        // out of geometry fallback, since editors often occupy the same display bounds.
+        let savedProjects = Dictionary(grouping: remaining) { s in
+            cursorProject(bundleID: snapshotWindows[s].bundleID, title: snapshotWindows[s].title)
+        }
+        let liveProjects = Dictionary(grouping: available) { l in
+            cursorProject(bundleID: liveWindows[l].bundleID, title: liveWindows[l].title)
+        }
+        for (project, saved) in savedProjects {
+            guard let project, saved.count == 1, let live = liveProjects[project], live.count == 1 else { continue }
+            let s = saved[0], l = live[0]
+            // Two short titles can also mean "file — project". A shared filename
+            // alone is insufficient when the trailing components differ.
+            guard eligible(s, l),
+                  snapshotWindows[s].title.components(separatedBy: " — ").count >= 3
+                    || liveWindows[l].title.components(separatedBy: " — ").count >= 3 else { continue }
+            claim(WindowMatch(snapshotIndex: s, liveIndex: l, viaGeometryFallback: false))
+        }
+
+        for pair in geometryMatches(savedProjects[nil] ?? [], liveProjects[nil] ?? [], snapshotWindows, liveWindows,
                                     changedTitle: true, eligible: eligible) { claim(pair) }
         let matchedSnapshots = Set(matched.map(\.snapshotIndex))
         return MatchOutcome(
             matches: matched.sorted { $0.snapshotIndex < $1.snapshotIndex },
             unmatchedSnapshotIndexes: snapshotWindows.indices.filter { !matchedSnapshots.contains($0) },
             unmatchedLiveIndexes: liveWindows.indices.filter { !occupied.contains($0) })
+    }
+
+    /// Observed titles are "file — project (Workspace) — language" or "project — language".
+    private static func cursorProject(bundleID: String, title: String) -> String? {
+        guard bundleID == "com.todesktop.230313mzl4w4u92" else { return nil }
+        let parts = title.components(separatedBy: " — ")
+        guard parts.count >= 2, let project = parts.dropLast().last else { return nil }
+        let suffix = " (Workspace)"
+        let name = project.hasSuffix(suffix) ? String(project.dropLast(suffix.count)) : project
+        return name.isEmpty ? nil : name
     }
 
     /// Resolve shorter distances first on both sides. Equal distances sharing an endpoint

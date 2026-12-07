@@ -51,6 +51,40 @@ final class ConservativeMatchTests: XCTestCase {
 
     // MARK: Geometry Fallback
 
+    private let cursor = "com.todesktop.230313mzl4w4u92"
+
+    func testCursorRelaunchRestoresOnlyOpenProjectsAcrossDesktops() {
+        let saved = (0..<7).map { i in
+            var window = snapWin(cursor, "file.swift — project-\(i)\(i < 2 ? " (Workspace)" : "") — swift",
+                                 sibling: 0, x: 0, y: 0.03)
+            window.spaceIndex = i < 2 ? 3 : 4
+            window.sessionIdentity = WindowSessionIdentity(pid: 123, launchDate: Date(timeIntervalSince1970: 100),
+                                                          windowID: UInt32(i + 1))
+            return window
+        }
+        let titles = ["project-5 — swift", "project-1 — swift", "file.swift — project-3 — swift",
+                      "other.md — project-4 — markdown", "unrelated — swift"]
+        let windows = titles.enumerated().map { i, title in
+            live(cursor, title, x: 0.11, y: 0.03, wid: UInt32(i + 1), launchDate: Date(timeIntervalSince1970: 200))
+        }
+        let result = ConservativeMatcher.match(snapshotWindows: saved, liveWindows: windows)
+        XCTAssertEqual(result.matches.map(\.snapshotIndex), [1, 3, 4, 5])
+        XCTAssertEqual(result.matches.map(\.liveIndex), [1, 2, 3, 0])
+        XCTAssertEqual(result.unmatchedLiveIndexes, [4])
+    }
+
+    func testCursorDoesNotGuessBetweenDuplicateOrUnrelatedProjects() {
+        let saved = snapWin(cursor, "file.swift — project — swift", sibling: 0, x: 0, y: 0)
+        let windows = [live(cursor, "project — swift", x: 0, y: 0, wid: 1),
+                       live(cursor, "other.swift — project — swift", x: 0.9, y: 0, wid: 2)]
+        XCTAssertTrue(ConservativeMatcher.match(snapshotWindows: [saved], liveWindows: windows).matches.isEmpty)
+        let unrelated = live(cursor, "different — swift", x: 0, y: 0, wid: 3)
+        XCTAssertTrue(ConservativeMatcher.match(snapshotWindows: [saved], liveWindows: [unrelated]).matches.isEmpty)
+        let short = snapWin(cursor, "README — First", sibling: 0, x: 0, y: 0)
+        let other = live(cursor, "README — Second", x: 0, y: 0, wid: 4)
+        XCTAssertTrue(ConservativeMatcher.match(snapshotWindows: [short], liveWindows: [other]).matches.isEmpty)
+    }
+
     func testSurvivingWindowKeepsIdentityAfterTitleAndPositionChange() {
         let launch = Date(timeIntervalSince1970: 1_700_000_000)
         var saved = snapWin("app", "Original tab", sibling: 0, x: 0, y: 0)
